@@ -1,0 +1,16 @@
+{
+  "name": "tunnelgosha",
+  "version": "1.1.0",
+  "description": "Zero-dependency Iran server relay companion for ProxyGosha (Telegram WEB Proxy on Cloudflare Workers)",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=18.18.0"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "check": "node --check server.mjs && node --check test_e2e.mjs",
+    "doctor": "node server.mjs --doctor",
+    "test": "node test_e2e.mjs"
+  }
+}

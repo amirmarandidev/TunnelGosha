@@ -1,0 +1,25 @@
+# TunnelGosha v1.1.0 — Iran-Optimized Caddy v2 Reverse Proxy (Automatic Let's Encrypt HTTPS on :443)
+# Replace ir.yourdomain.ir with your PUBLIC_DOMAIN (whose DNS A record points to this Iran VPS).
+# Save to /etc/caddy/Caddyfile and run: systemctl restart caddy
+
+# Disable HTTP/3 (QUIC / UDP 443) to avoid Iranian ISP UDP throttling/stalls on video downloads
+{
+    servers {
+        protocols h1 h2
+    }
+}
+
+ir.yourdomain.ir {
+    # Zero-buffering reverse proxy with unlimited stream timeouts for large video downloads
+    reverse_proxy 127.0.0.1:8080 {
+        flush_interval -1
+        header_up Host {http.request.host}
+        transport http {
+            read_timeout 0
+            write_timeout 0
+        }
+    }
+
+    # Hide server fingerprint
+    header -Server
+}
