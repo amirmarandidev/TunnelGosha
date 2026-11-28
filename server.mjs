@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * TunnelGosha v1.1.0 — Iran Server Relay Companion for ProxyGosha
+ * TunnelGosha v1.2.0 — Iran Server Relay Companion for ProxyGosha
  *
  * Zero-dependency Node.js (>= 18.18) HTTPS & WebSocket reverse-tunnel relay
  * with network profiles (video / balanced / mobile), IPv4/IPv6 upstream control,
@@ -28,8 +28,11 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { createOutbound, DNS_MODES, loadOutboundConfig, TLS_FRAGMENT_MODES } from "./outbound.mjs";
+import { canScanCloudflare, parseCleanScanOptions, parseScanOptions, scanSelection, startCleanIpScan, startIpScan } from "./scanner.mjs";
+import { renderScannerPanel, SCANNER_CSS } from "./scanner-panel.mjs";
 
-export const VERSION = "1.1.0";
+export const VERSION = "1.2.0";
 const MAX_BODY_BYTES = 16 * 1024 * 1024 + 65536; // Matches ProxyGosha REQUEST_LIMIT + headroom
 const MAX_WS_HEADER_BYTES = 16384;
 const RELAY_PING_PATH = "/_tg_relay_ping";
@@ -218,10 +221,22 @@ export function updateDotEnvFile(filePath, updates) {
 
   while (out.length > 0 && out[out.length - 1] === "") out.pop();
   const payload = out.join("\n") + "\n";
-  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
-  const mode = fs.existsSync(filePath) ? (fs.statSync(filePath).mode & 0o777) : 0o600;
-  fs.writeFileSync(tmpPath, payload, { mode });
-  fs.renameSync(tmpPath, filePath);
+  const tmpPath = `${filePath}.tmp.${crypto.randomBytes(8).toString("hex")}`;
+  const previous = fs.statSync(filePath, { throwIfNoEntry: false });
+  const fd = fs.openSync(tmpPath, "wx", previous ? previous.mode & 0o777 : 0o600);
+  try {
+    try {
+      fs.writeFileSync(fd, payload);
+      if (previous && process.getuid?.() === 0) fs.fchownSync(fd, previous.uid, previous.gid);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try { fs.unlinkSync(tmpPath); } catch (_) {}
+    throw err;
+  }
   return true;
 }
 
@@ -292,7 +307,7 @@ export function loadConfig(envInput = process.env) {
     const cleaned = isValidDomain(item);
     if (!cleaned) {
       throw new Error(
-        `Invalid PUBLIC_DOMAIN "${item}". Telegram WEB Proxy rejects raw IP addresses — use a valid domain (e.g. ir.yourdomain.ir) with an A record pointing to your Iran server IP.`
+        "Invalid PUBLIC_DOMAIN. Telegram WEB Proxy rejects raw IP addresses; use a valid domain with an A record pointing to your Iran server IP."
       );
     }
     if (!publicDomains.includes(cleaned)) publicDomains.push(cleaned);
@@ -309,11 +324,12 @@ export function loadConfig(envInput = process.env) {
   try {
     upstreamUrl = new URL(rawUpstream);
   } catch (_) {
-    throw new Error(`Invalid UPSTREAM_URL "${rawUpstream}". Include https:// (e.g. https://cf.yourdomain.com).`);
+    throw new Error("Invalid UPSTREAM_URL. Include https:// (e.g. https://cf.yourdomain.com).");
   }
   if (upstreamUrl.protocol !== "https:" && !(allowInsecureUpstream && upstreamUrl.protocol === "http:")) {
     throw new Error("UPSTREAM_URL must use https:// (TLS is required between TunnelGosha and ProxyGosha).");
   }
+  if (upstreamUrl.username || upstreamUrl.password) throw new Error("UPSTREAM_URL must not contain credentials.");
   const upstreamPort = upstreamUrl.port
     ? parseInt(upstreamUrl.port, 10)
     : (upstreamUrl.protocol === "https:" ? 443 : 80);
@@ -325,7 +341,7 @@ export function loadConfig(envInput = process.env) {
 
   const upstreamIp = String(merged.UPSTREAM_IP || "").trim().replace(/^\[|\]$/g, "");
   if (upstreamIp && !isValidIp(upstreamIp)) {
-    throw new Error(`Invalid UPSTREAM_IP "${upstreamIp}". Provide a valid IPv4 or IPv6 address (or leave empty).`);
+    throw new Error("Invalid UPSTREAM_IP. Provide a valid IPv4 or IPv6 address (or leave empty).");
   }
 
   const rawFamily = String(merged.UPSTREAM_FAMILY || "4").trim().toLowerCase();
@@ -333,13 +349,11 @@ export function loadConfig(envInput = process.env) {
   if (rawFamily === "4" || rawFamily === "ipv4") upstreamFamily = "4";
   else if (rawFamily === "6" || rawFamily === "ipv6") upstreamFamily = "6";
   else if (rawFamily === "auto" || rawFamily === "0" || rawFamily === "") upstreamFamily = "auto";
-  else throw new Error(`Invalid UPSTREAM_FAMILY "${rawFamily}". Use 4, 6, or auto.`);
+  else throw new Error("Invalid UPSTREAM_FAMILY. Use 4, 6, or auto.");
 
   const rawProfile = String(merged.TUNNEL_PROFILE || "balanced").trim().toLowerCase();
-  const profile = TUNNEL_PROFILES[rawProfile] || TUNNEL_PROFILES.balanced;
-  if (merged.TUNNEL_PROFILE && !TUNNEL_PROFILES[rawProfile]) {
-    throw new Error(`Invalid TUNNEL_PROFILE "${rawProfile}". Use video, balanced, or mobile.`);
-  }
+  if (!Object.hasOwn(TUNNEL_PROFILES, rawProfile)) throw new Error("Invalid TUNNEL_PROFILE. Use video, balanced, or mobile.");
+  const profile = TUNNEL_PROFILES[rawProfile];
 
   const rawBufKb = String(merged.TCP_BUFFER_KB || "").trim();
   let tcpBufferKb = profile.tcpBufferKb;
@@ -383,14 +397,16 @@ export function loadConfig(envInput = process.env) {
   return {
     publicDomains,
     upstreamUrl,
-    upstreamHost: upstreamUrl.hostname,
+    upstreamHost: upstreamUrl.hostname.replace(/^\[([^\]]+)\]$/, "$1"),
     upstreamHostHeader: upstreamUrl.host,
     upstreamPort,
     upstreamIsHttps: upstreamUrl.protocol === "https:",
     upstreamIp,
     upstreamFamily,
+    ...loadOutboundConfig(merged, { upstreamIp, upstreamFamily }),
     profile: profile.id,
     tcpBufferKb,
+    tcpBufferOverrideKb: rawBufKb ? tcpBufferKb : 0,
     tcpBufferBytes: tcpBufferKb * 1024,
     proxySecret,
     panelKey,
@@ -420,38 +436,6 @@ function pickActiveDomain(req, config) {
     return hostNoPort;
   }
   return config.publicDomains[0];
-}
-
-function makePinnedLookup(ip) {
-  const family = ip.includes(":") ? 6 : 4;
-  return (_hostname, options, cb) => {
-    if (typeof options === "function") {
-      options(null, ip, family);
-      return;
-    }
-    if (options && options.all) {
-      cb(null, [{ address: ip, family }]);
-      return;
-    }
-    cb(null, ip, family);
-  };
-}
-
-function buildUpstreamAgent(cfg) {
-  const agentOpts = {
-    keepAlive: true,
-    keepAliveMsecs: cfg.wsKeepAliveMs || 15000,
-    maxSockets: 256,
-    maxFreeSockets: 32
-  };
-  if (cfg.upstreamIp) {
-    agentOpts.lookup = makePinnedLookup(cfg.upstreamIp);
-  } else if (cfg.upstreamFamily === "4" || cfg.upstreamFamily === "6") {
-    agentOpts.family = Number(cfg.upstreamFamily);
-  }
-  return cfg.upstreamIsHttps
-    ? new https.Agent({ ...agentOpts, servername: cfg.upstreamHost })
-    : new http.Agent(agentOpts);
 }
 
 // ---- CSRF helper for optional TunnelGosha Web Panel (zero JS, stateless HMAC) ----
@@ -486,158 +470,280 @@ function fetchTraceIp(family, timeoutMs = 4500) {
       path: "/cdn-cgi/trace",
       method: "GET",
       family,
-      timeout: timeoutMs,
-      headers: { "User-Agent": "TunnelGosha-Doctor/1.1" }
+      signal: AbortSignal.timeout(timeoutMs),
+      rejectUnauthorized: true,
+      headers: { "User-Agent": `TunnelGosha-Doctor/${VERSION}` }
     }, (res) => {
       let body = "";
       res.setEncoding("utf8");
       res.on("data", (chunk) => { if (body.length < 2048) body += chunk; });
       res.on("end", () => {
-        const m = /^ip=(.+)$/m.exec(body);
-        resolve(m ? m[1].trim() : "");
+        const ip = /^ip=(.+)$/m.exec(body)?.[1].trim();
+        resolve(net.isIP(ip) === family ? ip : "");
       });
+      res.on("error", () => resolve(""));
     });
-    req.on("timeout", () => { req.destroy(); resolve(""); });
     req.on("error", () => resolve(""));
     req.end();
   });
 }
 
-function probeUpstreamBridge(cfg, domain, cap, familyOverride) {
+function probeHttp(cfg, outbound, { path, headers, body, method, relayAuth = true, headersOnly = false, readLimit = 0, signal: scanSignal }) {
   return new Promise((resolve) => {
-    const started = Date.now();
     const transport = cfg.upstreamIsHttps ? https : http;
-    const opts = {
+    const deadline = AbortSignal.timeout(7000);
+    const signal = scanSignal ? AbortSignal.any([scanSignal, deadline]) : deadline;
+    const req = transport.request({
       protocol: cfg.upstreamUrl.protocol,
       hostname: cfg.upstreamHost,
       port: cfg.upstreamPort,
-      path: `/?bridge=${encodeURIComponent(cap)}`,
-      method: "GET",
-      timeout: 7000,
+      path,
+      method: method || (body ? "POST" : "GET"),
+      agent: outbound.agent,
+      signal,
+      tgSignal: signal,
       headers: {
         Host: cfg.upstreamHostHeader,
-        "X-TunnelGosha-Auth": cfg.relayKey,
-        "X-TunnelGosha-Host": domain,
-        "User-Agent": "TunnelGosha-Doctor/1.1"
-      },
-      ...(cfg.upstreamIsHttps ? { servername: cfg.upstreamHost } : {})
-    };
-    if (cfg.upstreamIp) {
-      opts.lookup = makePinnedLookup(cfg.upstreamIp);
-    } else if (familyOverride === 4 || familyOverride === 6) {
-      opts.family = familyOverride;
-    }
-    const req = transport.request(opts, (res) => {
-      let body = "";
-      res.setEncoding("utf8");
-      res.on("data", (c) => { if (body.length < 32768) body += c; });
+        ...(relayAuth ? { "X-TunnelGosha-Auth": cfg.relayKey, "X-TunnelGosha-Host": cfg.publicDomains[0] } : {}),
+        "User-Agent": `TunnelGosha-Doctor/${VERSION}`,
+        ...headers
+      }
+    }, (res) => {
+      res.on("error", () => resolve({ status: 0 }));
+      if (headersOnly) {
+        resolve({ status: res.statusCode || 0 });
+        res.destroy();
+        return;
+      }
+      const chunks = [];
+      let saved = 0;
+      res.on("data", (chunk) => {
+        if (saved >= readLimit) return;
+        const part = chunk.subarray(0, readLimit - saved);
+        chunks.push(part);
+        saved += part.length;
+      });
       res.on("end", () => {
-        const ms = Date.now() - started;
-        const boot = body.match(/bootstrap="([^"]+)"/)?.[1] || "";
-        const carrier = body.match(/carrierMode="([^"]+)"/)?.[1] || "";
-        resolve({ ok: res.statusCode === 200 && !!boot, status: res.statusCode || 0, ms, boot, carrier });
+        resolve({ status: res.statusCode || 0, headers: res.headers, text: Buffer.concat(chunks, saved).toString("utf8") });
       });
     });
-    req.on("timeout", () => { req.destroy(); resolve({ ok: false, status: 0, ms: Date.now() - started, error: "timeout" }); });
-    req.on("error", (err) => resolve({ ok: false, status: 0, ms: Date.now() - started, error: err.code || err.message }));
-    req.end();
+    req.on("error", () => resolve({ status: 0 }));
+    req.end(body);
   });
 }
 
-function probeUpstreamSession(cfg, domain, bootstrap) {
-  return new Promise((resolve) => {
-    const started = Date.now();
-    const transport = cfg.upstreamIsHttps ? https : http;
-    const hello = Buffer.from([0x10, 0, 0, 0, 0, 0, 0, 1, 1]);
-    const opts = {
-      protocol: cfg.upstreamUrl.protocol,
-      hostname: cfg.upstreamHost,
-      port: cfg.upstreamPort,
-      path: cfg.sessionPath,
-      method: "POST",
-      timeout: 7000,
-      headers: {
-        Host: cfg.upstreamHostHeader,
-        Authorization: `Bearer ${bootstrap}`,
-        "Content-Type": "application/octet-stream",
-        "Content-Length": String(hello.length),
-        "X-TunnelGosha-Auth": cfg.relayKey,
-        "X-TunnelGosha-Host": domain
-      },
-      ...(cfg.upstreamIsHttps ? { servername: cfg.upstreamHost } : {})
-    };
-    if (cfg.upstreamIp) opts.lookup = makePinnedLookup(cfg.upstreamIp);
-    else if (cfg.upstreamFamily === "4" || cfg.upstreamFamily === "6") opts.family = Number(cfg.upstreamFamily);
-
-    const req = transport.request(opts, (res) => {
-      res.resume();
-      res.on("end", () => {
-        const ms = Date.now() - started;
-        const tok = String(res.headers["x-session-token"] || "");
-        const carrier = String(res.headers["x-carrier-mode"] || "");
-        resolve({ ok: res.statusCode === 200 && !!tok, status: res.statusCode || 0, ms, tok, carrier });
-      });
-    });
-    req.on("timeout", () => { req.destroy(); resolve({ ok: false, status: 0, ms: Date.now() - started, error: "timeout" }); });
-    req.on("error", (err) => resolve({ ok: false, status: 0, ms: Date.now() - started, error: err.code || err.message }));
-    req.end(hello);
-  });
-}
-
-function probeUpstreamWs(cfg, domain, sessionToken) {
-  return new Promise((resolve) => {
-    const started = Date.now();
-    const connectHost = cfg.upstreamIp || cfg.upstreamHost;
-    const sockOpts = {
-      host: connectHost,
-      port: cfg.upstreamPort
-    };
-    if (!cfg.upstreamIp && (cfg.upstreamFamily === "4" || cfg.upstreamFamily === "6")) {
-      sockOpts.family = Number(cfg.upstreamFamily);
-    }
-    const sock = cfg.upstreamIsHttps
-      ? tls.connect({ ...sockOpts, servername: cfg.upstreamHost, ALPNProtocols: ["http/1.1"] })
-      : net.connect(sockOpts);
-
-    let done = false;
-    let buf = Buffer.alloc(0);
-    const finish = (res) => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      try { sock.destroy(); } catch (_) {}
-      resolve({ ...res, ms: Date.now() - started });
-    };
-    const timer = setTimeout(() => finish({ ok: false, error: "timeout" }), 7000);
-    sock.on("error", (err) => finish({ ok: false, error: err.code || err.message }));
-
-    const sendReq = () => {
+async function probeUpstreamWs(cfg, outbound, sessionToken, carrier, scanSignal) {
+  const deadline = AbortSignal.timeout(7000);
+  const signal = scanSignal ? AbortSignal.any([scanSignal, deadline]) : deadline;
+  let socket;
+  try {
+    socket = await outbound.connect({ signal });
+    return await new Promise((resolve) => {
       const wsKey = crypto.randomBytes(16).toString("base64");
-      sock.write([
+      const accept = crypto.createHash("sha1").update(wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+      const protocol = carrier === "websocket-lanes" ? `tproxy-lane-v1.${sessionToken}.1` : `tproxy-v1.${sessionToken}`;
+      let buf = Buffer.alloc(0);
+      const fail = () => finish(false, 0);
+      function finish(ok, status) {
+        signal.removeEventListener("abort", fail);
+        resolve({ ok, status });
+      }
+      signal.addEventListener("abort", fail, { once: true });
+      socket.once("close", fail);
+      socket.once("error", fail);
+      socket.on("data", (chunk) => {
+        buf = Buffer.concat([buf, chunk]);
+        const end = buf.indexOf("\r\n\r\n");
+        if (end === -1 && buf.length <= MAX_WS_HEADER_BYTES) return;
+        if (end === -1 || end + 4 > MAX_WS_HEADER_BYTES) return fail();
+        const header = buf.toString("latin1", 0, end);
+        const status = Number(/^HTTP\/1\.[01] (\d{3})\b/.exec(header)?.[1] || 0);
+        const gotAccept = /^Sec-WebSocket-Accept:[ \t]*([^\r\n]+)$/im.exec(header)?.[1].trim();
+        finish(status === 101 && gotAccept === accept, status);
+      });
+      if (signal.aborted || socket.destroyed) return fail();
+      socket.write([
         `GET ${cfg.wsPath} HTTP/1.1`,
         `Host: ${cfg.upstreamHostHeader}`,
-        `Upgrade: websocket`,
-        `Connection: Upgrade`,
+        "Upgrade: websocket",
+        "Connection: Upgrade",
         `Sec-WebSocket-Key: ${wsKey}`,
-        `Sec-WebSocket-Version: 13`,
-        `Sec-WebSocket-Protocol: tproxy-v1.${sessionToken}`,
+        "Sec-WebSocket-Version: 13",
+        `Sec-WebSocket-Protocol: ${protocol}`,
         `X-TunnelGosha-Auth: ${cfg.relayKey}`,
-        `X-TunnelGosha-Host: ${domain}`,
+        `X-TunnelGosha-Host: ${cfg.publicDomains[0]}`,
         "", ""
       ].join("\r\n"));
-    };
-    if (cfg.upstreamIsHttps) sock.once("secureConnect", sendReq);
-    else sock.once("connect", sendReq);
-
-    sock.on("data", (chunk) => {
-      buf = Buffer.concat([buf, chunk]);
-      const idx = buf.indexOf("\r\n\r\n");
-      if (idx === -1) return;
-      const line = buf.subarray(0, buf.indexOf("\r\n")).toString("latin1");
-      const ok = /^HTTP\/1\.[01]\s+101\b/i.test(line);
-      finish({ ok, statusLine: line });
+      socket.resume();
     });
+  } catch (_) {
+    return { ok: false, status: 0 };
+  } finally {
+    socket?.destroy();
+  }
+}
+
+async function probeStages(cfg, outbound, { signal, stopAtHttps = false } = {}) {
+  const checks = [];
+  const cap = crypto.createHmac("sha256", Buffer.from(cfg.proxySecret, "hex"))
+    .update("tdesktop-web-proxy-bridge-v1\n" + cfg.publicDomains[0]).digest("base64url");
+  const knownCarrier = (value) => ["websocket", "websocket-lanes", "https"].includes(value) ? value : "";
+  const token = (value) => typeof value === "string" && /^[A-Za-z0-9._~-]{1,4096}$/.test(value) ? value : "";
+  let started = Date.now();
+  const bridge = await probeHttp(cfg, outbound, { path: `/?bridge=${encodeURIComponent(cap)}`, readLimit: 65536, signal });
+  const bootstrap = token(bridge.text?.match(/bootstrap="([^"]+)"/)?.[1]);
+  const s2 = {
+    ok: bridge.status === 200 && !!bootstrap, status: bridge.status, ms: Date.now() - started,
+    carrier: knownCarrier(bridge.text?.match(/carrierMode="([^"]+)"/)?.[1])
+  };
+  checks.push(s2);
+  if (!s2.ok) return checks;
+
+  started = Date.now();
+  const hello = Buffer.from([0x10, 0, 0, 0, 0, 0, 0, 1, 1]);
+  const session = await probeHttp(cfg, outbound, {
+    path: cfg.sessionPath,
+    body: hello,
+    signal,
+    headers: { Authorization: `Bearer ${bootstrap}`, "Content-Type": "application/octet-stream", "Content-Length": hello.length }
   });
+  const sessionToken = token(session.headers?.["x-session-token"]);
+  const s3 = {
+    ok: session.status === 200 && !!sessionToken, status: session.status, ms: Date.now() - started,
+    carrier: knownCarrier(session.headers?.["x-carrier-mode"]) || s2.carrier
+  };
+  checks.push(s3);
+  if (!s3.ok) return checks;
+  if (stopAtHttps && s3.carrier === "https") {
+    // Release the temporary HTTPS session so a range scan does not leave live sessions behind.
+    await probeHttp(cfg, outbound, {
+      path: cfg.sessionPath, method: "DELETE", headers: { Authorization: `Bearer ${sessionToken}` },
+      signal: AbortSignal.timeout(1500)
+    }).catch(() => {});
+    return checks;
+  }
+
+  started = Date.now();
+  const s4 = await probeUpstreamWs(cfg, outbound, sessionToken, s3.carrier, signal);
+  checks.push({ ...s4, ms: Date.now() - started });
+  return checks;
+}
+
+async function verifyScanIp(cfg, address, signal, requireHttpsReply = false) {
+  const route = { ...cfg, upstreamIp: address, upstreamFamily: String(net.isIP(address)) };
+  const outbound = createOutbound(route);
+  try {
+    if (!cfg.proxySecret) {
+      if (requireHttpsReply) {
+        const options = { path: route.upstreamUrl.pathname, relayAuth: false, signal };
+        let { status } = await probeHttp(route, outbound, { ...options, method: "HEAD" });
+        if (status === 405 || status === 501) {
+          ({ status } = await probeHttp(route, outbound, { ...options, method: "GET", headersOnly: true }));
+        }
+        return status >= 200 && status < 400 ? "https" : null;
+      }
+      const socket = await outbound.connect({ signal });
+      socket.destroy();
+      return "tls";
+    }
+    const stages = await probeStages(route, outbound, { signal, stopAtHttps: true });
+    if (!stages.every(({ ok }) => ok)) return null;
+    if (stages.length === 3) return "websocket";
+    return stages[1]?.carrier === "https" ? "https" : null;
+  } finally {
+    outbound.destroy();
+  }
+}
+
+function formatRange([min, max]) {
+  return min === max ? String(min) : `${min}-${max}`;
+}
+
+function outboundEnv(cfg) {
+  return {
+    UPSTREAM_DNS_MODE: cfg.upstreamDnsMode,
+    UPSTREAM_DNS: cfg.upstreamDns.join(","),
+    UPSTREAM_DOH: cfg.upstreamDoh?.href || "",
+    UPSTREAM_DOH_IP: cfg.upstreamDohIp,
+    UPSTREAM_IPS: cfg.upstreamIps.join(","),
+    UPSTREAM_PROXY: cfg.upstreamProxy?.value || "",
+    TLS_FRAGMENT_MODE: cfg.tlsFragmentMode,
+    TLS_FRAGMENT_LEN: formatRange(cfg.tlsFragmentLen),
+    TLS_FRAGMENT_DELAY_MS: formatRange(cfg.tlsFragmentDelayMs)
+  };
+}
+
+function dpiStrategies(cfg) {
+  const direct = { ...cfg, upstreamIp: "", upstreamDnsMode: "system", upstreamProxy: null, tlsFragmentMode: "off" };
+  const strategies = [];
+  const add = (id, labelEn, labelFa, tuning, baseline = direct) => strategies.push({ id, labelEn, labelFa, route: { ...baseline, ...tuning } });
+  add("direct4", "Direct IPv4", "اتصال مستقیم IPv4", { upstreamFamily: "4" });
+  add("direct6", "Direct IPv6", "اتصال مستقیم IPv6", { upstreamFamily: "6" });
+  if (cfg.upstreamIsHttps) {
+    add("tls-record", "Direct + TLS record split", "اتصال مستقیم + تقسیم رکورد TLS", {
+      tlsFragmentMode: "tls-record", tlsFragmentLen: [8, 16], tlsFragmentDelayMs: [2, 5]
+    });
+    add("both", "Direct + TLS record / TCP split", "اتصال مستقیم + تقسیم TLS و TCP", {
+      tlsFragmentMode: "both", tlsFragmentLen: [4, 10], tlsFragmentDelayMs: [3, 8]
+    });
+  }
+  if (cfg.upstreamDns.length) add("custom", "Custom DNS", "DNS سفارشی", { upstreamDnsMode: "custom" });
+  if (cfg.upstreamDoh) add("doh", "DNS over HTTPS", "DNS روی HTTPS", { upstreamDnsMode: "doh" });
+  if (cfg.upstreamIps.some((ip) => cfg.upstreamFamily === "auto" || net.isIP(ip) === Number(cfg.upstreamFamily))) {
+    add("pool", "Clean IP pool", "مجموعه آی‌پی تمیز", { upstreamDnsMode: "pool" });
+  }
+  if (cfg.upstreamIp) add("pinned", "Pinned upstream IP", "آی‌پی ثابت بالادست", { upstreamIp: cfg.upstreamIp });
+  if (cfg.upstreamProxy) add("proxy", "Configured outbound proxy", "پروکسی خروجی فعلی", {}, cfg);
+  return strategies;
+}
+
+function dpiUpdates(cfg, id) {
+  const route = dpiStrategies(cfg).find((strategy) => strategy.id === id)?.route;
+  if (!route) throw new Error("No matching strategy.");
+  const settings = outboundEnv(route);
+  return {
+    UPSTREAM_FAMILY: route.upstreamFamily, UPSTREAM_IP: route.upstreamIp, UPSTREAM_DNS_MODE: route.upstreamDnsMode,
+    UPSTREAM_PROXY: settings.UPSTREAM_PROXY, TLS_FRAGMENT_MODE: settings.TLS_FRAGMENT_MODE,
+    TLS_FRAGMENT_LEN: settings.TLS_FRAGMENT_LEN, TLS_FRAGMENT_DELAY_MS: settings.TLS_FRAGMENT_DELAY_MS,
+    ...(route.upstreamDnsMode === "custom" ? { UPSTREAM_DNS: settings.UPSTREAM_DNS } : {}),
+    ...(route.upstreamDnsMode === "doh" ? { UPSTREAM_DOH: settings.UPSTREAM_DOH, UPSTREAM_DOH_IP: settings.UPSTREAM_DOH_IP } : {}),
+    ...(route.upstreamDnsMode === "pool" ? { UPSTREAM_IPS: settings.UPSTREAM_IPS } : {})
+  };
+}
+
+export async function runAutoDpiTest(cfg) {
+  const protocol = cfg.upstreamIsHttps ? "TLS" : "TCP";
+  const strategies = await Promise.all(dpiStrategies(cfg).map(async ({ id, labelEn, labelFa, route }) => {
+    const literalFamily = net.isIP(route.upstreamHost);
+    if ((id === "direct4" || id === "direct6") && literalFamily && literalFamily !== Number(route.upstreamFamily)) {
+      return { id, labelEn, labelFa, ok: false, status: "Address family unavailable", ms: 0 };
+    }
+    const started = performance.now();
+    const outbound = createOutbound(route);
+    let ok = false;
+    let status = `${protocol} connection failed`;
+    try {
+      if (cfg.proxySecret) {
+        const stages = await probeStages(route, outbound);
+        const last = stages.at(-1);
+        ok = stages.length === 3 && last.ok;
+        status = ok ? `${cfg.upstreamIsHttps ? "WSS" : "WS"} 101` :
+          `Stage ${stages.length + 1} failed${last.status ? ` (HTTP ${last.status})` : ""}`;
+      } else {
+        const socket = await outbound.connect();
+        socket.destroy();
+        ok = true;
+        status = cfg.upstreamIsHttps ? "TLS verified" : "TCP reachable (HTTP test mode)";
+      }
+    } catch (_) {
+      // Never include raw errors (DNS, proxy, TLS, or HTTP details) in the report.
+    } finally {
+      outbound.destroy();
+    }
+    return { id, labelEn, labelFa, ok, status, ms: Math.round(performance.now() - started) };
+  }));
+  const recommendation = strategies.filter(({ ok }) => ok).sort((a, b) => a.ms - b.ms)[0] ?? null;
+  return { protocol: cfg.proxySecret ? "Bridge / Session / WebSocket" : protocol, strategies, recommendation };
 }
 
 export async function runDoctor(cfg, opts = {}) {
@@ -701,13 +807,14 @@ export async function runDoctor(cfg, opts = {}) {
       detailFa: "برای اجرای تست کامل مراحل ۲ تا ۴، مقدار PROXY_SECRET را در فایل .env تنظیم کنید."
     });
   } else {
-    const secBytes = Buffer.from(cfg.proxySecret.replace(/^dd/i, ""), "hex");
-    const cap = crypto.createHmac("sha256", Buffer.concat([Buffer.from([0xdd]), secBytes]))
-      .update("tdesktop-web-proxy-bridge-v1\n" + domain)
-      .digest("base64url");
-
-    const activeFam = cfg.upstreamFamily === "4" ? 4 : (cfg.upstreamFamily === "6" ? 6 : 0);
-    const s2 = await probeUpstreamBridge(cfg, domain, cap, activeFam);
+    const outbound = createOutbound(cfg);
+    let stages;
+    try {
+      stages = await probeStages(cfg, outbound);
+    } finally {
+      outbound.destroy();
+    }
+    const [s2, s3, s4] = stages;
     checks.push({
       id: "stage2",
       ok: s2.ok,
@@ -715,32 +822,30 @@ export async function runDoctor(cfg, opts = {}) {
       labelFa: "مرحله ۲: هندشیک Bridge با ProxyGosha",
       detailEn: s2.ok
         ? `OK (${s2.ms} ms, carrier=${s2.carrier || "-"})`
-        : `FAIL (HTTP ${s2.status || "err"} ${s2.error || "decoy returned — check RELAY_KEY, RELAY_DOMAIN, RELAY_IP, or PROXY_SECRET"})`,
+        : `FAIL (${s2.status ? `HTTP ${s2.status}; check RELAY_KEY, RELAY_DOMAIN, RELAY_IP, or PROXY_SECRET` : "upstream unavailable; run Auto-DPI"})`,
       detailFa: s2.ok
         ? `موفق (${s2.ms} میلی‌ثانیه، حامل=${s2.carrier || "-"})`
         : `ناموفق (وضعیت ${s2.status || "خطا"} — صفحه پوششی برگشت؛ RELAY_KEY، RELAY_DOMAIN، RELAY_IP یا PROXY_SECRET را چک کنید)`
     });
 
-    if (s2.ok) {
-      const s3 = await probeUpstreamSession(cfg, domain, s2.boot);
+    if (s3) {
       checks.push({
         id: "stage3",
         ok: s3.ok,
         labelEn: "Stage 3: Session Bootstrap",
         labelFa: "مرحله ۳: ساخت نشست (/api/v1/session)",
-        detailEn: s3.ok ? `OK (${s3.ms} ms, carrier=${s3.carrier})` : `FAIL (HTTP ${s3.status || "err"} ${s3.error || ""})`,
+        detailEn: s3.ok ? `OK (${s3.ms} ms, carrier=${s3.carrier})` : `FAIL (HTTP ${s3.status || "err"})`,
         detailFa: s3.ok ? `موفق (${s3.ms} میلی‌ثانیه، حامل=${s3.carrier})` : `ناموفق (${s3.status || "خطا"})`
       });
 
-      if (s3.ok) {
-        const s4 = await probeUpstreamWs(cfg, domain, s3.tok);
+      if (s4) {
         checks.push({
           id: "stage4",
           ok: s4.ok,
           labelEn: "Stage 4: WebSocket Upgrade (101)",
           labelFa: "مرحله ۴: اتصال WebSocket (کد 101)",
-          detailEn: s4.ok ? `OK (${s4.ms} ms, 101 Switching Protocols)` : `FAIL (${s4.error || s4.statusLine || "rejected"})`,
-          detailFa: s4.ok ? `موفق (${s4.ms} میلی‌ثانیه، 101 Switching Protocols)` : `ناموفق (${s4.error || s4.statusLine || "رد شد"})`
+          detailEn: s4.ok ? `OK (${s4.ms} ms, 101 Switching Protocols)` : `FAIL (${s4.status ? `HTTP ${s4.status}` : "rejected or unavailable"})`,
+          detailFa: s4.ok ? `موفق (${s4.ms} میلی‌ثانیه، 101 Switching Protocols)` : `ناموفق (${s4.status ? `HTTP ${s4.status}` : "رد شد"})`
         });
       }
     }
@@ -756,16 +861,68 @@ export async function runDoctor(cfg, opts = {}) {
 }
 
 // ---- Optional Zero-JS Glassmorphism Web Panel (served ONLY at /<PANEL_KEY>) ----
-const PANEL_CSS = `*,*::before,*::after{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;min-height:100vh;font-family:system-ui,-apple-system,'Segoe UI',Tahoma,sans-serif;color:#e6eefb;line-height:1.75;background:radial-gradient(680px circle at 12% 6%,rgba(56,189,248,.22),transparent 58%),radial-gradient(620px circle at 88% 12%,rgba(129,140,248,.24),transparent 58%),radial-gradient(700px circle at 50% 98%,rgba(16,185,129,.16),transparent 60%),linear-gradient(155deg,#040814 0%,#0b132b 48%,#071120 100%)}.shell{padding:14px 14px 40px}main{max-width:860px;margin:0 auto}.topbar{position:sticky;top:10px;z-index:40;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;background:rgba(15,23,42,.72);backdrop-filter:blur(22px) saturate(165%);-webkit-backdrop-filter:blur(22px) saturate(165%);border:1px solid rgba(148,163,184,.22);border-radius:14px;padding:8px 12px;margin-bottom:16px;box-shadow:0 14px 36px rgba(2,6,23,.48)}.nav-group{display:flex;align-items:center;flex-wrap:wrap;gap:6px}.navbtn{display:inline-flex;align-items:center;gap:5px;padding:6px 12px;border-radius:9px;font-size:13px;font-weight:600;text-decoration:none;background:rgba(255,255,255,.08);color:#e2e8f0;border:1px solid rgba(148,163,184,.26);cursor:pointer;user-select:none;transition:background .18s ease,transform .15s ease}.navbtn:hover{background:rgba(56,189,248,.2);border-color:rgba(125,211,252,.45);color:#fff;transform:translateY(-1px)}.navbtn-pri{background:rgba(14,165,233,.22);color:#bae6fd;border-color:rgba(56,189,248,.42)}nav.lang{display:inline-flex;gap:4px;font-size:13px}nav.lang label{cursor:pointer;padding:5px 11px;border-radius:8px;color:#93c5fd;user-select:none}#l-en:checked~.shell nav.lang label[for=l-en],#l-fa:checked~.shell nav.lang label[for=l-fa]{background:rgba(56,189,248,.22);color:#e0f2fe;border:1px solid rgba(56,189,248,.35);font-weight:700}#l-fa:checked~.shell main{direction:rtl;font-family:Tahoma,system-ui,sans-serif}.gcard{background:rgba(15,23,42,.56);backdrop-filter:blur(24px) saturate(175%);-webkit-backdrop-filter:blur(24px) saturate(175%);border:1px solid rgba(148,163,184,.22);border-radius:18px;padding:16px 20px;margin:14px 0;box-shadow:0 20px 50px rgba(2,6,23,.52),inset 0 1px 0 rgba(255,255,255,.12)}.gcard-hero{background:linear-gradient(135deg,rgba(14,165,233,.16),rgba(99,102,241,.16) 55%,rgba(16,185,129,.11));border-color:rgba(125,211,252,.28)}.gcard-ok{background:rgba(6,78,59,.45);border-color:rgba(52,211,153,.4);border-inline-start:4px solid #34d399}.gcard-warn{background:rgba(120,53,15,.44);border-color:rgba(251,191,36,.4);border-inline-start:4px solid #fbbf24}.gtitle{font-size:22px;font-weight:800;margin:0 0 6px;background:linear-gradient(90deg,#f8fafc,#7dd3fc,#c7d2fe);-webkit-background-clip:text;background-clip:text;color:transparent}.gsec{font-size:15px;font-weight:700;color:#f1f5f9;margin:0 0 8px;display:flex;align-items:center;flex-wrap:wrap;gap:6px}.muted{color:#94a3b8;font-size:13px}.gbadge{display:inline-block;font-size:11px;font-weight:600;padding:2px 10px;border-radius:999px;background:rgba(148,163,184,.16);border:1px solid rgba(148,163,184,.28);color:#e2e8f0}.gbadge-ok{background:rgba(16,185,129,.18);border-color:rgba(52,211,153,.45);color:#a7f3d0}.gbadge-cyan{background:rgba(14,165,233,.18);border-color:rgba(56,189,248,.45);color:#bae6fd}.kpi-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:12px 0}.kpi{background:rgba(2,6,23,.42);border:1px solid rgba(148,163,184,.18);border-radius:13px;padding:11px 13px}.kpi-lbl{font-size:11.5px;color:#93c5fd;font-weight:600}.kpi-val{font-size:17px;font-weight:800;color:#f8fafc;margin-top:2px;direction:ltr;text-align:start}#l-fa:checked~.shell .kpi-val{text-align:end}.kpi-sub{font-size:11.5px;color:#94a3b8;margin-top:2px}.fgrid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:10px 0}.ffield label{display:block;font-size:13px;font-weight:600;color:#cbd5e1;margin-bottom:4px}.ffield select,.ffield input[type=text],textarea{width:100%;padding:8px 10px;border-radius:10px;border:1px solid rgba(148,163,184,.28);background:rgba(2,6,23,.62);color:#f1f5f9;font-size:13px;font-family:inherit}.ffield input[type=text],textarea,code{direction:ltr;text-align:left;font-family:ui-monospace,Consolas,monospace;font-size:12px}.ffield select option{background:#0f172a;color:#f1f5f9}textarea.one{height:38px;resize:none;user-select:all;-webkit-user-select:all}code{background:rgba(148,163,184,.16);color:#7dd3fc;padding:1px 6px;border-radius:5px}a.btn,button.btn{display:block;width:100%;text-align:center;background:linear-gradient(135deg,#0ea5e9,#6366f1);color:#fff;text-decoration:none;padding:10px 14px;border-radius:11px;margin:7px 0;font-weight:700;border:none;cursor:pointer;font-family:inherit;font-size:14px;box-shadow:0 8px 24px rgba(56,189,248,.24)}a.btn:hover,button.btn:hover{opacity:.95;transform:translateY(-1px)}.tscroll{overflow-x:auto;margin-top:6px}table{width:100%;border-collapse:collapse;font-size:13px}th,td{padding:8px 10px;border-bottom:1px solid rgba(148,163,184,.16);text-align:start;vertical-align:top}.ok{color:#34d399;font-weight:700}.bad{color:#fb7185;font-weight:700}.bottom-nav{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-top:18px;padding-top:12px;border-top:1px solid rgba(148,163,184,.2)}footer.credit{margin:26px 0 8px;text-align:center;font-size:12px;color:rgba(203,213,225,.6);direction:ltr}@media(max-width:640px){.fgrid{grid-template-columns:1fr}.kpi-grid{grid-template-columns:1fr 1fr}}.fa{display:none}#l-fa:checked~.shell span.fa{display:inline}#l-fa:checked~.shell a.navbtn.fa{display:inline-flex}#l-fa:checked~.shell div.fa,#l-fa:checked~.shell p.fa,#l-fa:checked~.shell form.fa,#l-fa:checked~.shell a.btn.fa{display:block}#l-en:checked~.shell .fa,#l-fa:checked~.shell .en{display:none!important}`;
+const PANEL_CSS = `*,*::before,*::after{box-sizing:border-box}html{scroll-behavior:smooth;color-scheme:dark}body{margin:0;min-height:100vh;font-family:system-ui,-apple-system,'Segoe UI',Roboto,Tahoma,sans-serif;color:#e6eefb;line-height:1.7;background:radial-gradient(820px circle at 10% 4%,rgba(56,189,248,.22),transparent 56%),radial-gradient(760px circle at 90% 8%,rgba(129,140,248,.22),transparent 56%),radial-gradient(680px circle at 50% 98%,rgba(16,185,129,.15),transparent 58%),linear-gradient(155deg,#030712 0%,#0b132b 48%,#060e1f 100%);background-attachment:fixed;overflow-x:hidden}.shell{padding:clamp(10px,2.4vw,20px) clamp(10px,2.6vw,18px) 48px}main{max-width:920px;margin:0 auto}.topbar{position:sticky;top:10px;z-index:40;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;background:rgba(12,19,36,.78);backdrop-filter:blur(24px) saturate(170%);-webkit-backdrop-filter:blur(24px) saturate(170%);border:1px solid rgba(148,163,184,.22);border-radius:16px;padding:9px 12px;margin-bottom:18px;box-shadow:0 16px 40px rgba(2,6,23,.52),inset 0 1px 0 rgba(255,255,255,.1)}.nav-group{display:flex;align-items:center;flex-wrap:wrap;gap:7px}.navbtn{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:38px;padding:7px 13px;border-radius:10px;font-size:13px;font-weight:600;text-decoration:none;background:rgba(255,255,255,.06);color:#e2e8f0;border:1px solid rgba(148,163,184,.24);cursor:pointer;user-select:none;transition:background .18s ease,border-color .18s ease,box-shadow .18s ease,transform .15s ease}.navbtn:hover{background:rgba(56,189,248,.18);border-color:rgba(125,211,252,.48);color:#fff;transform:translateY(-1px);box-shadow:0 6px 18px rgba(14,165,233,.18)}.navbtn:active{transform:translateY(0)}.navbtn-pri{background:linear-gradient(135deg,rgba(14,165,233,.22),rgba(99,102,241,.22));color:#e0f2fe;border-color:rgba(56,189,248,.42)}.navbtn-pri:hover{background:linear-gradient(135deg,rgba(14,165,233,.34),rgba(99,102,241,.32));border-color:rgba(125,211,252,.65)}nav.lang{display:inline-flex;align-items:center;gap:3px;padding:3px;border-radius:11px;background:rgba(2,6,23,.52);border:1px solid rgba(148,163,184,.2);font-size:12.5px}nav.lang label{cursor:pointer;padding:5px 12px;border-radius:8px;color:#93c5fd;font-weight:600;user-select:none;transition:background .18s,color .18s}#l-en:checked~.shell nav.lang label[for=l-en],#l-fa:checked~.shell nav.lang label[for=l-fa]{background:linear-gradient(135deg,rgba(14,165,233,.32),rgba(99,102,241,.32));color:#f0f9ff;box-shadow:0 2px 10px rgba(56,189,248,.22);font-weight:700}#l-fa:checked~.shell main{direction:rtl;font-family:Tahoma,system-ui,sans-serif}.gcard{background:rgba(14,22,40,.64);backdrop-filter:blur(24px) saturate(175%);-webkit-backdrop-filter:blur(24px) saturate(175%);border:1px solid rgba(148,163,184,.2);border-radius:20px;padding:clamp(15px,2.6vw,22px);margin:15px 0;box-shadow:0 22px 54px rgba(2,6,23,.55),inset 0 1px 0 rgba(255,255,255,.1)}.gcard-hero{background:linear-gradient(135deg,rgba(14,165,233,.16) 0%,rgba(99,102,241,.16) 52%,rgba(16,185,129,.11) 100%),rgba(14,22,40,.72);border-color:rgba(125,211,252,.28)}.gcard-ok{background:rgba(6,78,59,.42);border-color:rgba(52,211,153,.4);border-inline-start:4px solid #34d399}.gcard-warn{background:rgba(120,53,15,.42);border-color:rgba(251,191,36,.42);border-inline-start:4px solid #fbbf24}.gtitle{font-size:clamp(20px,3.2vw,26px);font-weight:800;margin:0 0 8px;letter-spacing:-.02em;background:linear-gradient(90deg,#f8fafc 0%,#7dd3fc 52%,#c7d2fe 100%);-webkit-background-clip:text;background-clip:text;color:transparent}.gsec{font-size:15.5px;font-weight:750;color:#f1f5f9;margin:0 0 10px;display:flex;align-items:center;flex-wrap:wrap;gap:8px}.gsec-sub{margin-top:22px;padding-top:16px;border-top:1px solid rgba(148,163,184,.18)}.muted{color:#94a3b8;font-size:13px}.gbadge{display:inline-flex;align-items:center;font-size:11.5px;font-weight:650;padding:3px 10px;border-radius:999px;background:rgba(148,163,184,.14);border:1px solid rgba(148,163,184,.26);color:#e2e8f0}.gbadge-ok{background:rgba(16,185,129,.18);border-color:rgba(52,211,153,.45);color:#a7f3d0}.gbadge-cyan{background:rgba(14,165,233,.18);border-color:rgba(56,189,248,.45);color:#bae6fd}.hero-route{display:inline-flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:6px;padding:6px 11px;border-radius:11px;background:rgba(2,6,23,.48);border:1px solid rgba(148,163,184,.18);font-size:12.5px;color:#cbd5e1}.kpi-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:11px;margin:14px 0}.kpi{background:rgba(10,17,34,.68);backdrop-filter:blur(16px);border:1px solid rgba(148,163,184,.2);border-radius:15px;padding:13px 15px;box-shadow:inset 0 1px 0 rgba(255,255,255,.07);transition:border-color .18s ease,transform .15s ease}.kpi:hover{border-color:rgba(125,211,252,.38);transform:translateY(-1px)}.kpi-lbl{font-size:11.5px;color:#7dd3fc;font-weight:650;letter-spacing:.01em}.kpi-val{font-size:19px;font-weight:800;color:#f8fafc;margin-top:3px;direction:ltr;text-align:start;font-variant-numeric:tabular-nums}#l-fa:checked~.shell .kpi-val{text-align:end}.kpi-sub{font-size:11.5px;color:#94a3b8;margin-top:2px}.fgrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 16px;margin:12px 0;align-items:end}.ffield{min-width:0;display:flex;flex-direction:column}.ffield>label{display:block;font-size:13px;font-weight:650;color:#d6e2f5;margin-bottom:6px;line-height:1.4}.ffield-inline{display:flex;align-items:stretch;gap:8px;min-width:0}.ffield-inline select{flex:1 1 auto;min-width:0}.ffield select,.ffield input[type=text],.ffield input[type=password],textarea{width:100%;min-height:44px;padding:9px 13px;border-radius:11px;border:1px solid rgba(148,163,184,.28);background:rgba(5,10,24,.78);color:#f1f5f9;font-size:13.5px;font-family:inherit;box-shadow:inset 0 1px 2px rgba(0,0,0,.35);transition:border-color .18s ease,box-shadow .18s ease,background-color .18s ease}.ffield select:hover,.ffield input[type=text]:hover,.ffield input[type=password]:hover,textarea:hover{border-color:rgba(148,163,184,.5);background:rgba(8,14,32,.88)}.ffield select:focus,.ffield input[type=text]:focus,.ffield input[type=password]:focus,textarea:focus{outline:none;border-color:#38bdf8;box-shadow:0 0 0 3px rgba(56,189,248,.22),inset 0 1px 2px rgba(0,0,0,.25);background:rgba(7,13,30,.95)}.ffield input[type=text]::placeholder,.ffield input[type=password]::placeholder,textarea::placeholder{color:#64748b;opacity:1}.ffield input[type=text],.ffield input[type=password],textarea,code{direction:ltr;text-align:left;font-family:ui-monospace,Consolas,'SFMono-Regular',monospace;font-size:12.5px}.ffield select{appearance:none;-webkit-appearance:none;cursor:pointer;padding-inline-end:36px;background-image:linear-gradient(45deg,transparent 50%,#7dd3fc 50%),linear-gradient(135deg,#7dd3fc 50%,transparent 50%);background-position:calc(100% - 18px) 50%,calc(100% - 13px) 50%;background-size:5px 5px,5px 5px;background-repeat:no-repeat}#l-fa:checked~.shell .ffield select{background-position:13px 50%,18px 50%}.ffield select option{background:#0f172a;color:#f1f5f9}.ffield-chk{align-self:end}.chk-card{display:flex;align-items:flex-start;gap:11px;min-height:44px;padding:10px 13px;border-radius:11px;border:1px solid rgba(148,163,184,.26);background:rgba(5,10,24,.7);cursor:pointer;transition:border-color .18s ease,background-color .18s ease,box-shadow .18s ease}.chk-card:hover{border-color:rgba(148,163,184,.5);background:rgba(12,20,40,.82)}.chk-card:has(input:checked){border-color:rgba(251,113,133,.58);background:rgba(136,19,55,.24);box-shadow:0 0 0 3px rgba(244,63,94,.14)}.chk-copy{display:flex;flex-direction:column;gap:2px;min-width:0}.chk-title{font-size:13px;font-weight:650;color:#e2e8f0;line-height:1.35}.chk-sub{font-size:12px;color:#94a3b8;line-height:1.45}.chk-inline{display:inline-flex;align-items:center;gap:8px;padding:4px 10px;margin-inline-start:6px;border-radius:9px;border:1px solid rgba(148,163,184,.26);background:rgba(5,10,24,.65);color:#e2e8f0;font-weight:600;cursor:pointer;vertical-align:middle}.chk-card input[type=checkbox],.chk-inline input[type=checkbox]{appearance:none;-webkit-appearance:none;flex:none;width:19px;height:19px;margin:1px 0 0;border-radius:6px;border:1.5px solid rgba(148,163,184,.55);background:rgba(2,6,23,.85);display:inline-grid;place-items:center;cursor:pointer;transition:background .16s ease,border-color .16s ease,box-shadow .16s ease}.chk-card input[type=checkbox]:checked,.chk-inline input[type=checkbox]:checked{background:linear-gradient(135deg,#f43f5e,#fb923c);border-color:#fda4af;box-shadow:0 2px 10px rgba(244,63,94,.32)}.chk-card input[type=checkbox]:checked::after,.chk-inline input[type=checkbox]:checked::after{content:"";width:5px;height:9px;border:solid #fff;border-width:0 2px 2px 0;transform:translateY(-1px) rotate(45deg)}.chk-card input[type=checkbox]:focus-visible,.chk-inline input[type=checkbox]:focus-visible{outline:2px solid #38bdf8;outline-offset:2px}textarea.one{min-height:42px;height:42px;resize:none;user-select:all;-webkit-user-select:all;padding:9px 12px}.link-item{background:rgba(4,9,22,.52);border:1px solid rgba(148,163,184,.18);border-radius:14px;padding:12px 14px;margin:10px 0}.gcard .gcard{margin:0 0 12px;padding:12px 15px;border-radius:13px;box-shadow:none}code{background:rgba(56,189,248,.13);color:#7dd3fc;padding:2px 7px;border-radius:6px;border:1px solid rgba(56,189,248,.18);overflow-wrap:anywhere}a.btn,button.btn{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;min-height:46px;text-align:center;background:linear-gradient(135deg,#0284c7 0%,#3b82f6 50%,#6366f1 100%);color:#fff;text-decoration:none;padding:11px 18px;border-radius:12px;margin:10px 0 4px;font-weight:750;border:1px solid rgba(125,211,252,.35);cursor:pointer;font-family:inherit;font-size:14px;letter-spacing:.01em;box-shadow:0 10px 26px rgba(37,99,235,.32),inset 0 1px 0 rgba(255,255,255,.24);transition:transform .16s ease,box-shadow .18s ease,filter .18s ease}a.btn:hover,button.btn:hover{filter:brightness(1.06);transform:translateY(-1px);box-shadow:0 14px 32px rgba(56,189,248,.38),inset 0 1px 0 rgba(255,255,255,.3)}a.btn:active,button.btn:active{transform:translateY(0)}a.btn:focus-visible,button.btn:focus-visible,.navbtn:focus-visible{outline:2px solid #7dd3fc;outline-offset:2px}.tscroll{overflow-x:auto;-webkit-overflow-scrolling:touch;margin-top:8px;border-radius:12px;border:1px solid rgba(148,163,184,.16);background:rgba(4,9,22,.48)}table{width:100%;border-collapse:collapse;font-size:13px}th,td{padding:10px 12px;border-bottom:1px solid rgba(148,163,184,.14);text-align:start;vertical-align:middle}thead th,tr:first-child th{background:rgba(30,41,59,.62);color:#cbd5e1;font-weight:700;font-size:12px}tbody tr:last-child td,tr:last-child td{border-bottom:0}.ok{color:#34d399;font-weight:700}.bad{color:#fb7185;font-weight:700}.bottom-nav{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-top:20px;padding-top:14px;border-top:1px solid rgba(148,163,184,.18)}footer.credit{margin:28px 0 8px;text-align:center;font-size:12px;color:rgba(203,213,225,.58);direction:ltr}@media(max-width:740px){.fgrid{grid-template-columns:1fr}.kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.topbar{top:6px;padding:8px 10px}}@media(max-width:460px){.topbar{justify-content:center}.nav-group{justify-content:center;width:100%}.navbtn{flex:1 1 auto;font-size:12.5px;padding:7px 10px}.ffield-inline{flex-wrap:wrap}.ffield-inline .scan-launch{width:100%}.bottom-nav{justify-content:center}}.fa{display:none}#l-fa:checked~.shell span.fa{display:inline}#l-fa:checked~.shell a.navbtn.fa{display:inline-flex}#l-fa:checked~.shell a.btn.fa{display:flex}#l-fa:checked~.shell div.fa,#l-fa:checked~.shell p.fa,#l-fa:checked~.shell form.fa{display:block}#l-en:checked~.shell .fa,#l-fa:checked~.shell .en{display:none!important}`;
 
 function bi(en, fa) {
   return `<span class="en">${en}</span><span class="fa">${fa}</span>`;
 }
 
-function renderPanelHtml(cfg, stats, startedAt, lang, savedState, doctorResult) {
+function renderAntiDpiFields(cfg, lang) {
   const fa = lang === "fa";
-  const baseHref = "/" + encodeURIComponent(cfg.panelKey);
-  const saveAction = baseHref + "/save";
+  const values = outboundEnv(cfg);
+  const field = (key, title, control) => {
+    const name = key.toLowerCase();
+    const id = `p-${name}-${lang}`;
+    return `<div class="ffield"><label for="${id}">${title} (${key})</label>${control(id, name)}</div>`;
+  };
+  const select = (key, title, modes, labels) => field(key, title, (id, name) => {
+    const selHtml = `<select id="${id}" name="${name}">${modes.map((mode, i) => `<option value="${mode}"${values[key] === mode ? " selected" : ""}>${labels[i]}</option>`).join("")}</select>`;
+    if (key === "UPSTREAM_DNS_MODE") {
+      return `<div class="ffield-inline">${selHtml}<a class="scan-launch" href="?scanner=1${fa ? "&amp;lang=fa" : ""}" aria-haspopup="dialog">IP Scanner</a></div>`;
+    }
+    return selHtml;
+  });
+  const text = (key, title, placeholder, limit, value = values[key]) => field(key, title, (id, name) =>
+    `<input type="text" spellcheck="false" id="${id}" name="${name}" value="${escapeHtml(value)}" placeholder="${placeholder}" maxlength="${limit}" dir="ltr">`);
+  const hiddenDoh = !!cfg.upstreamDoh?.search;
+  return `<div class="gsec gsec-sub">${fa ? "تنظیمات ضد DPI و DNS" : "Anti-DPI &amp; DNS Settings"}</div>
+<div class="fgrid">
+  ${select("TLS_FRAGMENT_MODE", fa ? "تقسیم ClientHello" : "ClientHello fragmentation", TLS_FRAGMENT_MODES,
+    fa ? ["خاموش", "نوشتن قطعه‌ای TCP", "تقسیم رکورد TLS", "هر دو"] : ["Off", "TCP writes", "TLS records", "Both"])}
+  ${text("TLS_FRAGMENT_LEN", fa ? "اندازه قطعه (بایت)" : "Fragment length (bytes)", "4-12", 7)}
+  ${text("TLS_FRAGMENT_DELAY_MS", fa ? "فاصله ارسال TCP (میلی‌ثانیه)" : "Delay between TCP writes (ms)", "2-8", 7)}
+  ${select("UPSTREAM_DNS_MODE", fa ? "روش DNS بالادست" : "Upstream DNS mode", DNS_MODES,
+    fa ? ["سیستم", "سفارشی / SmartDNS", "DNS روی HTTPS", "مجموعه آی‌پی تمیز"] : ["System", "Custom / SmartDNS", "DNS over HTTPS", "Clean IP pool"])}
+  ${text("UPSTREAM_DNS", fa ? "سرورهای DNS سفارشی" : "Custom DNS servers", "178.22.122.100,185.51.200.2", 512)}
+  ${text("UPSTREAM_DOH", fa ? "آدرس DoH" : "DoH endpoint", "https://dns.google/resolve", 2048, hiddenDoh ? "" : values.UPSTREAM_DOH)}
+  ${text("UPSTREAM_DOH_IP", fa ? "آی‌پی ثابت DoH (اختیاری)" : "DoH endpoint IP (optional)", "1.1.1.1", 47)}
+  ${text("UPSTREAM_IPS", fa ? "فهرست آی‌پی تمیز (حداکثر ۳۲)" : "Clean IP list (up to 32)", "104.16.132.229,104.16.133.229", 1536)}
+  ${field("UPSTREAM_PROXY", fa ? "پروکسی خروجی" : "Outbound proxy", (id, name) =>
+    `<input type="password" id="${id}" name="${name}" placeholder="socks5h://127.0.0.1:1080" autocomplete="new-password" maxlength="2048" dir="ltr">`)}
+  <div class="ffield ffield-chk"><label class="chk-card"><input type="checkbox" name="clear_upstream_proxy" value="1"><span class="chk-copy"><span class="chk-title">${fa ? "حذف پروکسی خروجی" : "Remove outbound proxy"}</span><span class="chk-sub">${cfg.upstreamProxy ? (fa ? "پروکسی فعال است. برای حفظ آن، فیلد کنار را خالی بگذارید." : "Proxy active. Leave the field blank to keep it.") : (fa ? "پروکسی تنظیم نشده است." : "No proxy configured.")}</span></span></label></div>
+</div>
+<p class="muted" style="margin:6px 0 4px">${fa ? "آی‌پی ثابت UPSTREAM_IP بر روش DNS اولویت دارد. بررسی گواهی TLS همیشه فعال است." : "A pinned UPSTREAM_IP takes precedence over DNS mode. TLS certificate verification stays on."}</p>
+${hiddenDoh ? `<p class="muted" style="margin:4px 0">${fa ? "آدرس DoH حاوی پارامتر خصوصی است؛ برای حفظ آن فیلد را خالی بگذارید." : "The DoH URL has private query parameters. Leave that field blank to keep it."} <label class="chk-inline"><input type="checkbox" name="clear_upstream_doh" value="1"><span>${fa ? "حذف آدرس DoH" : "Remove DoH endpoint"}</span></label></p>` : ""}`;
+}
+
+function renderDpiReport(report, csrf) {
+  if (!report) return "";
+  const winner = report.recommendation;
+  return `<div class="gcard ${winner ? "gcard-ok" : "gcard-warn"}">
+  <div class="gsec">${bi("Auto-DPI Strategy Benchmark", "آزمون روش‌های ضد DPI")}</div>
+  <p class="muted">${bi("Live probe:", "بررسی زنده:")} ${escapeHtml(report.protocol)}</p>
+  <div class="tscroll"><table><thead><tr><th>${bi("Strategy", "روش")}</th><th>${bi("Status", "وضعیت")}</th><th>${bi("Latency (ms)", "تاخیر (میلی‌ثانیه)")}</th></tr></thead>
+  <tbody>${report.strategies.map((row) => `<tr><td>${bi(escapeHtml(row.labelEn), escapeHtml(row.labelFa))}</td><td class="${row.ok ? "ok" : "bad"}">${row.ok ? bi("OK", "موفق") : bi("FAIL", "ناموفق")} <code>${escapeHtml(row.status)}</code></td><td>${row.ms}</td></tr>`).join("")}</tbody></table></div>
+  ${winner ? `<p>${bi("Recommended:", "پیشنهاد:")} <b>${bi(escapeHtml(winner.labelEn), escapeHtml(winner.labelFa))}</b></p>` : `<p>${bi("No strategy passed. Settings have not changed.", "هیچ روشی موفق نشد. تنظیمات تغییر نکرد.")}</p>`}
+  ${report.ticket ? ["en", "fa"].map((lang) => `<form class="${lang}" method="POST" action="?save=1">
+  <input type="hidden" name="lang" value="${lang}"><input type="hidden" name="_csrf" value="${csrf}"><input type="hidden" name="dpi_ticket" value="${report.ticket}">
+  <p class="muted">${lang === "fa" ? "اعمال مسیر پیشنهادی ممکن است آی‌پی ثابت یا پروکسی فعلی را حذف کند." : "Applying the winning route may clear the current pinned IP or outbound proxy."}</p>
+  <button class="btn" type="submit">${lang === "fa" ? "اعمال زنده مسیر پیشنهادی" : "Apply Recommendation Live"}</button></form>`).join("") : ""}
+</div>`;
+}
+
+function renderPanelHtml(cfg, stats, startedAt, lang, savedState, doctorResult, dpiResult, { scanner, formCfg = cfg } = {}) {
+  const fa = lang === "fa";
   const csrf = issuePanelCsrf(cfg);
   const sel = (a, b) => (a === b ? " selected" : "");
 
@@ -787,18 +944,20 @@ function renderPanelHtml(cfg, stats, startedAt, lang, savedState, doctorResult) 
     )}</div>`;
   }
 
-  const headerNav = `<a class="navbtn navbtn-pri en" href="${escapeHtml(baseHref + "?doctor=1")}">&#129658; Run 5-Stage Doctor</a>`
-    + `<a class="navbtn navbtn-pri fa" href="${escapeHtml(baseHref + "?doctor=1&lang=fa")}">&#129658; اجرای عیب‌یاب ۵ مرحله‌ای</a>`
-    + `<a class="navbtn en" href="${escapeHtml(baseHref)}">&#8635; Refresh</a>`
-    + `<a class="navbtn fa" href="${escapeHtml(baseHref + "?lang=fa")}">&#8635; به‌روزرسانی</a>`
+  const headerNav = `<a class="navbtn navbtn-pri en" href="?doctor=1">&#129658; Run 5-Stage Doctor</a>`
+    + `<a class="navbtn navbtn-pri fa" href="?doctor=1&amp;lang=fa">&#129658; اجرای عیب‌یاب ۵ مرحله‌ای</a>`
+    + `<a class="navbtn navbtn-pri en" href="?autodpi=1">Run Auto-DPI</a>`
+    + `<a class="navbtn navbtn-pri fa" href="?autodpi=1&amp;lang=fa">آزمون ضد DPI</a>`
+    + `<a class="navbtn en" href="?">&#8635; Refresh</a>`
+    + `<a class="navbtn fa" href="?lang=fa">&#8635; به‌روزرسانی</a>`
     + `<a class="navbtn en" href="/" target="_blank" rel="noopener">&#127760; Decoy Site</a>`
     + `<a class="navbtn fa" href="/" target="_blank" rel="noopener">&#127760; سایت پوششی</a>`;
 
-  const linksCard = cfg.proxySecret
+  const linksCard = doctorResult || dpiResult || scanner || savedState === "scan_import" ? "" : cfg.proxySecret
     ? `<div class="gcard"><div class="gsec">${bi("Ready Iran Tunnel Telegram Links", "لینک‌های آماده تلگرام (مسیر سرور ایران)")} <span class="gbadge gbadge-ok">${bi("1-Click Select", "انتخاب با یک کلیک")}</span></div>`
       + cfg.publicDomains.map((dom) => {
         const link = `tg://webproxy?server=${encodeURIComponent(dom)}&secret=${cfg.proxySecret}`;
-        return `<div style="margin:10px 0"><div class="muted" style="margin-bottom:4px"><code>${escapeHtml(dom)}</code></div>
+        return `<div class="link-item"><div class="muted" style="margin-bottom:6px"><code>${escapeHtml(dom)}</code></div>
 <a class="btn en" href="${escapeHtml(link)}">Connect in Telegram via ${escapeHtml(dom)}</a>
 <a class="btn fa" href="${escapeHtml(link)}">اتصال در تلگرام از طریق ${escapeHtml(dom)}</a>
 <textarea class="one" readonly>${escapeHtml(link)}</textarea></div>`;
@@ -808,67 +967,69 @@ function renderPanelHtml(cfg, stats, startedAt, lang, savedState, doctorResult) 
       "برای نمایش دکمه اتصال یک‌کلیکه تلگرام، مقدار <code>PROXY_SECRET</code> را از Tunnel Mode پروکسی‌گشا در فایل <code>.env</code> قرار دهید."
     )}</p></div>`;
 
-  const formEn = `<form class="en" method="POST" action="${escapeHtml(saveAction)}">
+  const formEn = `<form class="en" method="POST" action="?save=1">
 <input type="hidden" name="_csrf" value="${escapeHtml(csrf)}">
 <input type="hidden" name="lang" value="en">
 <div class="fgrid">
   <div class="ffield">
     <label for="p-prof-en">Network / Media Profile (TUNNEL_PROFILE)</label>
     <select id="p-prof-en" name="tunnel_profile">
-      <option value="video"${sel(cfg.profile, "video")}>Video &amp; High-Throughput (512 KB buffer, 5m idle)</option>
-      <option value="balanced"${sel(cfg.profile, "balanced")}>Balanced (256 KB buffer, 3m idle — default)</option>
-      <option value="mobile"${sel(cfg.profile, "mobile")}>Mobile / Irancell &amp; Lossy Links (64 KB buffer, fast keepalive)</option>
+      <option value="video"${sel(formCfg.profile, "video")}>Video &amp; High-Throughput (512 KB buffer, 5m idle)</option>
+      <option value="balanced"${sel(formCfg.profile, "balanced")}>Balanced (256 KB buffer, 3m idle — default)</option>
+      <option value="mobile"${sel(formCfg.profile, "mobile")}>Mobile / Irancell &amp; Lossy Links (64 KB buffer, fast keepalive)</option>
     </select>
   </div>
   <div class="ffield">
-    <label for="p-fam-en">Upstream IP Stack to Cloudflare (UPSTREAM_FAMILY)</label>
+    <label for="p-fam-en">Upstream IP Family (UPSTREAM_FAMILY)</label>
     <select id="p-fam-en" name="upstream_family">
-      <option value="4"${sel(cfg.upstreamFamily, "4")}>IPv4 Only (recommended — avoids RELAY_IP IPv6 mismatches)</option>
-      <option value="auto"${sel(cfg.upstreamFamily, "auto")}>Auto (system IPv4 / IPv6)</option>
-      <option value="6"${sel(cfg.upstreamFamily, "6")}>IPv6 Only</option>
+      <option value="4"${sel(formCfg.upstreamFamily, "4")}>IPv4 Only (recommended — avoids RELAY_IP IPv6 mismatches)</option>
+      <option value="auto"${sel(formCfg.upstreamFamily, "auto")}>Auto (system IPv4 / IPv6)</option>
+      <option value="6"${sel(formCfg.upstreamFamily, "6")}>IPv6 Only</option>
     </select>
   </div>
   <div class="ffield">
-    <label for="p-ip-en">Clean Cloudflare IP Override (UPSTREAM_IP, optional)</label>
-    <input type="text" id="p-ip-en" name="upstream_ip" value="${escapeHtml(cfg.upstreamIp)}" placeholder="Leave blank for automatic DNS (e.g. 104.16.x.x)">
+    <label for="p-ip-en">Pinned Upstream IP (UPSTREAM_IP, optional)</label>
+    <input type="text" id="p-ip-en" name="upstream_ip" value="${escapeHtml(formCfg.upstreamIp)}" placeholder="Leave blank for DNS or an IP pool">
   </div>
   <div class="ffield">
     <label for="p-buf-en">Custom Socket Buffer KB (TCP_BUFFER_KB, optional 16–1024)</label>
-    <input type="text" id="p-buf-en" name="tcp_buffer_kb" value="" placeholder="Auto from profile (${cfg.tcpBufferKb} KB active)">
+    <input type="text" id="p-buf-en" name="tcp_buffer_kb" value="${formCfg.tcpBufferOverrideKb || ""}" placeholder="Auto from profile (${cfg.tcpBufferKb} KB active)">
   </div>
 </div>
+${renderAntiDpiFields(formCfg, "en")}
 <button class="btn" type="submit">Apply Live &amp; Save Settings</button>
 </form>`;
 
-  const formFa = `<form class="fa" method="POST" action="${escapeHtml(saveAction)}">
+  const formFa = `<form class="fa" method="POST" action="?save=1">
 <input type="hidden" name="_csrf" value="${escapeHtml(csrf)}">
 <input type="hidden" name="lang" value="fa">
 <div class="fgrid">
   <div class="ffield">
     <label for="p-prof-fa">پروفایل شبکه و دانلود (TUNNEL_PROFILE)</label>
     <select id="p-prof-fa" name="tunnel_profile">
-      <option value="video"${sel(cfg.profile, "video")}>دانلود فیلم و ترافیک سنگین (بافر ۵۱۲ کیلوبایت، تایم‌اوت ۵ دقیقه)</option>
-      <option value="balanced"${sel(cfg.profile, "balanced")}>متعادل (بافر ۲۵۶ کیلوبایت، تایم‌اوت ۳ دقیقه — پیش‌فرض)</option>
-      <option value="mobile"${sel(cfg.profile, "mobile")}>موبایل، ایرانسل و خطوط با پکت‌لاس (بافر ۶۴ کیلوبایت، KeepAlive سریع)</option>
+      <option value="video"${sel(formCfg.profile, "video")}>دانلود فیلم و ترافیک سنگین (بافر ۵۱۲ کیلوبایت، تایم‌اوت ۵ دقیقه)</option>
+      <option value="balanced"${sel(formCfg.profile, "balanced")}>متعادل (بافر ۲۵۶ کیلوبایت، تایم‌اوت ۳ دقیقه — پیش‌فرض)</option>
+      <option value="mobile"${sel(formCfg.profile, "mobile")}>موبایل، ایرانسل و خطوط با پکت‌لاس (بافر ۶۴ کیلوبایت، KeepAlive سریع)</option>
     </select>
   </div>
   <div class="ffield">
-    <label for="p-fam-fa">مسیر ارتباطی به کلودفلر (UPSTREAM_FAMILY)</label>
+    <label for="p-fam-fa">خانوادهٔ IP بالادست (UPSTREAM_FAMILY)</label>
     <select id="p-fam-fa" name="upstream_family">
-      <option value="4"${sel(cfg.upstreamFamily, "4")}>فقط IPv4 (پیشنهادی — جلوگیری از خطای IPv6 در RELAY_IP)</option>
-      <option value="auto"${sel(cfg.upstreamFamily, "auto")}>خودکار (IPv4 / IPv6 سیستم)</option>
-      <option value="6"${sel(cfg.upstreamFamily, "6")}>فقط IPv6</option>
+      <option value="4"${sel(formCfg.upstreamFamily, "4")}>فقط IPv4 (پیشنهادی — جلوگیری از خطای IPv6 در RELAY_IP)</option>
+      <option value="auto"${sel(formCfg.upstreamFamily, "auto")}>خودکار (IPv4 / IPv6 سیستم)</option>
+      <option value="6"${sel(formCfg.upstreamFamily, "6")}>فقط IPv6</option>
     </select>
   </div>
   <div class="ffield">
-    <label for="p-ip-fa">آی‌پی تمیز کلودفلر (UPSTREAM_IP — اختیاری)</label>
-    <input type="text" id="p-ip-fa" name="upstream_ip" value="${escapeHtml(cfg.upstreamIp)}" placeholder="خالی بگذارید برای DNS خودکار (مثلاً 104.16.x.x)">
+    <label for="p-ip-fa">آی‌پی ثابت بالادست (UPSTREAM_IP، اختیاری)</label>
+    <input type="text" id="p-ip-fa" name="upstream_ip" value="${escapeHtml(formCfg.upstreamIp)}" placeholder="برای استفاده از DNS یا فهرست آی‌پی خالی بگذارید">
   </div>
   <div class="ffield">
     <label for="p-buf-fa">بافر دستی سوکت به کیلوبایت (TCP_BUFFER_KB — اختیاری ۱۶ تا ۱۰۲۴)</label>
-    <input type="text" id="p-buf-fa" name="tcp_buffer_kb" value="" placeholder="خودکار از پروفایل (فعلی: ${cfg.tcpBufferKb} KB)">
+    <input type="text" id="p-buf-fa" name="tcp_buffer_kb" value="${formCfg.tcpBufferOverrideKb || ""}" placeholder="خودکار از پروفایل (فعلی: ${cfg.tcpBufferKb} KB)">
   </div>
 </div>
+${renderAntiDpiFields(formCfg, "fa")}
 <button class="btn" type="submit">اعمال زنده و ذخیره تنظیمات</button>
 </form>`;
 
@@ -876,19 +1037,19 @@ function renderPanelHtml(cfg, stats, startedAt, lang, savedState, doctorResult) 
     ? `<div class="gcard ${doctorResult.ok ? "gcard-ok" : "gcard-warn"}">
   <div class="gsec">${bi("5-Stage Live Doctor Report", "گزارش زنده عیب‌یاب ۵ مرحله‌ای")} <span class="gbadge ${doctorResult.ok ? "gbadge-ok" : ""}">${doctorResult.ok ? bi("ALL PASS", "همه مراحل موفق") : bi("ISSUES FOUND", "نیاز به بررسی")}</span></div>
   <div class="nav-group" style="margin-bottom:8px">
-    <a class="navbtn navbtn-pri en" href="${escapeHtml(baseHref + "?doctor=1")}">&#8635; Run Doctor Again</a>
-    <a class="navbtn navbtn-pri fa" href="${escapeHtml(baseHref + "?doctor=1&lang=fa")}">&#8635; اجرای مجدد عیب‌یاب</a>
-    <a class="navbtn en" href="${escapeHtml(baseHref)}">&#10005; Clear Report</a>
-    <a class="navbtn fa" href="${escapeHtml(baseHref + "?lang=fa")}">&#10005; بستن گزارش</a>
+    <a class="navbtn navbtn-pri en" href="?doctor=1">&#8635; Run Doctor Again</a>
+    <a class="navbtn navbtn-pri fa" href="?doctor=1&amp;lang=fa">&#8635; اجرای مجدد عیب‌یاب</a>
+    <a class="navbtn en" href="?">&#10005; Clear Report</a>
+    <a class="navbtn fa" href="?lang=fa">&#10005; بستن گزارش</a>
   </div>
   <div class="tscroll"><table><tr><th>${bi("Check", "بررسی")}</th><th>${bi("Status", "وضعیت")}</th><th>${bi("Detail", "جزئیات")}</th></tr>
   ${doctorResult.checks.map((c) => `<tr><td>${bi(escapeHtml(c.labelEn), escapeHtml(c.labelFa))}</td><td class="${c.ok ? "ok" : "bad"}">${c.ok ? bi("OK", "موفق") : bi("FAIL", "خطا")}</td><td class="muted">${bi(escapeHtml(c.detailEn), escapeHtml(c.detailFa))}</td></tr>`).join("")}
   </table></div></div>`
     : "";
 
-  return `<!doctype html><html lang="${fa ? "fa" : "en"}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${fa ? "پنل مدیریت TunnelGosha" : "TunnelGosha Control Panel"}</title><style>${PANEL_CSS}</style></head><body>
+  return `<!doctype html><html lang="${fa ? "fa" : "en"}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${fa ? "پنل مدیریت TunnelGosha" : "TunnelGosha Control Panel"}</title><style>${PANEL_CSS}${SCANNER_CSS}</style></head><body>
 <input type="radio" name="l" id="l-en" hidden${fa ? "" : " checked"}><input type="radio" name="l" id="l-fa" hidden${fa ? " checked" : ""}>
-<div class="shell" id="top"><main>
+<div class="shell" id="top"${scanner ? " inert" : ""}><main>
 <header class="topbar"><div class="nav-group">${headerNav}</div><nav class="lang"><label for="l-en">English</label><label for="l-fa">فارسی</label></nav></header>
 <div class="gcard gcard-hero">
   <h1 class="gtitle">${bi("TunnelGosha Control Panel", "پنل مدیریت TunnelGosha (سرور ایران)")}</h1>
@@ -897,8 +1058,10 @@ function renderPanelHtml(cfg, stats, startedAt, lang, savedState, doctorResult) 
     <span class="gbadge gbadge-cyan">${bi("Profile: " + escapeHtml(cfg.profile), "پروفایل: " + escapeHtml(cfg.profile))}</span>
     <span class="gbadge">${bi("Upstream: IPv" + escapeHtml(cfg.upstreamFamily === "auto" ? "4/6" : cfg.upstreamFamily), "مسیر کلودفلر: IPv" + escapeHtml(cfg.upstreamFamily === "auto" ? "4/6" : cfg.upstreamFamily))}</span>
     <span class="gbadge">${cfg.tcpBufferKb} KB</span>
+    <span class="gbadge">DNS: ${cfg.upstreamIp ? "pinned" : cfg.upstreamDnsMode}</span>
+    <span class="gbadge">TLS: ${cfg.upstreamIsHttps ? cfg.tlsFragmentMode : "off"}</span>
   </div>
-  <p class="muted" style="margin:0">${bi("Relay domain(s):", "دامنه سرور ایران:")} <code>${escapeHtml(cfg.publicDomains.join(", "))}</code> &rarr; <code>${escapeHtml(cfg.upstreamUrl.origin)}</code></p>
+  <div class="hero-route">${bi("Relay domain(s):", "دامنه سرور ایران:")} <code>${escapeHtml(cfg.publicDomains.join(", "))}</code> <span aria-hidden="true">&rarr;</span> <code>${escapeHtml(cfg.upstreamUrl.origin)}</code></div>
 </div>
 ${banner}
 <div class="kpi-grid">
@@ -908,22 +1071,26 @@ ${banner}
   <div class="kpi"><div class="kpi-lbl">${bi("Uptime", "مدت فعالیت")}</div><div class="kpi-val">${escapeHtml(fmtDuration((Date.now() - startedAt) / 1000))}</div><div class="kpi-sub">${bi("ws-rejected: " + stats.wsRejected, "WS ردشده: " + stats.wsRejected)}</div></div>
 </div>
 ${doctorCard}
+${renderDpiReport(dpiResult, csrf)}
 ${linksCard}
-<div class="gcard">
+<div class="gcard" id="dns-settings">
   <div class="gsec">${bi("Live Performance &amp; Network Tuning", "تنظیمات زنده سرعت، فیلم و شبکه")}</div>
+  ${savedState === "scan_import" ? `<p class="gcard gcard-ok" role="status">${bi(
+    "Verified results were copied into this form only. Review the DNS mode, IP family and pin, then save to activate them.",
+    "نتایج تأییدشده فقط در این فرم قرار گرفتند. روش DNS، خانوادهٔ IP و آی‌پی ثابت را بررسی کنید؛ برای فعال شدن، فرم را ذخیره کنید."
+  )}</p>` : ""}
   <p class="muted" style="margin:0 0 8px">${bi(
     "Switch profiles live with zero SSH needed. Use <b>Video</b> for faster media downloads, <b>Mobile</b> for Irancell / lossy links, or pin a clean Cloudflare IP.",
     "بدون نیاز به SSH پروفایل شبکه را زنده تغییر دهید. برای دانلود سریع‌تر فیلم حالت <b>Video</b>، برای ایرانسل حالت <b>Mobile</b>، یا برای مسیر بهتر آی‌پی تمیز کلودفلر وارد کنید."
   )}</p>
-  ${formEn}
-  ${formFa}
+  ${scanner ? "" : formEn + "\n" + formFa}
 </div>
 <div class="bottom-nav">
   <div class="nav-group">${headerNav}</div>
   <a class="navbtn" href="#top">${bi("&uarr; Back to Top", "&uarr; بازگشت به بالا")}</a>
 </div>
 <footer class="credit">TunnelGosha v${escapeHtml(VERSION)} &middot; Zero-JS Secret Panel &middot; Companion for ProxyGosha</footer>
-</main></div></body></html>`;
+</main></div>${scanner ? renderScannerPanel({ ...scanner, lang, csrf }) : ""}</body></html>`;
 }
 
 /**
@@ -939,6 +1106,7 @@ export function createTunnelServer(config) {
     upstreamErrors: 0
   };
   const openWsSockets = new Set();
+  let pendingWs = 0;
 
   const log = (msg) => {
     if (!config.quiet) {
@@ -946,7 +1114,10 @@ export function createTunnelServer(config) {
     }
   };
 
-  let upstreamAgent = buildUpstreamAgent(config);
+  let outbound = createOutbound({ ...config }, { probePool: true });
+  let dpiRun;
+  let latestDpi;
+  const scans = new Map();
 
   const carrierPaths = new Set([
     config.sessionPath,
@@ -958,38 +1129,81 @@ export function createTunnelServer(config) {
   ]);
   const wsPaths = new Set([config.wsPath, "/api/v1/ws"]);
 
-  function applyLiveTuning(nextProfile, nextFamily, nextUpstreamIp, nextBufKb) {
-    const prof = TUNNEL_PROFILES[nextProfile] || TUNNEL_PROFILES.balanced;
-    config.profile = prof.id;
-    config.upstreamFamily = nextFamily;
-    config.upstreamIp = nextUpstreamIp;
-    config.tcpBufferKb = nextBufKb || prof.tcpBufferKb;
-    config.tcpBufferBytes = config.tcpBufferKb * 1024;
-    config.wsIdleTimeoutMs = prof.wsIdleTimeoutMs;
-    config.wsKeepAliveMs = prof.wsKeepAliveMs;
-    config.wsHandshakeTimeoutMs = prof.wsHandshakeTimeoutMs;
-    config.requestTimeoutMs = prof.requestTimeoutMs;
-    config.maxWsConns = prof.maxWsConns;
+  function prepareSettings(updates, forceProfile = false) {
+    const values = {
+      ...outboundEnv(config),
+      TUNNEL_PROFILE: config.profile,
+      UPSTREAM_FAMILY: config.upstreamFamily,
+      UPSTREAM_IP: config.upstreamIp,
+      TCP_BUFFER_KB: config.tcpBufferOverrideKb ? String(config.tcpBufferOverrideKb) : "",
+      ...updates
+    };
+    const profile = values.TUNNEL_PROFILE.trim().toLowerCase();
+    const upstreamFamily = values.UPSTREAM_FAMILY.trim().toLowerCase();
+    const upstreamIp = values.UPSTREAM_IP.trim().replace(/^\[|\]$/g, "");
+    const bufRaw = values.TCP_BUFFER_KB.trim();
+    const tcpBufferOverrideKb = Number(bufRaw);
+    if (!Object.hasOwn(TUNNEL_PROFILES, profile) || !["4", "6", "auto"].includes(upstreamFamily) ||
+        (upstreamIp && !isValidIp(upstreamIp)) || (bufRaw && (!/^\d{1,4}$/.test(bufRaw) || tcpBufferOverrideKb < 16 || tcpBufferOverrideKb > 1024))) {
+      throw new Error("Invalid tuning settings.");
+    }
+    const prof = TUNNEL_PROFILES[profile];
+    const tcpBufferKb = tcpBufferOverrideKb || prof.tcpBufferKb;
+    return {
+      ...config, profile, upstreamFamily, upstreamIp, tcpBufferKb, tcpBufferOverrideKb, tcpBufferBytes: tcpBufferKb * 1024,
+      ...loadOutboundConfig(values, { upstreamIp, upstreamFamily }),
+      ...(forceProfile || profile !== config.profile ? {
+        wsIdleTimeoutMs: prof.wsIdleTimeoutMs, wsKeepAliveMs: prof.wsKeepAliveMs,
+        wsHandshakeTimeoutMs: prof.wsHandshakeTimeoutMs, requestTimeoutMs: prof.requestTimeoutMs, maxWsConns: prof.maxWsConns
+      } : {})
+    };
+  }
 
-    const oldAgent = upstreamAgent;
-    upstreamAgent = buildUpstreamAgent(config);
-    setTimeout(() => { try { oldAgent.destroy(); } catch (_) {} }, 5000).unref();
+  function applySettings(updates, forceProfile = false) {
+    const next = prepareSettings(updates, forceProfile);
+    const { profile, upstreamFamily, upstreamIp, tcpBufferKb, tcpBufferOverrideKb } = next;
+    const replacement = createOutbound(next, { probePool: true });
 
     let persisted = false;
     if (config.envFile) {
+      const normalized = {
+        ...outboundEnv(next), TUNNEL_PROFILE: profile, UPSTREAM_FAMILY: upstreamFamily, UPSTREAM_IP: upstreamIp,
+        TCP_BUFFER_KB: tcpBufferOverrideKb || ""
+      };
       try {
-        persisted = updateDotEnvFile(config.envFile, {
-          TUNNEL_PROFILE: config.profile,
-          UPSTREAM_FAMILY: config.upstreamFamily,
-          UPSTREAM_IP: config.upstreamIp,
-          TCP_BUFFER_KB: nextBufKb ? String(nextBufKb) : ""
-        });
-      } catch (_) {
-        persisted = false;
-      }
+        persisted = updateDotEnvFile(config.envFile, Object.fromEntries(Object.keys(updates).map((key) => [key, normalized[key]])));
+      } catch (_) {}
     }
-    log(`live tuning updated: profile=${config.profile} family=${config.upstreamFamily} buf=${config.tcpBufferKb}KB persisted=${persisted}`);
+    const oldOutbound = outbound;
+    Object.assign(config, next);
+    outbound = replacement;
+    latestDpi = null;
+    for (const { job } of scans.values()) if (job.state === "running") job.cancel();
+    oldOutbound.retire();
+    log(`live tuning updated: profile=${profile} family=${upstreamFamily} dns=${upstreamIp ? "pinned" : next.upstreamDnsMode} tls=${next.tlsFragmentMode} proxy=${!!next.upstreamProxy} persisted=${persisted}`);
     return persisted;
+  }
+
+  function applyLiveTuning(nextProfile, nextFamily, nextUpstreamIp, nextBufKb) {
+    return applySettings({
+      TUNNEL_PROFILE: Object.hasOwn(TUNNEL_PROFILES, nextProfile) ? nextProfile : "balanced",
+      UPSTREAM_FAMILY: String(nextFamily),
+      UPSTREAM_IP: nextUpstreamIp || "",
+      TCP_BUFFER_KB: nextBufKb ? String(nextBufKb) : ""
+    }, true);
+  }
+
+  function benchmarkPanel() {
+    const route = outbound;
+    if (dpiRun?.route === route) return dpiRun.promise;
+    const promise = runAutoDpiTest({ ...config }).then((report) => {
+      if (outbound !== route || !report.recommendation) return report;
+      const ticket = crypto.randomBytes(16).toString("base64url");
+      latestDpi = { ticket, winner: report.recommendation.id, expiresAt: Date.now() + 5 * 60000 };
+      return { ...report, ticket };
+    }).finally(() => { if (dpiRun?.promise === promise) dpiRun = null; });
+    dpiRun = { route, promise };
+    return promise;
   }
 
   function matchPanelRoute(pathname) {
@@ -1007,29 +1221,44 @@ export function createTunnelServer(config) {
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
       "X-Robots-Tag": "noindex, nofollow",
-      "Referrer-Policy": allowForm ? "same-origin" : "no-referrer",
+      "Referrer-Policy": "no-referrer",
       "X-Content-Type-Options": "nosniff",
       "X-Frame-Options": "DENY",
       "Content-Security-Policy": `default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action ${allowForm ? "'self'" : "'none'"}; frame-ancestors 'none'`
     };
   }
 
+  function canImportScan(run) {
+    return run?.job.state === "done" && run.route === outbound && Date.now() - run.job.finishedAt <= 30 * 60000;
+  }
+
+  function activeScanTab() {
+    return [...scans].find(([, { job }]) => job.state === "running")?.[0];
+  }
+
   async function handlePanelRequest(req, res, parsed, route, method) {
     const lang = parsed.searchParams.get("lang") === "fa" ? "fa" : "en";
-    const baseHref = "/" + encodeURIComponent(config.panelKey);
+    const scannerRequested = route === "panel" && parsed.searchParams.get("scanner") === "1";
+    const scannerTab = parsed.searchParams.get("tab") === "clean" ? "clean" : "dns";
     const redirect = (saved, redirLang) => {
       const qs = new URLSearchParams();
-      if (saved) qs.set("saved", saved);
+      if (scannerRequested) {
+        qs.set("scanner", "1");
+        if (scannerTab === "clean") qs.set("tab", "clean");
+        if (parsed.searchParams.get("poll") === "0") qs.set("poll", "0");
+      }
+      if (saved) qs.set(scannerRequested ? "scan_message" : "saved", saved);
       if (redirLang === "fa") qs.set("lang", "fa");
+      const base = route === "save" ? (parsed.pathname.endsWith("/") ? "../" : "./") : "";
       res.writeHead(303, {
-        Location: baseHref + (qs.toString() ? "?" + qs.toString() : ""),
+        Location: `${base}?${qs}`,
         "Cache-Control": "no-store",
         "Referrer-Policy": "no-referrer"
       });
       res.end();
     };
 
-    if (route === "save" && method === "POST") {
+    if (method === "POST" && (scannerRequested || route === "save" || parsed.searchParams.get("save") === "1")) {
       const sfs = String(req.headers["sec-fetch-site"] || "").toLowerCase();
       if (sfs === "cross-site") {
         res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
@@ -1038,12 +1267,13 @@ export function createTunnelServer(config) {
       }
       const chunks = [];
       let total = 0;
+      const limit = scannerRequested ? 24576 : 8192;
       req.on("data", (c) => {
         total += c.length;
-        if (total <= 8192) chunks.push(c);
+        if (total <= limit) chunks.push(c);
       });
       req.on("end", () => {
-        if (total > 8192) {
+        if (total > limit) {
           redirect("invalid", lang);
           return;
         }
@@ -1053,21 +1283,65 @@ export function createTunnelServer(config) {
           redirect("csrf", formLang);
           return;
         }
-        const prof = String(form.get("tunnel_profile") || "balanced").trim().toLowerCase();
-        const fam = String(form.get("upstream_family") || "4").trim().toLowerCase();
-        const upIp = String(form.get("upstream_ip") || "").trim().replace(/^\[|\]$/g, "");
-        const bufRaw = String(form.get("tcp_buffer_kb") || "").trim();
-
-        if (!TUNNEL_PROFILES[prof]) { redirect("invalid", formLang); return; }
-        if (fam !== "4" && fam !== "6" && fam !== "auto") { redirect("invalid", formLang); return; }
-        if (upIp && !isValidIp(upIp)) { redirect("invalid", formLang); return; }
-        let bufKb = 0;
-        if (bufRaw) {
-          bufKb = parseInt(bufRaw, 10);
-          if (!Number.isInteger(bufKb) || bufKb < 16 || bufKb > 1024) { redirect("invalid", formLang); return; }
+        try {
+          if (scannerRequested) {
+            const action = form.get("scan_action");
+            if (action === "start") {
+              if (activeScanTab()) return redirect("busy", formLang);
+              const snapshot = { ...config };
+              const clean = scannerTab === "clean";
+              const options = clean ? parseCleanScanOptions(form) : parseScanOptions(form);
+              if (!clean && options.ips.length) return redirect("invalid", formLang);
+              const start = clean ? startCleanIpScan : startIpScan;
+              const job = start(snapshot, options, (address, signal) => verifyScanIp(snapshot, address, signal, clean));
+              scans.set(scannerTab, { job, route: outbound });
+              return redirect("", formLang);
+            }
+            const run = scans.get(scannerTab);
+            if (!run || !safeEqual(run.job.id, form.get("scan_job"))) return redirect("expired", formLang);
+            if (action === "cancel" && run.job.state === "running") {
+              run.job.cancel();
+              return redirect("", formLang);
+            }
+            if (action !== "import") return redirect("invalid", formLang);
+            if (!canImportScan(run)) return redirect("expired", formLang);
+            const pick = form.get("scan_pick") || "";
+            const kind = pick.split(":", 1)[0];
+            if (scannerTab === "clean" ? kind !== "pool" : !["dns", "doh"].includes(kind)) return redirect("invalid", formLang);
+            const tuning = scanSelection(run.job, pick);
+            if (!tuning) return redirect("invalid", formLang);
+            const formCfg = prepareSettings(tuning);
+            const html = renderPanelHtml(config, stats, startedAt, formLang, "scan_import", null, null, { formCfg });
+            res.writeHead(200, panelHeaders(true));
+            return res.end(html);
+          }
+          let updates = {};
+          if (form.has("dpi_ticket")) {
+            if (!latestDpi || latestDpi.expiresAt <= Date.now() || !safeEqual(latestDpi.ticket, form.get("dpi_ticket"))) {
+              throw new Error("Stale benchmark.");
+            }
+            updates = dpiUpdates(config, latestDpi.winner);
+          } else {
+            const fields = ["TUNNEL_PROFILE", "UPSTREAM_FAMILY", "UPSTREAM_IP", "TCP_BUFFER_KB", ...Object.keys(outboundEnv(config))];
+            for (const key of fields) {
+              const field = key.toLowerCase();
+              if (form.has(field)) updates[key] = form.get(field);
+            }
+            const writeOnly = [["UPSTREAM_PROXY", true], ["UPSTREAM_DOH", !!config.upstreamDoh?.search]];
+            for (const [key, hidden] of writeOnly) {
+              if (form.get(`clear_${key.toLowerCase()}`) === "1") {
+                if (updates[key]?.trim()) throw new Error("Conflicting settings.");
+                updates[key] = "";
+              } else if (hidden && updates[key] === "") {
+                delete updates[key];
+              }
+            }
+          }
+          const persisted = applySettings(updates);
+          redirect(persisted ? "ok" : "ok_mem", formLang);
+        } catch (_) {
+          redirect("invalid", formLang);
         }
-        const persisted = applyLiveTuning(prof, fam, upIp, bufKb);
-        redirect(persisted ? "ok" : "ok_mem", formLang);
       });
       return;
     }
@@ -1078,12 +1352,30 @@ export function createTunnelServer(config) {
     }
 
     if (route === "panel" && (method === "GET" || method === "HEAD")) {
-      const wantsDoctor = parsed.searchParams.get("doctor") === "1";
-      const doctorResult = wantsDoctor
-        ? await runDoctor(config, { skipExternalTrace: !config.upstreamIsHttps })
-        : null;
-      const html = renderPanelHtml(config, stats, startedAt, lang, parsed.searchParams.get("saved") || "", doctorResult);
-      res.writeHead(200, panelHeaders(true));
+      const live = method === "GET";
+      const headers = panelHeaders(true);
+      if (scannerRequested) {
+        const poll = parsed.searchParams.get("poll") !== "0";
+        const run = scans.get(scannerTab);
+        if (live && poll && run?.job.state === "running") {
+          headers.Refresh = `3; url=?scanner=1${scannerTab === "clean" ? "&tab=clean" : ""}${lang === "fa" ? "&lang=fa" : ""}`;
+        }
+        const scanner = {
+          job: run?.job, poll, tab: scannerTab, target: config.upstreamHost, message: parsed.searchParams.get("scan_message"),
+          https: config.upstreamIsHttps, proxyActive: !!config.upstreamProxy, canImport: canImportScan(run),
+          tabStates: Object.fromEntries([...scans].map(([tab, { job }]) => [tab, job.state])),
+          busyTab: activeScanTab(), cloudflareAllowed: canScanCloudflare(config)
+        };
+        const html = live ? renderPanelHtml(config, stats, startedAt, lang, "", null, null, { scanner }) : undefined;
+        res.writeHead(200, headers);
+        return res.end(html);
+      }
+      const [doctorResult, dpiResult] = await Promise.all([
+        live && parsed.searchParams.get("doctor") === "1" ? runDoctor({ ...config }, { skipExternalTrace: !config.upstreamIsHttps }) : null,
+        live && parsed.searchParams.get("autodpi") === "1" ? benchmarkPanel() : null
+      ]);
+      const html = renderPanelHtml(config, stats, startedAt, lang, parsed.searchParams.get("saved") || "", doctorResult, dpiResult);
+      res.writeHead(200, headers);
       res.end(method === "HEAD" ? undefined : html);
       return;
     }
@@ -1130,6 +1422,7 @@ export function createTunnelServer(config) {
     }
 
     const transport = config.upstreamIsHttps ? https : http;
+    const dial = new AbortController();
     const reqOpts = {
       protocol: config.upstreamUrl.protocol,
       hostname: config.upstreamHost,
@@ -1137,7 +1430,8 @@ export function createTunnelServer(config) {
       method,
       path: targetPath,
       headers,
-      agent: upstreamAgent,
+      agent: outbound.agent,
+      tgSignal: dial.signal,
       timeout: config.requestTimeoutMs,
       ...(config.upstreamIsHttps ? { servername: config.upstreamHost } : {})
     };
@@ -1167,6 +1461,7 @@ export function createTunnelServer(config) {
     });
 
     upReq.on("timeout", () => {
+      dial.abort();
       upReq.destroy(new Error("upstream timeout"));
     });
 
@@ -1186,6 +1481,7 @@ export function createTunnelServer(config) {
     res.on("close", () => {
       if (!finished && !res.writableEnded) {
         finished = true;
+        dial.abort();
         upReq.destroy();
       }
     });
@@ -1200,6 +1496,7 @@ export function createTunnelServer(config) {
     req.on("data", (chunk) => {
       streamedBytes += chunk.length;
       if (streamedBytes > MAX_BODY_BYTES) {
+        dial.abort();
         upReq.destroy(new Error("body limit exceeded"));
         req.destroy();
         return;
@@ -1213,6 +1510,7 @@ export function createTunnelServer(config) {
       if (!upReq.destroyed) upReq.end();
     });
     req.on("error", () => {
+      dial.abort();
       if (!upReq.destroyed) upReq.destroy();
     });
   }
@@ -1255,6 +1553,9 @@ export function createTunnelServer(config) {
           domains: config.publicDomains,
           profile: config.profile,
           upstreamFamily: config.upstreamFamily,
+          dnsMode: config.upstreamIp ? "pinned" : config.upstreamDnsMode,
+          tlsFragmentMode: config.upstreamIsHttps ? config.tlsFragmentMode : "off",
+          proxyActive: !!config.upstreamProxy,
           tcpBufferKb: config.tcpBufferKb,
           uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
           activeWs: stats.activeWs,
@@ -1321,7 +1622,7 @@ export function createTunnelServer(config) {
       rejectSocket();
       return;
     }
-    if (stats.activeWs >= config.maxWsConns) {
+    if (stats.activeWs + pendingWs >= config.maxWsConns) {
       rejectSocket("HTTP/1.1 503 Service Unavailable");
       return;
     }
@@ -1337,42 +1638,27 @@ export function createTunnelServer(config) {
     }
 
     const activeDomain = pickActiveDomain(req, config);
-    const connectHost = config.upstreamIp || config.upstreamHost;
-    const baseConnectOpts = {
-      host: connectHost,
-      port: config.upstreamPort,
-      highWaterMark: config.tcpBufferBytes
-    };
-    if (!config.upstreamIp && (config.upstreamFamily === "4" || config.upstreamFamily === "6")) {
-      baseConnectOpts.family = Number(config.upstreamFamily);
-    }
-
-    const upstreamSocket = config.upstreamIsHttps
-      ? tls.connect({
-          ...baseConnectOpts,
-          servername: config.upstreamHost,
-          ALPNProtocols: ["http/1.1"]
-        })
-      : net.connect(baseConnectOpts);
-
+    const { wsHandshakeTimeoutMs, wsIdleTimeoutMs, wsKeepAliveMs } = config;
+    const dial = new AbortController();
+    clientSocket.pause();
     clientSocket.setNoDelay(true);
-    clientSocket.setKeepAlive(true, config.wsKeepAliveMs);
-    upstreamSocket.setNoDelay(true);
-    upstreamSocket.setKeepAlive(true, config.wsKeepAliveMs);
+    clientSocket.setKeepAlive(true, wsKeepAliveMs);
 
+    let upstreamSocket;
     let cleaned = false;
     let counted = false;
     let handshakeDone = false;
     let handshakeBuf = Buffer.alloc(0);
+    pendingWs++;
 
-    const handshakeTimer = setTimeout(() => {
-      if (!handshakeDone) cleanup();
-    }, config.wsHandshakeTimeoutMs);
+    const handshakeTimer = setTimeout(() => cleanup(), wsHandshakeTimeoutMs);
 
     const cleanup = () => {
       if (cleaned) return;
       cleaned = true;
       clearTimeout(handshakeTimer);
+      dial.abort();
+      if (!handshakeDone) pendingWs--;
       if (counted) {
         counted = false;
         stats.activeWs = Math.max(0, stats.activeWs - 1);
@@ -1380,18 +1666,12 @@ export function createTunnelServer(config) {
       openWsSockets.delete(clientSocket);
       openWsSockets.delete(upstreamSocket);
       if (!clientSocket.destroyed) clientSocket.destroy();
-      if (!upstreamSocket.destroyed) upstreamSocket.destroy();
+      upstreamSocket?.destroy();
     };
 
     openWsSockets.add(clientSocket);
-    openWsSockets.add(upstreamSocket);
 
-    clientSocket.on("close", cleanup);
-    upstreamSocket.on("close", cleanup);
-    upstreamSocket.on("error", () => {
-      stats.upstreamErrors++;
-      cleanup();
-    });
+    clientSocket.once("close", cleanup);
 
     const sendUpgradeRequest = () => {
       if (cleaned) return;
@@ -1414,12 +1694,6 @@ export function createTunnelServer(config) {
       upstreamSocket.write(lines.join("\r\n"));
     };
 
-    if (config.upstreamIsHttps) {
-      upstreamSocket.once("secureConnect", sendUpgradeRequest);
-    } else {
-      upstreamSocket.once("connect", sendUpgradeRequest);
-    }
-
     const onHandshakeData = (chunk) => {
       if (cleaned || handshakeDone) return;
       handshakeBuf = Buffer.concat([handshakeBuf, chunk]);
@@ -1428,8 +1702,10 @@ export function createTunnelServer(config) {
         if (handshakeBuf.length > MAX_WS_HEADER_BYTES) cleanup();
         return;
       }
+      if (headerEnd + 4 > MAX_WS_HEADER_BYTES) return cleanup();
 
       handshakeDone = true;
+      pendingWs--;
       clearTimeout(handshakeTimer);
       upstreamSocket.off("data", onHandshakeData);
 
@@ -1455,14 +1731,29 @@ export function createTunnelServer(config) {
         upstreamSocket.write(head);
       }
 
-      clientSocket.setTimeout(config.wsIdleTimeoutMs, cleanup);
-      upstreamSocket.setTimeout(config.wsIdleTimeoutMs, cleanup);
+      clientSocket.setTimeout(wsIdleTimeoutMs, cleanup);
+      upstreamSocket.setTimeout(wsIdleTimeoutMs, cleanup);
 
       clientSocket.pipe(upstreamSocket);
       upstreamSocket.pipe(clientSocket);
     };
 
-    upstreamSocket.on("data", onHandshakeData);
+    outbound.connect({ signal: dial.signal, timeoutMs: wsHandshakeTimeoutMs }).then((socket) => {
+      if (cleaned) return socket.destroy();
+      upstreamSocket = socket;
+      openWsSockets.add(socket);
+      socket.once("close", cleanup);
+      socket.on("error", () => {
+        stats.upstreamErrors++;
+        cleanup();
+      });
+      socket.on("data", onHandshakeData);
+      sendUpgradeRequest();
+      socket.resume();
+    }).catch(() => {
+      if (!cleaned) stats.upstreamErrors++;
+      cleanup();
+    });
   }
 
   let server;
@@ -1484,14 +1775,16 @@ export function createTunnelServer(config) {
   server.on("upgrade", handleUpgrade);
 
   const shutdown = () => new Promise((resolve) => {
+    const jobs = [...scans.values()].map(({ job }) => job);
+    for (const job of jobs) if (job.state === "running") job.cancel();
     for (const sock of Array.from(openWsSockets)) {
       try { sock.destroy(); } catch (_) {}
     }
     openWsSockets.clear();
-    upstreamAgent.destroy();
+    outbound.destroy();
     if (typeof server.closeIdleConnections === "function") server.closeIdleConnections();
     if (typeof server.closeAllConnections === "function") server.closeAllConnections();
-    server.close(() => resolve());
+    server.close(() => resolve(Promise.all(jobs.map((job) => job.done))));
   });
 
   return { server, config, stats, shutdown, log, applyLiveTuning };
@@ -1537,7 +1830,30 @@ if (isMain) {
     process.exit(0);
   }
 
-  if (process.argv.includes("--doctor")) {
+  if (process.argv.includes("--auto-dpi")) {
+    try {
+      const report = await runAutoDpiTest(config);
+      process.stdout.write(`\n=== TunnelGosha v${VERSION} Auto-DPI Strategy Benchmark (${report.protocol}) ===\n`);
+      const row = (name, status, ms) => `${name.padEnd(34)}  ${status.padEnd(37)}  ${ms}\n`;
+      process.stdout.write(row("Strategy", "Status", "Latency (ms)"));
+      for (const strategy of report.strategies) {
+        process.stdout.write(row(strategy.labelEn, `${strategy.ok ? "OK" : "FAIL"}: ${strategy.status}`, strategy.ms));
+      }
+      if (!report.recommendation) {
+        process.stdout.write("\nNo strategy passed. Settings were not changed.\n");
+        process.exitCode = 1;
+      } else {
+        process.stdout.write(`\nRecommended: ${report.recommendation.labelEn} (${report.recommendation.ms} ms)\n`);
+        if (process.argv.includes("--apply")) {
+          updateDotEnvFile(config.envFile, dpiUpdates(config, report.recommendation.id));
+          process.stdout.write("Saved the winning route to .env. Restart TunnelGosha to load it, or apply live from the Web Panel.\n");
+        }
+      }
+    } catch (_) {
+      process.stderr.write("[tunnelgosha] Auto-DPI could not complete or save the selected route. Check the environment file and its permissions.\n");
+      process.exitCode = 1;
+    }
+  } else if (process.argv.includes("--doctor")) {
     runDoctor(config).then((report) => {
       process.stdout.write(`\n=== TunnelGosha v${VERSION} 5-Stage Doctor (${report.domain}) ===\n`);
       for (const c of report.checks) {
@@ -1549,9 +1865,10 @@ if (isMain) {
         process.stdout.write(`\nTip for ProxyGosha RELAY_IP pinning: ${ips}\n`);
       }
       process.stdout.write(`\nOverall: ${report.ok ? "ALL CHECKS PASSED" : "ATTENTION NEEDED"}\n`);
+      process.stdout.write("Compare outbound routes with --auto-dpi (read-only unless --apply is specified).\n");
       process.exit(report.ok ? 0 : 1);
-    }).catch((err) => {
-      process.stderr.write(`[tunnelgosha] Doctor error: ${err.message}\n`);
+    }).catch(() => {
+      process.stderr.write("[tunnelgosha] Doctor could not complete its checks.\n");
       process.exit(1);
     });
   } else if (process.argv.includes("--print-link")) {

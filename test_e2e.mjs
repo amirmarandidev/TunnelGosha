@@ -3,23 +3,30 @@
  * TunnelGosha <-> ProxyGosha Live End-to-End Integration Test Suite
  *
  * Spins up:
- *   1) A real local HTTP + RFC 6455 WebSocket host executing ProxyGosha (../worker.js v1.6.0)
+ *   1) A real local HTTP/HTTPS + RFC 6455 WebSocket host executing ProxyGosha (worker.js v1.6.0)
  *      with a real AES-256-CTR Obfuscated2 Mock Telegram DC + mock PROXY_DO + mock SETTINGS_KV
  *   2) A real TunnelGosha server (./server.mjs) proxying HTTP, HTTPS long-poll & WebSockets
  *   3) A real TCP/WebSocket Telegram WEB Proxy client verifying every protocol stage live.
  */
 
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
+import { once } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
+import https from "node:https";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { createTunnelServer, loadConfig } from "./server.mjs";
+import { createTunnelServer, loadConfig, parseDotEnv } from "./server.mjs";
+import { assertSplitClientHello, listenLocal, startMockDns, startMockProxy, startWireTap } from "./test/loopback.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const TLS_FIXTURES = path.join(__dirname, "test", "fixtures");
+const TEST_CA = path.join(TLS_FIXTURES, "loopback-ca.pem");
 const WORKER_PATH = [
   process.env.PROXYGOSHA_WORKER,
   path.resolve(__dirname, "..", "worker.js"),
@@ -290,7 +297,8 @@ async function loadWorkerModule() {
   src = src.replace(/export\s+class\s+ProxySessionDO/, "class ProxySessionDO");
   src = src.replace(/export\s+default\s+\{/, "const __defaultExport = {");
   src += "\nreturn { default: __defaultExport, ProxySessionDO, STATS, buildRuntime, resolveConfig };\n";
-  const fn = new Function("connect", "WebSocketPair", src);
+  // Workers expose Web Crypto globally, but Node 18 does not enable that global by default.
+  const fn = new Function("connect", "WebSocketPair", "crypto", src);
   const OrigResponse = globalThis.Response;
   globalThis.Response = class CFResponse extends OrigResponse {
     constructor(body, init) {
@@ -303,13 +311,25 @@ async function loadWorkerModule() {
       }
     }
   };
-  return fn(() => createMockDcSocket(), MockWebSocketPair);
+  return fn(() => createMockDcSocket(), MockWebSocketPair, crypto.webcrypto);
 }
 
 // ---- Start Local HTTP + Real RFC 6455 WebSocket Server hosting ProxyGosha ----
-function startLocalProxyGoshaHost(workerMod, getEnv, getCfConnectingIp) {
-  const server = http.createServer(async (req, res) => {
+async function startLocalProxyGoshaHost(workerMod, getEnv, getCfConnectingIp, { tls, observe } = {}) {
+  const workerSockets = new Set();
+  const pendingUpgrades = new Set();
+  function capture(req, upgrade) {
+    observe?.({
+      host: req.headers.host,
+      servername: req.socket.servername,
+      proxyAuthorization: req.headers["proxy-authorization"],
+      upgrade
+    });
+  }
+
+  const handler = async (req, res) => {
     try {
+      capture(req, false);
       const chunks = [];
       for await (const c of req) chunks.push(c);
       const body = chunks.length ? Buffer.concat(chunks) : undefined;
@@ -320,7 +340,7 @@ function startLocalProxyGoshaHost(workerMod, getEnv, getCfConnectingIp) {
       const cfIp = getCfConnectingIp();
       if (cfIp) headers.set("cf-connecting-ip", cfIp);
 
-      const webReq = new Request("http://127.0.0.1" + req.url, {
+      const webReq = new Request(`${tls ? "https" : "http"}://127.0.0.1${req.url}`, {
         method: req.method,
         headers,
         body: req.method === "GET" || req.method === "HEAD" ? undefined : body
@@ -335,11 +355,13 @@ function startLocalProxyGoshaHost(workerMod, getEnv, getCfConnectingIp) {
       res.writeHead(500);
       res.end(String(err));
     }
-  });
+  };
+  const server = tls ? https.createServer(tls, handler) : http.createServer(handler);
 
-  server.on("upgrade", async (req, socket, head) => {
+  async function handleUpgrade(req, socket, head) {
     socket.on("error", () => {});
     try {
+      capture(req, true);
       const headers = new Headers();
       for (const [k, v] of Object.entries(req.headers)) {
         if (v !== undefined) headers.set(k, Array.isArray(v) ? v.join(", ") : v);
@@ -347,12 +369,19 @@ function startLocalProxyGoshaHost(workerMod, getEnv, getCfConnectingIp) {
       const cfIp = getCfConnectingIp();
       if (cfIp) headers.set("cf-connecting-ip", cfIp);
 
-      const webReq = new Request("http://127.0.0.1" + req.url, { method: "GET", headers });
+      const webReq = new Request(`${tls ? "https" : "http"}://127.0.0.1${req.url}`, { method: "GET", headers });
       const webRes = await workerMod.default.fetch(webReq, getEnv(), { waitUntil() {} });
       if (webRes.status !== 101 || !webRes.webSocket) {
         socket.end("HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found");
         return;
       }
+      const pairClient = webRes.webSocket;
+      if (socket.destroyed) {
+        pairClient.close(1000, "");
+        return;
+      }
+      workerSockets.add(pairClient);
+      socket.once("close", () => pairClient.close(1000, ""));
 
       const key = String(req.headers["sec-websocket-key"] || "");
       const accept = crypto.createHash("sha1").update(key + WS_GUID).digest("base64");
@@ -367,11 +396,11 @@ function startLocalProxyGoshaHost(workerMod, getEnv, getCfConnectingIp) {
       ];
       socket.write(respLines.join("\r\n"));
 
-      const pairClient = webRes.webSocket;
       pairClient.addEventListener("message", (ev) => {
         if (!socket.destroyed) socket.write(encodeWsFrame(0x2, Buffer.from(ev.data), false));
       });
       pairClient.addEventListener("close", () => {
+        workerSockets.delete(pairClient);
         if (!socket.destroyed) {
           try { socket.write(encodeWsFrame(0x8, Buffer.alloc(0), false)); } catch (_) {}
           socket.destroy();
@@ -390,29 +419,25 @@ function startLocalProxyGoshaHost(workerMod, getEnv, getCfConnectingIp) {
       });
       if (head && head.length) parser.push(head);
       socket.on("data", (chunk) => parser.push(chunk));
-      socket.on("close", () => pairClient.close(1000, ""));
     } catch (_) {
       try { socket.destroy(); } catch (__) {}
     }
+  }
+  server.on("upgrade", (req, socket, head) => {
+    const pending = handleUpgrade(req, socket, head);
+    pendingUpgrades.add(pending);
+    void pending.then(() => pendingUpgrades.delete(pending));
   });
 
-  const trackedSockets = new Set();
-  server.on("connection", (s) => {
-    trackedSockets.add(s);
-    s.on("close", () => trackedSockets.delete(s));
-  });
-
-  return new Promise((resolve) => {
-    server.listen(0, "127.0.0.1", () => resolve({
-      server,
-      port: server.address().port,
-      close: () => new Promise((done) => {
-        for (const s of trackedSockets) { try { s.destroy(); } catch (_) {} }
-        trackedSockets.clear();
-        server.close(() => done());
-      })
-    }));
-  });
+  const listener = await listenLocal(server);
+  return {
+    ...listener,
+    async close() {
+      await listener.close();
+      await Promise.all(pendingUpgrades);
+      for (const socket of workerSockets) socket.close(1000, "");
+    }
+  };
 }
 
 // ---- Real RFC 6455 WebSocket Test Client over TCP ----
@@ -425,6 +450,7 @@ function openRealWsClient(port, wsPath, protocol, hostHeader) {
     let opened = false;
     const receivedFrames = [];
     const waiters = [];
+    const handshakeTimer = setTimeout(() => sock.destroy(new Error("WebSocket handshake timeout")), 10000);
 
     const parser = new WsFrameParser((opcode, payload) => {
       if (opcode === 0x2) {
@@ -434,6 +460,10 @@ function openRealWsClient(port, wsPath, protocol, hostHeader) {
     });
 
     sock.on("error", (err) => { if (!opened) reject(err); });
+    sock.once("close", () => {
+      clearTimeout(handshakeTimer);
+      if (!opened) reject(new Error("WebSocket closed before 101"));
+    });
     sock.once("connect", () => {
       sock.write([
         `GET ${wsPath} HTTP/1.1`,
@@ -465,6 +495,7 @@ function openRealWsClient(port, wsPath, protocol, hostHeader) {
           return;
         }
         opened = true;
+        clearTimeout(handshakeTimer);
         if (rest.length) parser.push(rest);
         resolve({
           sendBinary: (u8) => sock.write(encodeWsFrame(0x2, u8, true)),
@@ -495,11 +526,500 @@ function httpReq(port, method, reqPath, headers = {}, body = null) {
       const chunks = [];
       res.on("data", (c) => chunks.push(c));
       res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+      res.on("error", reject);
     });
     req.on("error", reject);
+    req.setTimeout(30000, () => req.destroy(new Error("E2E HTTP request timed out")));
     if (body) req.write(body);
     req.end();
   });
+}
+
+async function captureLogs(run) {
+  const logs = [];
+  const streams = [process.stdout, process.stderr];
+  const originals = streams.map((stream) => stream.write);
+  for (const stream of streams) {
+    stream.write = (chunk, ...args) => {
+      logs.push(String(chunk));
+      const callback = args.at(-1);
+      if (typeof callback === "function") queueMicrotask(callback);
+      return true;
+    };
+  }
+  try {
+    await run();
+  } finally {
+    streams.forEach((stream, i) => { stream.write = originals[i]; });
+  }
+  return logs.join("");
+}
+
+function assertNoSecrets(value, secrets, surface) {
+  assert.ok(secrets.every((secret) => !value.includes(secret)), `${surface} leaked a secret`);
+}
+
+async function runAntiDpiCases(workerMod, getEnv, getCfIp, plainUpstream, domain, relayKey, secretHex) {
+  const resources = [];
+  const use = async (fixture) => {
+    const resource = await fixture;
+    resources.push(resource.close);
+    return resource;
+  };
+  const host = "pg.test";
+  const loopback = "127.0.0.1";
+  const tls = {
+    cert: fs.readFileSync(path.join(TLS_FIXTURES, "loopback-cert.pem")),
+    key: fs.readFileSync(path.join(TLS_FIXTURES, "loopback-key.pem"))
+  };
+  const observations = [];
+  const secret = Buffer.from(secretHex, "hex");
+  const cap = b64u(hmacSha256(secret, Buffer.from(`tdesktop-web-proxy-bridge-v1\n${domain}`)));
+  const getBridge = (port) => httpReq(port, "GET", `/?bridge=${cap}`, { Host: domain });
+
+  async function session(port) {
+    const bridge = await getBridge(port);
+    assert.equal(bridge.status, 200, "Worker bridge over new outbound route");
+    const bootstrap = /bootstrap="([^"]+)"/.exec(bridge.body.toString())?.[1];
+    assert.ok(bootstrap, "Expected live Worker bootstrap token, not decoy");
+    const reply = await httpReq(port, "POST", "/api/v1/session", {
+      Host: domain,
+      Authorization: `Bearer ${bootstrap}`,
+      "Content-Type": "application/octet-stream"
+    }, Buffer.from([0x10, 0, 0, 0, 0, 0, 0, 1, 1]));
+    assert.equal(reply.status, 200, "Worker session POST over new outbound route");
+    assert.equal(reply.headers["x-carrier-mode"], "websocket-lanes");
+    const token = reply.headers["x-session-token"];
+    assert.ok(token?.length > 20);
+    return token;
+  }
+
+  const openLane = (port, token) => openRealWsClient(port, "/api/v1/ws", `tproxy-lane-v1.${token}.1`, domain);
+  async function expectEcho(ws, message) {
+    const plain = Buffer.from(message);
+    const obf = await buildClientObf2(secret, 2, plain);
+    ws.sendBinary(concat(makeFrame(0x01, 1), makeFrame(0x02, 1, obf.wire)));
+    let echoed = new Uint8Array(0);
+    while (echoed.length < plain.length) {
+      for (const frame of parseFrames(await ws.nextBinary(4000))) {
+        if (frame.type === 0x02 && frame.id === 1) echoed = concat(echoed, frame.payload);
+      }
+    }
+    assert.equal(Buffer.from(await obf.decryptReply(echoed)).toString(), message);
+  }
+
+  async function verifyLive(port, label, token) {
+    const ws = await openLane(port, token || await session(port));
+    try {
+      await expectEcho(ws, `Live Worker Obfuscated2 over ${label}`);
+    } finally {
+      ws.close();
+    }
+  }
+
+  async function checkPing(port, dnsMode, tlsFragmentMode, proxyActive, secrets = []) {
+    const ping = await httpReq(port, "GET", "/_tg_relay_ping", { Host: domain, "X-TunnelGosha-Auth": relayKey });
+    assert.equal(ping.status, 200);
+    const body = ping.body.toString();
+    const data = JSON.parse(body);
+    assert.equal(data.dnsMode, dnsMode);
+    assert.equal(data.tlsFragmentMode, tlsFragmentMode);
+    assert.equal(data.proxyActive, proxyActive);
+    assertNoSecrets(body, [relayKey, secretHex, ...secrets], "Authenticated ping telemetry");
+  }
+
+  const closedBeforeUpgrade = /WebSocket closed before 101|ECONNRESET|Expected 101, got: HTTP\/1\.1 502/;
+
+  try {
+    const secureUpstream = await use(startLocalProxyGoshaHost(workerMod, getEnv, getCfIp, {
+      tls, observe: (request) => observations.push(request)
+    }));
+    const upstreamUrl = (port = secureUpstream.port, name = host) => `https://${name}:${port}`;
+    const baseEnv = {
+      PUBLIC_DOMAIN: domain,
+      UPSTREAM_URL: upstreamUrl(),
+      UPSTREAM_FAMILY: "4",
+      RELAY_KEY: relayKey,
+      LISTEN_HOST: loopback,
+      LISTEN_PORT: "0",
+      QUIET: "true"
+    };
+    async function startRelay(overrides) {
+      const tunnel = createTunnelServer(loadConfig({ ...baseEnv, ...overrides }));
+      tunnel.server.listen(0, loopback);
+      await once(tunnel.server, "listening");
+      return use({ ...tunnel, port: tunnel.server.address().port, close: tunnel.shutdown });
+    }
+
+    // ---- E2E 14: Real TLS wire records for HTTPS and WSS, including split SNI ----
+    {
+      let token;
+      for (const mode of ["tls-record", "both"]) {
+        const tap = await use(startWireTap(secureUpstream.port));
+        const relay = await startRelay({
+          UPSTREAM_URL: upstreamUrl(tap.port),
+          UPSTREAM_IP: loopback,
+          TLS_FRAGMENT_MODE: mode,
+          TLS_FRAGMENT_LEN: mode === "both" ? "7-9" : "128",
+          TLS_FRAGMENT_DELAY_MS: "2-3"
+        });
+        const start = observations.length;
+        token = await session(relay.port);
+        const httpDials = tap.connections.length;
+        assert.ok(httpDials > 0, "HTTPS must connect through the wire tap");
+        await verifyLive(relay.port, mode, token);
+        assert.ok(tap.connections.length > httpDials, "WSS must have its own ClientHello");
+        for (const connection of tap.connections) assertSplitClientHello(connection, host, mode === "both");
+        const seen = observations.slice(start);
+        assert.ok(seen.some(({ upgrade }) => upgrade));
+        assert.ok(seen.some(({ upgrade }) => !upgrade));
+        assert.ok(seen.every((req) => req.host === `${host}:${tap.port}` && req.servername === host), "Original HTTP Host and normal TLS SNI must agree");
+      }
+
+      let untrustedRequests = 0;
+      const untrusted = await use(startLocalProxyGoshaHost(workerMod, getEnv, getCfIp, {
+        tls: { ...tls, cert: fs.readFileSync(path.join(TLS_FIXTURES, "loopback-untrusted.pem")) },
+        observe: () => { untrustedRequests++; }
+      }));
+      const originalOverride = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+      await captureLogs(async () => {
+        process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
+        try {
+          const before = observations.length;
+          for (const url of [upstreamUrl(secureUpstream.port, "wrong-name.test"), upstreamUrl(untrusted.port)]) {
+            const invalid = await startRelay({ UPSTREAM_URL: url, UPSTREAM_IP: loopback, TLS_FRAGMENT_MODE: "tls-record" });
+            assert.equal((await getBridge(invalid.port)).status, 502, "HTTPS must reject an invalid TLS identity even with the process-wide override");
+            await assert.rejects(openLane(invalid.port, token), closedBeforeUpgrade);
+          }
+          assert.equal(observations.length, before, "Hostname mismatch must fail before HTTP or WS bytes");
+          assert.equal(untrustedRequests, 0, "Untrusted certificate must fail before HTTP or WS bytes");
+        } finally {
+          if (originalOverride === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+          else process.env.NODE_TLS_REJECT_UNAUTHORIZED = originalOverride;
+        }
+      });
+      console.log("PASS E2E 14: Verified split SNI wire records for real HTTPS/WSS Obfuscated2 and strict upstream TLS");
+    }
+
+    // ---- E2E 15: IP pool failover and isolation of a recovered but cooled IP ----
+    {
+      let firstReady = false;
+      let secondReady = true;
+      const firstIp = "127.0.0.2";
+      const attempts = [];
+      const live = await use(startWireTap(secureUpstream.port, {
+        accept: () => { attempts.push(loopback); return secondReady; }
+      }));
+      // A listening but broken TLS endpoint makes the failed first dial observable.
+      await use(startWireTap(secureUpstream.port, {
+        host: firstIp, port: live.port,
+        accept: () => { attempts.push(firstIp); return firstReady; }
+      }));
+      const poolEnv = {
+        UPSTREAM_URL: upstreamUrl(live.port),
+        UPSTREAM_DNS_MODE: "pool",
+        UPSTREAM_IPS: `${firstIp},${loopback}`
+      };
+      const relay = await startRelay(poolEnv);
+      const token = await session(relay.port);
+      assert.deepEqual(attempts.slice(0, 2), [firstIp, loopback], "Initial pool dial must fail over from the first IP to the second");
+      firstReady = true;
+      await verifyLive(relay.port, "healthy IP pool route", token);
+      const before = attempts.length;
+      secondReady = false;
+      await assert.rejects(openLane(relay.port, token), closedBeforeUpgrade);
+      assert.deepEqual(attempts.slice(before), [loopback], "Cool down the first address even if the second address now fails");
+      assert.equal(attempts.filter((ip) => ip === firstIp).length, 1);
+      await checkPing(relay.port, "pool", "off", false, [firstIp, loopback]);
+
+      const pinned = await startRelay({ ...poolEnv, UPSTREAM_IP: firstIp });
+      await verifyLive(pinned.port, "pin that overrides configured pool");
+      assert.equal(attempts.at(-1), firstIp, "Pinned route must reach the recovered first address");
+      await checkPing(pinned.port, "pinned", "off", false, [firstIp, loopback]);
+      console.log("PASS E2E 15: Clean IP pool live failover, cooldown, and single-IP override verified");
+    }
+
+    // ---- E2E 16: TLS-verified DoH bootstrap, custom DNS timeout fallback and cache ----
+    {
+      const queries = [];
+      const doh = await use(listenLocal(https.createServer(tls, (req, res) => {
+        const url = new URL(req.url, "https://doh.test");
+        queries.push({
+          method: req.method, path: url.pathname, servername: req.socket.servername,
+          host: req.headers.host, accept: req.headers.accept,
+          name: url.searchParams.get("name"), type: url.searchParams.get("type")
+        });
+        res.writeHead(200, { "Content-Type": "application/dns-json" });
+        res.end(JSON.stringify({ Status: 0, Answer: [{ name: `${host}.`, type: 1, TTL: 60, data: loopback }] }));
+      })));
+      const dohRelay = await startRelay({
+        UPSTREAM_DNS_MODE: "doh",
+        UPSTREAM_DOH: `https://doh.test:${doh.port}/dns-query`,
+        UPSTREAM_DOH_IP: loopback
+      });
+      await verifyLive(dohRelay.port, "DoH");
+      assert.equal(queries.length, 1, "HTTPS and WSS must share the cached DoH response");
+      const { type, ...query } = queries[0];
+      assert.ok(type === "A" || type === "1", "IPv4 family must request an A record");
+      assert.deepEqual(query, {
+        method: "GET", path: "/dns-query", servername: "doh.test", host: `doh.test:${doh.port}`,
+        accept: "application/dns-json", name: host
+      });
+      await checkPing(dohRelay.port, "doh", "off", false, [loopback, "doh.test"]);
+
+      const silent = await use(startMockDns({ silent: true }));
+      const dns = await use(startMockDns());
+      const custom = await startRelay({
+        UPSTREAM_DNS_MODE: "custom",
+        UPSTREAM_DNS: `${loopback}:${silent.port},${loopback}:${dns.port}`
+      });
+      await verifyLive(custom.port, "custom DNS fallback");
+      assert.ok(silent.queries.some((q) => q.name === host && q.type === 1), "First resolver must receive the A query and time out");
+      assert.deepEqual(dns.queries, [{ name: host, type: 1 }], "Use fallback answer once, then reuse it for WSS");
+      await checkPing(custom.port, "custom", "off", false, [loopback]);
+      console.log("PASS E2E 16: Pinned HTTPS DoH and custom DNS timeout fallback/cache verified end-to-end");
+    }
+
+    const proxyUser = "e2e-proxy-user";
+    const proxyPassword = "e2e-proxy-pass/@";
+    const basic = Buffer.from(`${proxyUser}:${proxyPassword}`).toString("base64");
+    const proxySecrets = [proxyUser, proxyPassword, encodeURIComponent(proxyPassword), basic];
+    const proxyUrl = (scheme, proxy, password = proxyPassword) => `${scheme}://${proxyUser}:${encodeURIComponent(password)}@${loopback}:${proxy.port}`;
+    const socks = await use(startMockProxy("socks5", secureUpstream.port, proxyUser, proxyPassword));
+    const connect = await use(startMockProxy("http", secureUpstream.port, proxyUser, proxyPassword));
+
+    // ---- E2E 17: Both authenticated proxy protocols, local/delegated DNS and WSS ----
+    {
+      const panelKey = "HiddenProxyPanelForE2ETest";
+      const deniedPass = "e2e-wrong-proxy-password";
+      const secrets = [...proxySecrets, deniedPass, panelKey, relayKey];
+      const logs = await captureLogs(async () => {
+        const scenarios = [
+          { scheme: "socks5", proxy: socks, hostname: "localhost", target: loopback, dns: "system" },
+          { scheme: "socks5h", proxy: socks, hostname: host, target: host, dns: "system" },
+          { scheme: "http", proxy: connect, hostname: host, target: host, dns: "system" },
+          { scheme: "socks5h", proxy: socks, hostname: host, target: loopback, dns: "pool",
+            options: { UPSTREAM_DNS_MODE: "pool", UPSTREAM_IPS: loopback, TLS_FRAGMENT_MODE: "tls-record" } },
+          { scheme: "http", proxy: connect, hostname: host, target: loopback, dns: "pinned", options: { UPSTREAM_IP: loopback } }
+        ];
+        for (const { scheme, proxy, hostname, target, dns, options } of scenarios) {
+          const before = proxy.requests.length;
+          const seenBefore = observations.length;
+          const relay = await startRelay({
+            UPSTREAM_URL: upstreamUrl(secureUpstream.port, hostname),
+            UPSTREAM_PROXY: proxyUrl(scheme, proxy),
+            PANEL_KEY: panelKey,
+            QUIET: "false",
+            ...options
+          });
+          await verifyLive(relay.port, `${scheme} ${dns}`);
+          const requests = proxy.requests.slice(before);
+          assert.ok(requests.length >= 2, "Proxy must receive both HTTPS and WSS tunnels");
+          for (const request of requests) assert.deepEqual(request, { host: target, port: secureUpstream.port, authorized: true });
+          const seen = observations.slice(seenBefore);
+          assert.ok(seen.every((req) => req.servername === hostname && req.host === `${hostname}:${secureUpstream.port}`), "Proxy DNS and transport must preserve upstream identity");
+          assert.ok(seen.every((req) => !req.proxyAuthorization), "Proxy auth must not be forwarded to upstream");
+          const panel = await httpReq(relay.port, "GET", `/${panelKey}`, { Host: domain });
+          assert.equal(panel.status, 200);
+          assert.ok(panel.body.toString().includes("TunnelGosha Control Panel"));
+          assertNoSecrets(panel.body.toString(), secrets, "Authenticated panel HTML");
+          await checkPing(relay.port, dns, options?.TLS_FRAGMENT_MODE ?? "off", true, [...secrets, loopback]);
+        }
+
+        const denied = await startRelay({ UPSTREAM_PROXY: proxyUrl("http", connect, deniedPass), QUIET: "false" });
+        assert.equal((await getBridge(denied.port)).status, 502, "Proxy auth failure must not bypass the proxy");
+        assert.equal(connect.requests.at(-1).authorized, false);
+
+        const plain = await use(startMockProxy("http", plainUpstream.port, proxyUser, proxyPassword));
+        const relay = await startRelay({
+          UPSTREAM_URL: `http://${host}:${plainUpstream.port}`, ALLOW_INSECURE_UPSTREAM: "true",
+          UPSTREAM_PROXY: proxyUrl("http", plain), QUIET: "false"
+        });
+        await verifyLive(relay.port, "opt-in plaintext HTTP via CONNECT");
+        assert.ok(plain.requests.length >= 2);
+        assert.ok(plain.requests.every((req) => req.host === host && req.port === plainUpstream.port && req.authorized));
+      });
+      assertNoSecrets(logs, secrets, "Relay logs");
+      console.log("PASS E2E 17: Authenticated SOCKS5/SOCKS5h and HTTP CONNECT carry live HTTP(S)/WS without credential leaks");
+    }
+
+    // ---- E2E 18: Bilingual control panel, atomic live save and a read-only benchmark ----
+    {
+      const panelKey = "PrivateAntiDpiPanelKeyForE2E";
+      const panelPath = `/${panelKey}`;
+      const credentials = [panelKey, relayKey, cap, ...proxySecrets];
+      const envDir = fs.mkdtempSync(path.join(os.tmpdir(), "tg-e2e-panel-"));
+      resources.push(() => fs.rmSync(envDir, { recursive: true, force: true }));
+      const envFile = path.join(envDir, ".env");
+      const previous = path.join(envDir, "before-save.env");
+      const original = "# Preserve existing unrelated config\nUNRELATED_TEST_SETTING=kept\n";
+      const initial = {
+        ...baseEnv,
+        UPSTREAM_URL: upstreamUrl(secureUpstream.port, "localhost"),
+        UPSTREAM_PROXY: proxyUrl("http", connect),
+        PROXY_SECRET: "dd" + secretHex,
+        PANEL_KEY: panelKey,
+        QUIET: "false"
+      };
+      const originalEnv = original + Object.entries(initial).map(([key, value]) => `${key}=${value}\n`).join("");
+      fs.writeFileSync(envFile, originalEnv, { mode: 0o600 });
+      // A hard link must continue to contain the original bytes after an atomic replacement.
+      fs.linkSync(envFile, previous);
+      const logs = await captureLogs(async () => {
+        const relay = await startRelay({ ...parseDotEnv(envFile), ENV_FILE: envFile });
+        const get = (reqPath) => httpReq(relay.port, "GET", reqPath, { Host: domain });
+        const save = (form) => httpReq(relay.port, "POST", `${panelPath}?save=1`, {
+          Host: domain, "Content-Type": "application/x-www-form-urlencoded"
+        }, new URLSearchParams(form).toString());
+        await checkPing(relay.port, "system", "off", true, credentials);
+        for (const reqPath of ["/wrong-private-path?autodpi=1", "/_tg_relay_ping"]) {
+          const decoy = await get(reqPath);
+          assert.equal(decoy.status, 200);
+          assert.ok(decoy.body.toString().includes("LUXVEIL"));
+          assert.ok(!decoy.body.toString().includes("Auto-DPI Strategy Benchmark"));
+          assertNoSecrets(decoy.body.toString(), [...credentials, secretHex], "Unauthenticated decoy");
+        }
+
+        const panel = await get(`${panelPath}?lang=fa`);
+        assert.equal(panel.status, 200);
+        assert.equal(panel.headers["cache-control"], "no-store");
+        const csp = panel.headers["content-security-policy"] || "";
+        for (const directive of ["default-src 'none'", "style-src 'unsafe-inline'", "base-uri 'none'", "form-action 'self'", "frame-ancestors 'none'"]) {
+          assert.ok(csp.includes(directive), `Missing panel CSP: ${directive}`);
+        }
+        const html = panel.body.toString();
+        assert.ok(!/<script\b/i.test(html), "Control panel must remain zero JavaScript");
+        assertNoSecrets(html, credentials, "Panel settings HTML");
+        const forms = [...html.matchAll(/<form\b([^>]*)>([\s\S]*?)<\/form>/gi)].filter((match) => match[2].includes('name="tls_fragment_mode"'));
+        assert.equal(forms.length, 2, "Expect one anti-DPI settings form per language");
+        for (const lang of ["en", "fa"]) {
+          const form = forms.find((match) => /\bclass="([^"]+)"/.exec(match[1])?.[1].split(/\s+/).includes(lang));
+          assert.ok(form, `Missing ${lang} form`);
+          assert.ok(!/\bclass="([^"]+)"/.exec(form[1])[1].split(/\s+/).includes(lang === "en" ? "fa" : "en"));
+          assert.ok(/\bmethod="post"/i.test(form[1]) && /\baction="\?save=1(?:&amp;[^"]*)?"/.test(form[1]), "Save action must be relative and POST-only");
+          for (const name of ["tls_fragment_mode", "tls_fragment_len", "tls_fragment_delay_ms", "upstream_dns_mode", "upstream_dns", "upstream_doh", "upstream_doh_ip", "upstream_ips", "upstream_proxy"]) {
+            assert.ok(form[2].includes(`name="${name}"`), `Missing ${name} control in ${lang} form`);
+          }
+          for (const option of form[2].matchAll(/<option\b[^>]*>([\s\S]*?)<\/option>/gi)) {
+            assert.ok(!/<[a-z]/i.test(option[1]), "Option labels must be plain text");
+          }
+        }
+        const csrf = /name="_csrf" value="([^"]+)"/.exec(html)?.[1];
+        assert.ok(csrf?.length > 20);
+
+        const active = await openLane(relay.port, await session(relay.port));
+        try {
+          await expectEcho(active, "Active lane before configuration reload");
+          const savedSettings = {
+            _csrf: csrf, lang: "fa", tunnel_profile: "balanced", upstream_family: "4",
+            tls_fragment_mode: "tls-record", tls_fragment_len: "8-16", tls_fragment_delay_ms: "1-2",
+            upstream_dns_mode: "pool", upstream_ips: loopback, upstream_proxy: ""
+          };
+          const rejectedCsrf = await save({ ...savedSettings, _csrf: "invalid" });
+          assert.equal(rejectedCsrf.status, 303);
+          assert.ok(String(rejectedCsrf.headers.location).includes("saved=csrf"));
+          const invalid = await save({ ...savedSettings, tls_fragment_len: "0" });
+          assert.equal(invalid.status, 303);
+          assert.ok(String(invalid.headers.location).includes("saved=invalid"));
+          await checkPing(relay.port, "system", "off", true, credentials);
+          assert.ok(fs.readFileSync(envFile, "utf8") === originalEnv, "Rejected saves must not alter .env");
+
+          const saved = await save(savedSettings);
+          const savedAt = Date.now();
+          assert.equal(saved.status, 303);
+          assert.ok(String(saved.headers.location).includes("saved=ok"));
+          await checkPing(relay.port, "pool", "tls-record", true, [...credentials, loopback]);
+          const text = fs.readFileSync(envFile, "utf8");
+          assert.ok(text.startsWith(original), "Keep existing comments and unrelated settings");
+          assert.ok(fs.readFileSync(previous, "utf8") === originalEnv, "Save must replace .env atomically, not rewrite the existing file");
+          assert.deepEqual(fs.readdirSync(envDir).sort(), [".env", "before-save.env"], "No staging files left behind");
+          const values = parseDotEnv(envFile);
+          assert.equal(values.UPSTREAM_DNS_MODE, "pool");
+          assert.equal(values.UPSTREAM_IPS, loopback);
+          assert.equal(values.TLS_FRAGMENT_MODE, "tls-record");
+          assert.equal(values.TLS_FRAGMENT_LEN, "8-16");
+          assert.equal(values.TLS_FRAGMENT_DELAY_MS, "1-2");
+          assert.ok(values.UPSTREAM_PROXY === initial.UPSTREAM_PROXY, "Blank proxy control must preserve the stored proxy");
+
+          const proxyStart = connect.requests.length;
+          await verifyLive(relay.port, "new panel route after reload");
+          const newDials = connect.requests.slice(proxyStart);
+          assert.ok(newDials.length >= 2 && newDials.every((req) => req.host === loopback), "New HTTPS and WSS connections must use the newly configured pool IP");
+
+          const cleanScanner = `${panelPath}?scanner=1&tab=clean`;
+          const beforeScanWs = workerMod.STATS.relayWsOpened;
+          const scanStart = await httpReq(relay.port, "POST", cleanScanner, {
+            Host: domain, "Content-Type": "application/x-www-form-urlencoded"
+          }, new URLSearchParams({ _csrf: csrf, scan_action: "start", scan_source: "manual", scan_family: "4", scan_samples: "4" }).toString());
+          assert.equal(scanStart.status, 303);
+          assert.equal(scanStart.headers.location, "?scanner=1&tab=clean");
+          let scanReport = "";
+          const scanDeadline = Date.now() + 6000;
+          while (Date.now() < scanDeadline) {
+            const view = await get(`${cleanScanner}&poll=0`);
+            assert.equal(view.status, 200);
+            scanReport = view.body.toString();
+            if (scanReport.includes('class="scan-badge is-done"')) break;
+            await delay(50);
+          }
+          assert.match(scanReport, /class="scan-badge is-done"/, "Clean IP scan must complete");
+          assert.match(scanReport, /<td>WebSocket<\/td>/, "Scanner must verify the real ProxyGosha WSS route, not just TCP or DNS");
+          assert.ok(workerMod.STATS.relayWsOpened > beforeScanWs, "Clean IP scan must open a live Worker WebSocket");
+          assert.match(scanReport, /name="scan_pick" value="pool"/);
+          assertNoSecrets(scanReport, [...credentials, secretHex], "IP Scanner report HTML");
+          assert.equal(fs.readFileSync(envFile, "utf8"), text, "Scanning must leave live settings and .env untouched");
+
+          const stages = ["relayBridgeOk", "relaySessionOk", "relayWsOpened"];
+          const previousStats = stages.map((name) => workerMod.STATS[name]);
+          const benchmark = await get(`${panelPath}?autodpi=1`);
+          assert.equal(benchmark.status, 200);
+          assert.equal(benchmark.headers["cache-control"], "no-store");
+          const report = benchmark.body.toString();
+          for (const label of ["Auto-DPI Strategy Benchmark", "Direct IPv4", "Direct IPv6", "Clean IP pool", "Configured outbound proxy", "WSS 101"]) {
+            assert.ok(report.includes(label), `Benchmark missing ${label}`);
+          }
+          for (const [i, name] of stages.entries()) {
+            assert.ok(workerMod.STATS[name] > previousStats[i], `Benchmark did not run live Worker ${name}`);
+          }
+          assertNoSecrets(report, [...credentials, secretHex], "Auto-DPI report HTML");
+          await checkPing(relay.port, "pool", "tls-record", true, [...credentials, loopback]);
+          assert.ok(fs.readFileSync(envFile, "utf8") === text, "Benchmark GET must not apply any strategy");
+
+          const ticket = /name="dpi_ticket" value="([^"]+)"/.exec(report)?.[1];
+          assert.ok(ticket, "A successful benchmark must offer a protected apply action");
+          const denied = await save({ _csrf: "invalid", dpi_ticket: ticket });
+          assert.ok(String(denied.headers.location).includes("saved=csrf"));
+          assert.ok(fs.readFileSync(envFile, "utf8") === text, "Unauthorized apply must leave .env untouched");
+          const applied = await save({ _csrf: csrf, dpi_ticket: ticket });
+          assert.ok(String(applied.headers.location).includes("saved=ok"));
+          const next = parseDotEnv(envFile);
+          await checkPing(relay.port, next.UPSTREAM_DNS_MODE, next.TLS_FRAGMENT_MODE, !!next.UPSTREAM_PROXY, credentials);
+          await verifyLive(relay.port, "recommended route after apply");
+          const replayed = await save({ _csrf: csrf, dpi_ticket: ticket });
+          assert.ok(String(replayed.headers.location).includes("saved=invalid"), "A benchmark ticket must not be reusable");
+
+          // Outlast the old five-second agent grace period as well as testing immediate reload.
+          await delay(Math.max(0, 5200 - (Date.now() - savedAt)));
+          const ping = [0x17, 0x18, 0x19];
+          active.sendBinary(makeFrame(0x05, 0, ping));
+          const deadline = Date.now() + 3000;
+          let pong;
+          while (!pong) {
+            const remaining = deadline - Date.now();
+            assert.ok(remaining > 0, "The original active lane must survive live reload");
+            pong = parseFrames(await active.nextBinary(remaining)).find((frame) => frame.type === 0x06 && frame.id === 0);
+          }
+          assert.deepEqual(Array.from(pong.payload), ping);
+        } finally {
+          active.close();
+        }
+      });
+      assertNoSecrets(logs, [...credentials, secretHex], "Live reload and benchmark logs");
+      console.log("PASS E2E 18: Secure bilingual Anti-DPI live reload, atomic .env update, open WSS, and live benchmark verified");
+    }
+  } finally {
+    for (const close of resources.reverse()) await close();
+  }
 }
 
 async function runTests() {
@@ -1016,17 +1536,31 @@ async function runTests() {
       }
     }
 
-    console.log("\nALL DONE: 13/13 TunnelGosha <-> ProxyGosha live end-to-end tests passed.");
+    await runAntiDpiCases(workerMod, () => currentEnv, () => simulatedCfIp, pgHost, IRAN_DOMAIN, RELAY_KEY, SECRET_HEX);
   } finally {
     await tg.shutdown();
     await badTg.shutdown();
     await pgHost.close();
+    for (const instance of doInstances.values()) instance.session?.dispose();
   }
+  assert.equal(workerMod.STATS.sessionsActive, 0, "All live Worker sessions must close at teardown");
+  console.log("\nALL DONE: 18/18 TunnelGosha <-> ProxyGosha live end-to-end tests passed.");
 }
 
-runTests().then(() => {
-  process.exit(0);
-}).catch((err) => {
+async function runWithTestCa() {
+  // Node reads the extra trust store at process startup, including on Node 18.
+  if (process.env.NODE_EXTRA_CA_CERTS === TEST_CA) return runTests();
+  const child = spawn(process.execPath, [fileURLToPath(import.meta.url)], {
+    env: { ...process.env, NODE_EXTRA_CA_CERTS: TEST_CA },
+    stdio: "inherit"
+  });
+  const [code] = await once(child, "exit");
+  process.exitCode = code ?? 1;
+}
+
+try {
+  await runWithTestCa();
+} catch (err) {
   console.error("E2E TEST FAILED:", err);
-  process.exit(1);
-});
+  process.exitCode = 1;
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# TunnelGosha v1.1.0 — Smart Idempotent Installer & Reconfigurator for Ubuntu/Debian VPS
+# TunnelGosha v1.2.0 installer and reconfigurator for Ubuntu/Debian VPS
 # Supports:
 #   sudo bash install.sh                  (interactive install / reconfigure)
 #   sudo bash install.sh --pair=<TOKEN>   (1-line zero-typing install from ProxyGosha Tunnel Mode!)
@@ -49,33 +49,47 @@ if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]:-}" ]]; then
 fi
 
 install -d -m 755 "${APP_DIR}" /etc/tunnelgosha
+RELAY_MODULES=(server.mjs outbound.mjs scanner.mjs scanner-panel.mjs)
 
 if [[ -n "${SCRIPT_DIR}" && -f "${SCRIPT_DIR}/server.mjs" ]]; then
-  install -m 644 "${SCRIPT_DIR}/server.mjs" "${APP_DIR}/server.mjs"
-  [[ -f "${SCRIPT_DIR}/package.json" ]] && install -m 644 "${SCRIPT_DIR}/package.json" "${APP_DIR}/package.json"
-  [[ -f "${SCRIPT_DIR}/tunnelgosha-cli.sh" ]] && install -m 755 "${SCRIPT_DIR}/tunnelgosha-cli.sh" "${APP_DIR}/tunnelgosha-cli.sh"
-  install -m 755 "${SCRIPT_DIR}/install.sh" "${APP_DIR}/install.sh"
+  for module in "${RELAY_MODULES[@]}"; do
+    if [[ ! -f "${SCRIPT_DIR}/${module}" ]]; then
+      echo "Error: ${module} is missing. Use a complete TunnelGosha release." >&2
+      exit 1
+    fi
+  done
+  if [[ "${SCRIPT_DIR}" != "${APP_DIR}" ]]; then
+    for module in "${RELAY_MODULES[@]}"; do
+      install -m 644 "${SCRIPT_DIR}/${module}" "${APP_DIR}/${module}"
+    done
+    [[ -f "${SCRIPT_DIR}/package.json" ]] && install -m 644 "${SCRIPT_DIR}/package.json" "${APP_DIR}/package.json"
+    [[ -f "${SCRIPT_DIR}/tunnelgosha-cli.sh" ]] && install -m 755 "${SCRIPT_DIR}/tunnelgosha-cli.sh" "${APP_DIR}/tunnelgosha-cli.sh"
+    install -m 755 "${SCRIPT_DIR}/install.sh" "${APP_DIR}/install.sh"
+  fi
 else
   echo "[*] Remote one-line install mode — fetching TunnelGosha files from ${RAW_BASE}..."
   if ! command -v curl >/dev/null 2>&1; then
     apt-get update -y && apt-get install -y ca-certificates curl
   fi
-  curl -fsSL "${RAW_BASE}/server.mjs" -o "${APP_DIR}/server.mjs"
+  for module in "${RELAY_MODULES[@]}"; do
+    curl -fsSL "${RAW_BASE}/${module}" -o "${APP_DIR}/${module}"
+    chmod 644 "${APP_DIR}/${module}"
+  done
   curl -fsSL "${RAW_BASE}/package.json" -o "${APP_DIR}/package.json"
   curl -fsSL "${RAW_BASE}/tunnelgosha-cli.sh" -o "${APP_DIR}/tunnelgosha-cli.sh"
   curl -fsSL "${RAW_BASE}/install.sh" -o "${APP_DIR}/install.sh"
-  chmod 644 "${APP_DIR}/server.mjs" "${APP_DIR}/package.json"
+  chmod 644 "${APP_DIR}/package.json"
   chmod 755 "${APP_DIR}/tunnelgosha-cli.sh" "${APP_DIR}/install.sh"
 fi
 
-# Ensure Node.js (>= 18) is installed first so we can decode --pair tokens & validate config!
+# Ensure Node.js meets the relay's minimum version before loading it.
 NEED_NODE=1
-if command -v node >/dev/null 2>&1; then
-  NODE_MAJOR="$(node -v | sed 's/^v//' | cut -d. -f1)"
-  if [[ "${NODE_MAJOR}" -ge 18 ]]; then
-    NEED_NODE=0
-    echo "[ok] Node.js $(node -v) already installed."
-  fi
+if command -v node >/dev/null 2>&1 && node -e '
+  const [major, minor] = process.versions.node.split(".").map(Number);
+  process.exitCode = major > 18 || (major === 18 && minor >= 18) ? 0 : 1;
+'; then
+  NEED_NODE=0
+  echo "[ok] Node.js $(node -v) already installed."
 fi
 
 if [[ "${NEED_NODE}" -eq 1 ]]; then
@@ -114,13 +128,15 @@ if [[ "${RESET_FIRST}" -eq 1 ]]; then
 fi
 
 read_kv_from_file() {
-  local file="$1"
-  local key="$2"
-  if [[ -f "${file}" ]]; then
-    grep -E "^${key}=" "${file}" 2>/dev/null | tail -n1 | cut -d= -f2- | tr -d '\r' || true
+  if [[ -f "$1" ]]; then
+    "${NODE_BIN}" --input-type=module -e '
+      import { parseDotEnv } from "/opt/tunnelgosha/server.mjs";
+      process.stdout.write(parseDotEnv(process.argv[1])[process.argv[2]] || "");
+    ' "$1" "$2"
   fi
 }
 
+SOURCE_ENV="${ENV_PATH}"
 OLD_PUBLIC_DOMAIN="$(read_kv_from_file "${ENV_PATH}" PUBLIC_DOMAIN)"
 OLD_UPSTREAM_URL="$(read_kv_from_file "${ENV_PATH}" UPSTREAM_URL)"
 OLD_RELAY_KEY="$(read_kv_from_file "${ENV_PATH}" RELAY_KEY)"
@@ -135,7 +151,7 @@ UP_PATH_VAL="$(read_kv_from_file "${ENV_PATH}" UP_PATH)"
 DOWN_PATH_VAL="$(read_kv_from_file "${ENV_PATH}" DOWN_PATH)"
 
 echo "================================================"
-echo "  TunnelGosha v1.1.0 Installer (for ProxyGosha)"
+echo "  TunnelGosha v1.2.0 Installer (for ProxyGosha)"
 echo "================================================"
 echo ""
 
@@ -152,11 +168,14 @@ PANEL_KEY="${OLD_PANEL_KEY}"
 read_tty() {
   local prompt="$1"
   local out=""
+  local -a flags=(-r)
+  [[ "${2:-0}" -eq 1 ]] && flags+=(-s)
   if [[ -r /dev/tty ]]; then
-    read -rp "${prompt}" out </dev/tty
+    IFS= read "${flags[@]}" -p "${prompt}" out </dev/tty
   else
-    read -rp "${prompt}" out
+    IFS= read "${flags[@]}" -p "${prompt}" out
   fi
+  [[ "${2:-0}" -eq 1 ]] && printf '\n' >&2
   printf '%s' "${out}"
 }
 
@@ -167,7 +186,7 @@ prompt_val() {
   local input=""
   if [[ -n "${current}" ]]; then
     if [[ "${mask}" -eq 1 ]]; then
-      input="$(read_tty "${label} [Enter to keep existing]: ")"
+      input="$(read_tty "${label} [Enter to keep existing]: " 1)"
     else
       input="$(read_tty "${label} [${current}]: ")"
     fi
@@ -179,15 +198,28 @@ prompt_val() {
       printf '%s' "${input}"
     fi
   else
-    input="$(read_tty "${label}: ")"
+    input="$(read_tty "${label}: " "${mask}")"
     printf '%s' "${input}"
   fi
 }
 
 if [[ -n "${PAIR_TOKEN}" ]]; then
   echo "[*] Decoding Pairing Token from ProxyGosha Tunnel Mode..."
-  PAIR_LINES="$("${NODE_BIN}" "${APP_DIR}/server.mjs" --decode-pair="${PAIR_TOKEN}")"
-  while IFS='=' read -r k v; do
+  PAIR_LINES="$(printf '%s' "${PAIR_TOKEN}" | "${NODE_BIN}" --input-type=module -e '
+    import { readFileSync } from "node:fs";
+    import { decodePairingToken } from "/opt/tunnelgosha/server.mjs";
+    try {
+      for (const [key, value] of Object.entries(decodePairingToken(readFileSync(0, "utf8")))) {
+        console.log(`${key}=${value}`);
+      }
+    } catch (err) {
+      console.error(err.message);
+      process.exitCode = 1;
+    }
+  ')"
+  while IFS= read -r line; do
+    k="${line%%=*}"
+    v="${line#*=}"
     case "${k}" in
       UPSTREAM_URL) UPSTREAM_URL="${v}" ;;
       RELAY_KEY) RELAY_KEY="${v}" ;;
@@ -214,6 +246,7 @@ elif [[ "${FROM_ENV}" -eq 1 ]]; then
     echo "Error: --from-env specified, but ${LOCAL_ENV} not found."
     exit 1
   fi
+  SOURCE_ENV="${LOCAL_ENV}"
   echo "[*] Loading settings from ${LOCAL_ENV}..."
   PUBLIC_DOMAIN="${ARG_DOMAIN:-$(read_kv_from_file "${LOCAL_ENV}" PUBLIC_DOMAIN)}"
   UPSTREAM_URL="$(read_kv_from_file "${LOCAL_ENV}" UPSTREAM_URL)"
@@ -240,9 +273,9 @@ else
     echo ""
   fi
   PUBLIC_DOMAIN="$(prompt_val "1) Iran Server Domain (PUBLIC_DOMAIN, e.g. ir.yourdomain.ir)" "${ARG_DOMAIN:-${OLD_PUBLIC_DOMAIN}}")"
-  UPSTREAM_URL="$(prompt_val "2) ProxyGosha Worker URL (UPSTREAM_URL, e.g. https://cf.yourdomain.ir)" "${OLD_UPSTREAM_URL}")"
+  UPSTREAM_URL="$(prompt_val "2) ProxyGosha Worker URL (UPSTREAM_URL, e.g. https://cf.yourdomain.ir)" "${OLD_UPSTREAM_URL}" 1)"
   RELAY_KEY="$(prompt_val "3) Shared Access Key (RELAY_KEY, from ProxyGosha Tunnel Mode)" "${OLD_RELAY_KEY}" 1)"
-  PROXY_SECRET="$(prompt_val "4) Optional Proxy Secret (PROXY_SECRET, '-' to clear)" "${OLD_PROXY_SECRET}")"
+  PROXY_SECRET="$(prompt_val "4) Optional Proxy Secret (PROXY_SECRET, '-' to clear)" "${OLD_PROXY_SECRET}" 1)"
   echo ""
   echo "5) Network / Media Profile: [video] (512 KB, best for videos) | [balanced] (256 KB) | [mobile] (64 KB, Irancell/lossy)"
   TUNNEL_PROFILE="$(prompt_val "   TUNNEL_PROFILE (video / balanced / mobile)" "${TUNNEL_PROFILE}")"
@@ -261,7 +294,7 @@ UPSTREAM_FAMILY="$(echo "${UPSTREAM_FAMILY:-4}" | tr '[:upper:]' '[:lower:]' | t
 
 if [[ -n "${UPSTREAM_URL}" && ! "${UPSTREAM_URL}" =~ ^https?:// ]]; then
   UPSTREAM_URL="https://${UPSTREAM_URL}"
-  echo "[info] Added https:// prefix -> UPSTREAM_URL=${UPSTREAM_URL}"
+  echo "[info] Added https:// prefix to UPSTREAM_URL."
 fi
 
 if [[ -z "${PUBLIC_DOMAIN}" || -z "${UPSTREAM_URL}" || "${#RELAY_KEY}" -lt 16 ]]; then
@@ -323,28 +356,36 @@ if ! id -u tunnelgosha >/dev/null 2>&1; then
   useradd --system --no-create-home --shell /usr/sbin/nologin tunnelgosha
 fi
 
-# 3. Stage & validate new .env BEFORE replacing the live service
-TMP_ENV="/etc/tunnelgosha/.env.tmp"
-cat > "${TMP_ENV}" <<EOF
-PUBLIC_DOMAIN=${PUBLIC_DOMAIN}
-UPSTREAM_URL=${UPSTREAM_URL}
-RELAY_KEY=${RELAY_KEY}
-PANEL_KEY=${PANEL_KEY}
-TUNNEL_PROFILE=${TUNNEL_PROFILE}
-UPSTREAM_FAMILY=${UPSTREAM_FAMILY}
-LISTEN_HOST=127.0.0.1
-LISTEN_PORT=8080
-EOF
-[[ -n "${PROXY_SECRET}" ]] && echo "PROXY_SECRET=${PROXY_SECRET}" >> "${TMP_ENV}"
-[[ -n "${UPSTREAM_IP}" ]] && echo "UPSTREAM_IP=${UPSTREAM_IP}" >> "${TMP_ENV}"
-[[ -n "${SESSION_PATH_VAL}" ]] && echo "SESSION_PATH=${SESSION_PATH_VAL}" >> "${TMP_ENV}"
-[[ -n "${WS_PATH_VAL}" ]] && echo "WS_PATH=${WS_PATH_VAL}" >> "${TMP_ENV}"
-[[ -n "${UP_PATH_VAL}" ]] && echo "UP_PATH=${UP_PATH_VAL}" >> "${TMP_ENV}"
-[[ -n "${DOWN_PATH_VAL}" ]] && echo "DOWN_PATH=${DOWN_PATH_VAL}" >> "${TMP_ENV}"
+# Stage in a root-owned directory; the live .env directory is writable by the relay.
+TMP_DIR="$(mktemp -d /etc/.tunnelgosha.XXXXXX)"
+trap 'rm -rf -- "${TMP_DIR}"' EXIT
+TMP_ENV="${TMP_DIR}/.env"
+if [[ -f "${SOURCE_ENV}" ]]; then
+  install -m 600 "${SOURCE_ENV}" "${TMP_ENV}"
+fi
 
-if ! ENV_FILE="${TMP_ENV}" "${NODE_BIN}" "${APP_DIR}/server.mjs" --check; then
-  rm -f "${TMP_ENV}"
-  echo "[!] Config validation failed. Existing service was left untouched."
+if ! printf '%s\0' \
+  PUBLIC_DOMAIN "${PUBLIC_DOMAIN}" UPSTREAM_URL "${UPSTREAM_URL}" RELAY_KEY "${RELAY_KEY}" \
+  PANEL_KEY "${PANEL_KEY}" TUNNEL_PROFILE "${TUNNEL_PROFILE}" UPSTREAM_FAMILY "${UPSTREAM_FAMILY}" \
+  LISTEN_HOST 127.0.0.1 LISTEN_PORT 8080 TLS_CERT '' TLS_KEY '' ALLOW_INSECURE_UPSTREAM '' \
+  PROXY_SECRET "${PROXY_SECRET}" UPSTREAM_IP "${UPSTREAM_IP}" \
+  SESSION_PATH "${SESSION_PATH_VAL}" WS_PATH "${WS_PATH_VAL}" \
+  UP_PATH "${UP_PATH_VAL}" DOWN_PATH "${DOWN_PATH_VAL}" |
+  "${NODE_BIN}" --input-type=module -e '
+    import { readFileSync } from "node:fs";
+    import { loadConfig, parseDotEnv, updateDotEnvFile } from "/opt/tunnelgosha/server.mjs";
+    const file = process.argv[1];
+    const fields = readFileSync(0, "utf8").split("\0");
+    const updates = {};
+    for (let i = 0; i + 1 < fields.length; i += 2) updates[fields[i]] = fields[i + 1];
+    try {
+      updateDotEnvFile(file, updates);
+      loadConfig({ ...parseDotEnv(file), ENV_FILE: file });
+    } catch {
+      process.exitCode = 1;
+    }
+  ' "${TMP_ENV}"; then
+  echo "[!] Config validation failed. Check your settings. The live config was not replaced." >&2
   exit 1
 fi
 
@@ -353,10 +394,9 @@ echo "[*] Applying configuration and restarting services..."
 systemctl stop tunnelgosha 2>/dev/null || true
 systemctl reset-failed tunnelgosha 2>/dev/null || true
 
-mv -f "${TMP_ENV}" "${ENV_PATH}"
-chown -R tunnelgosha:tunnelgosha /etc/tunnelgosha
+chown tunnelgosha:tunnelgosha "${TMP_ENV}" /etc/tunnelgosha
+mv -fT "${TMP_ENV}" "${ENV_PATH}"
 chmod 750 /etc/tunnelgosha
-chmod 600 "${ENV_PATH}"
 
 # Install global `tunnelgosha` control menu command
 if [[ -f "${APP_DIR}/tunnelgosha-cli.sh" ]]; then
@@ -398,6 +438,9 @@ if [[ -f /etc/caddy/Caddyfile && ! -f /etc/caddy/Caddyfile.orig ]]; then
 fi
 cat > /etc/caddy/Caddyfile <<EOF
 {
+    log {
+        exclude http.log.access http.log.error
+    }
     servers {
         protocols h1 h2
     }
@@ -451,7 +494,7 @@ for _ in $(seq 1 16); do
   if ! systemctl is-active --quiet tunnelgosha; then
     break
   fi
-  if HEALTH_BODY="$(curl -fsS -H "X-TunnelGosha-Auth: ${RELAY_KEY}" http://127.0.0.1:8080/_tg_relay_ping 2>/dev/null)"; then
+  if HEALTH_BODY="$(printf 'X-TunnelGosha-Auth: %s\n' "${RELAY_KEY}" | curl -fsS -H @- http://127.0.0.1:8080/_tg_relay_ping 2>/dev/null)"; then
     HEALTH_OK=1
     break
   fi
@@ -462,17 +505,9 @@ if [[ "${HEALTH_OK}" -eq 1 ]]; then
   echo "[ok] ${HEALTH_BODY}"
   echo ""
   echo "================================================"
-  echo "  TunnelGosha v1.1.0 is UP and running!"
+  echo "  TunnelGosha v1.2.0 is UP and running!"
   echo "================================================"
-  if [[ -n "${PROXY_SECRET}" ]]; then
-    echo ""
-    echo "Ready Telegram WEB Proxy link(s) via this Iran Server:"
-    ENV_FILE="${ENV_PATH}" "${NODE_BIN}" "${APP_DIR}/server.mjs" --print-link || true
-  fi
-  echo ""
-  echo "Secret TunnelGosha Web Control Panel (Zero-SSH Browser UI):"
-  echo "  English : https://${PRIMARY_DOM}/${PANEL_KEY}"
-  echo "  Persian : https://${PRIMARY_DOM}/${PANEL_KEY}?lang=fa"
+  echo "Run 'sudo tunnelgosha link' to display your private Telegram and Web Panel links."
   echo ""
   V4_OUT="$(curl -4 -sS --max-time 4 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | awk -F= '/^ip=/{print $2}' || true)"
   V6_OUT="$(curl -6 -sS --max-time 4 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | awk -F= '/^ip=/{print $2}' || true)"

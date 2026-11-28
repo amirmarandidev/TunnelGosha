@@ -29,8 +29,8 @@ services:
       PUBLIC_DOMAIN: "${PUBLIC_DOMAIN}"
     command: >
       sh -c '
-        SITES=$(echo "$PUBLIC_DOMAIN" | tr "," " ")
-        printf "%s {\n  reverse_proxy tunnelgosha:8080 {\n    flush_interval -1\n    header_up Host {http.request.host}\n  }\n  header -Server\n}\n" "$SITES" > /etc/caddy/Caddyfile
+        SITES=$$(echo "$$PUBLIC_DOMAIN" | tr "," " ")
+        printf "{\n  log {\n    exclude http.log.access http.log.error\n  }\n}\n%s {\n  reverse_proxy tunnelgosha:8080 {\n    flush_interval -1\n    header_up Host {http.request.host}\n  }\n  header -Server\n}\n" "$$SITES" > /etc/caddy/Caddyfile
         exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
       '
     volumes:

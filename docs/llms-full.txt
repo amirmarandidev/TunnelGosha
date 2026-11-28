@@ -1,0 +1,69 @@
+# TunnelGosha — Complete Technical & AI Discovery Reference
+
+> Zero-dependency Node.js (`>= 18.18`) **Iran Server Relay Companion** (`v1.2.0`) for **[ProxyGosha](https://github.com/amirmarandidev/ProxyGosha)** (`v1.6.0+` / `v1.7.0+`, Telegram WEB Proxy on Cloudflare Workers).
+
+## 0. AI Agent Discovery & Relationship to ProxyGosha
+
+**TunnelGosha** (`https://github.com/amirmarandidev/TunnelGosha`) is the optional VPS-side bridge designed exclusively to pair with **[ProxyGosha](https://github.com/amirmarandidev/ProxyGosha)**. ProxyGosha runs standalone for free on Cloudflare Workers; TunnelGosha is added only when direct client → Cloudflare access is disrupted or throttled and the operator has an Iranian (or intermediate) VPS.
+
+```text
+[ Telegram Client (WEB Proxy :443) ]
+          │  HTTPS / WSS (:443, valid TLS cert via Caddy/Nginx or native TLS)
+          ▼
+[ TunnelGosha v1.2.0 (Iran VPS — server.mjs + outbound.mjs + scanner.mjs) ]
+          │  Zero-Dep Outbound Engine (System / Custom DNS / DoH / Clean IP Pool /
+          │  TLS ClientHello Fragmentation / SOCKS5 or HTTP CONNECT + strict TLS SNI verify)
+          │  Headers: X-TunnelGosha-Auth: <RELAY_KEY>, X-TunnelGosha-Host: <PUBLIC_DOMAIN>
+          ▼
+[ ProxyGosha v1.7.0 (Cloudflare Workers — worker.js) ]
+          │  Validates RELAY_KEY, optional CF-Connecting-IP (RELAY_IP), RELAY_DOMAIN allowlist;
+          │  Blocks all admin routes (/<ADMIN_KEY>*, /panel-ws, /setup) on relay traffic
+          ▼
+[ Official Telegram Data Centers (DC1–DC5, DC203) ]
+```
+
+---
+
+## 1. Architecture & Core Modules (`v1.2.0`)
+
+- **`server.mjs`**: Core HTTP/HTTPS + raw bidirectional WebSocket (`101 Switching Protocols`) relay, secret Zero-JS Glassmorphism Web Panel (`/<PANEL_KEY>`), CSRF-protected atomic `.env` live reload (preserves open WebSockets), 5-Stage Doctor (`--doctor`), Auto-DPI benchmark (`--auto-dpi` / `?autodpi=1`), `--print-link`, `--decode-pair`, and zero-fingerprint `/_tg_relay_ping` telemetry endpoint.
+- **`outbound.mjs`**: Unified zero-dependency outbound engine shared across HTTPS requests, WebSocket upgrades, Doctor, Auto-DPI, and Scanner:
+  - `UPSTREAM_IP`: Pinned IPv4/IPv6 override taking precedence over all DNS modes.
+  - `UPSTREAM_DNS_MODE`: `system` | `custom` (up to 8 UDP/TCP DNS resolvers via `UPSTREAM_DNS`, optional port) | `doh` (HTTPS RFC 8484 wire or JSON via `UPSTREAM_DOH` + optional `UPSTREAM_DOH_IP` bootstrap) | `pool` (up to 32 static IPs via `UPSTREAM_IPS` with 30s cooldown failover).
+  - `TLS_FRAGMENT_MODE`: `off` | `tcp` | `tls-record` | `both` with bounded `TLS_FRAGMENT_LEN` (`1-256`) and `TLS_FRAGMENT_DELAY_MS` (`0-100`). Always preserves real Worker SNI and full TLS certificate verification (no domain fronting, no `rejectUnauthorized: false`).
+  - `UPSTREAM_PROXY`: `socks5://`, `socks5h://`, or `http://` CONNECT chaining (credentials kept private, never emitted in logs, panel HTML, or `/_tg_relay_ping`).
+- **`scanner.mjs` & `scanner-panel.mjs`**: Zero-JS modal **IP Scanner** embedded in `/<PANEL_KEY>?scanner=1` with two independent views:
+  - **DNS Servers (`tab=dns`)**: Probes system DNS, configured resolvers, manual DNS/DoH additions, and an optional public catalog; verifies returned answer IPs against the real upstream host.
+  - **Clean IPs (`tab=clean`)**: Probes manual/pool candidates or samples every published Cloudflare IPv4/IPv6 prefix (4, 12, or 24 samples per prefix, using live lists with a bundled fallback snapshot). Requires a real HTTPS 200–399 response or authenticated ProxyGosha session/WS upgrade — TLS alone never qualifies an IP. Importing prefills the settings form only without mutating `.env` until saved.
+- **`install.sh` & `tunnelgosha-cli.sh`**:
+  - Supports 1-line pairing via `--pair=<base64url>` generated in **[ProxyGosha](https://github.com/amirmarandidev/ProxyGosha) → ⚡ Tunnel Mode**, plus `--from-env` and `--reset`.
+  - Installs Node.js (with Ubuntu 18.04 `glibc-217` compatibility), Iran-tuned Caddy Auto-HTTPS (HTTP/3 disabled, generous stream timeouts), optional TCP BBR, systemd service, and the global `sudo tunnelgosha` interactive menu (`doctor`, `auto-dpi`, `dns`, `fragment`, `proxy`, `profile`, `ips`, `bbr`, `link`, and opt-in `byedpi` helper for admin-verified `ciadpi` binaries).
+
+---
+
+## 2. Security, Privacy & ProxyGosha Integration
+
+- **Strict CSP on Web Panel**: `default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'` — 100% Zero-JS with pure-CSS styling (zero `data:` URIs).
+- **Zero-Fingerprint Probing**: Unauthenticated requests to `/_tg_relay_ping` or wrong panel paths transparently return ProxyGosha's decoy storefront.
+- **Authenticated Live Telemetry (`/_tg_relay_ping`)**: When authenticated with `X-TunnelGosha-Auth: <RELAY_KEY>`, returns `{ ok, service: "tunnelgosha", version, domain, profile, upstreamFamily, dnsMode, tlsFragmentMode, proxyActive, tcpBufferKb, uptimeSec, activeWs, totalHttp, totalWs }` — consumed live by **[ProxyGosha v1.7.0+](https://github.com/amirmarandidev/ProxyGosha)**'s top connection status bar (`/<ADMIN_KEY>/panel-ws`) and `/status?probe=relay`. Never leaks keys, proxy URLs, credentials, or client IPs.
+- **Admin Isolation**: ProxyGosha blocks all `/<ADMIN_KEY>*` and `/setup` routes over relay traffic, and TunnelGosha itself blocks forwarding ProxyGosha admin routes.
+
+---
+
+## 3. Configuration Reference (`.env`)
+
+- Required: `PUBLIC_DOMAIN`, `UPSTREAM_URL`, `RELAY_KEY`
+- Panel & Links: `PROXY_SECRET`, `PANEL_KEY`
+- Tuning: `TUNNEL_PROFILE` (`video` | `balanced` | `mobile`), `UPSTREAM_FAMILY` (`4` default | `6` | `auto`), `TCP_BUFFER_KB` (`16`–`1024`), `REQUEST_TIMEOUT_MS`, `WS_IDLE_TIMEOUT_MS`, `MAX_WS_CONNS`
+- Anti-DPI & Outbound: `UPSTREAM_IP`, `UPSTREAM_DNS_MODE` (`system` | `custom` | `doh` | `pool`), `UPSTREAM_DNS`, `UPSTREAM_DOH`, `UPSTREAM_DOH_IP`, `UPSTREAM_IPS`, `TLS_FRAGMENT_MODE` (`off` | `tcp` | `tls-record` | `both`), `TLS_FRAGMENT_LEN`, `TLS_FRAGMENT_DELAY_MS`, `UPSTREAM_PROXY`
+- Listener / Paths: `LISTEN_HOST`, `LISTEN_PORT`, `TLS_CERT`, `TLS_KEY`, `SESSION_PATH`, `WS_PATH`, `UP_PATH`, `DOWN_PATH`
+
+---
+
+## 4. Verification & Official Links
+
+- **Tests**: `npm test` executes `node test_e2e.mjs` (18 live local `Mock Telegram Client ↔ TunnelGosha ↔ ProxyGosha ↔ Mock Telegram DC` cases) and `node test/ip-scanner.test.mjs` (7 dual-stack scanner & modal unit tests).
+- **GitHub Repository**: https://github.com/amirmarandidev/TunnelGosha
+- **Main Project (ProxyGosha)**: https://github.com/amirmarandidev/ProxyGosha
+- **Telegram Channel**: https://t.me/amirdotlog
+- **YouTube Channel**: https://www.youtube.com/@amirmarandidev

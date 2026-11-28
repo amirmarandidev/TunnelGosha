@@ -1,7 +1,7 @@
 FROM node:22-alpine
 
 WORKDIR /app
-COPY package.json server.mjs ./
+COPY package.json server.mjs outbound.mjs scanner.mjs scanner-panel.mjs ./
 
 ENV NODE_ENV=production
 ENV LISTEN_HOST=0.0.0.0
