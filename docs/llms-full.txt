@@ -1,20 +1,20 @@
 # TunnelGosha — Complete Technical & AI Discovery Reference
 
-> Zero-dependency Node.js (`>= 18.18`) **Iran Server Relay Companion** for **[ProxyGosha](https://github.com/amirmarandidev/ProxyGosha)** (Telegram WEB Proxy on Cloudflare Workers). Use compatible builds of both projects for the HTTP relay modes described here.
+> Node.js (`>= 18.18`) **Iran Server Relay Companion** for **[ProxyGosha](https://github.com/amirmarandidev/ProxyGosha)** (Telegram WEB Proxy on Cloudflare Workers), with zero npm dependencies. The default WebSocket relay needs neither a second VPS nor `PROXY_DO`. Use compatible source builds of both projects for the HTTP relay modes.
 
 ## 0. AI Agent Discovery & Relationship to ProxyGosha
 
-**TunnelGosha** (`https://github.com/amirmarandidev/TunnelGosha`) is the optional VPS-side bridge designed exclusively to pair with **[ProxyGosha](https://github.com/amirmarandidev/ProxyGosha)**. ProxyGosha runs standalone for free on Cloudflare Workers; TunnelGosha is added only when direct client → Cloudflare access is disrupted or throttled and the operator has an Iranian (or intermediate) VPS.
+**TunnelGosha** (`https://github.com/amirmarandidev/TunnelGosha`) is an optional VPS-side or local bridge for **[ProxyGosha](https://github.com/amirmarandidev/ProxyGosha)**. ProxyGosha runs standalone on Cloudflare Workers. When direct client access to Cloudflare is disrupted or throttled, one suitable VPS is enough if it has a working route to the Worker. A separate outbound proxy, Reality server, or HTTPS hop is optional.
 
 ```text
 [ Telegram Client (WEB Proxy :443) ]
           │  HTTPS / WSS (:443, VPS HTTPS or opt-in local TLS)
           ▼
-[ TunnelGosha (server.mjs) ]
-          │  Direct verified HTTPS for bridge and session bootstrap
-          │  Data: WSS (default), HTTPS relay via H2 or H1, or explicit fixed HTTPS hop
+[ TunnelGosha (server.mjs) ]  Private panel stays here
+          │  To Worker: verified HTTPS/WSS, optionally via proxy or Reality
+          │  Or explicit hop: verified HTTPS to fixed forwarder, then to Worker
           ▼
-[ ProxyGosha Worker (worker.js; PROXY_DO required for HTTP translation) ]
+[ ProxyGosha Worker (worker.js; PROXY_DO for h2-mux, http-relay, and hop) ]
           │  Authenticates relay traffic and enforces optional host and IP allowlists
           │  Admin routes stay direct-only
           ▼
@@ -25,60 +25,106 @@
 
 ## 1. Architecture & Core Modules
 
-- **`server.mjs`**: Client-facing HTTP/HTTPS and WebSocket, direct Worker bootstrap, a CSRF-protected zero-JS panel (`/<PANEL_KEY>`), 5-Stage Doctor (`--doctor`), Auto-DPI (`--auto-dpi` / `?autodpi=1`), private `--print-link`, `--decode-pair`, and authenticated health (`/_tg_relay_ping` on TunnelGosha).
+- **`server.mjs`**: Client-facing HTTP/HTTPS and WebSocket, Worker bootstrap over the configured route, a CSRF-protected Zero-JS panel (`/<PANEL_KEY>`), 5-Stage Doctor (`--doctor`), Auto-DPI (`--auto-dpi` / `?autodpi=1`), private `--print-link`, `--decode-pair`, and authenticated health (`/_tg_relay_ping` on TunnelGosha).
 - **`relay.mjs` / `relay-websocket.mjs`**: Optional translation of per-client WebSocket channels into ordered HTTP relay operations. Normal `ws` forwarding remains the default.
+- **`outbound.mjs`**: Shared verified TLS, address selection, optional ordinary proxy or Reality routing, and optional TLS fragmentation across carriers. `outbound-reality.mjs` validates VLESS-Reality share links; `reality-runtime.mjs` manages the authenticated loopback SOCKS integration.
+- **`examples/hop-forwarder.mjs`**: Reference loopback HTTP listener for forwarding opaque envelopes to a single fixed HTTPS Worker origin. This runs separately from the private TunnelGosha panel and does not need relay secrets.
 - **`local-ca.mjs`**: Explicit initialization and read-only certificate loading for the opt-in, exact-host local listener.
-- **`outbound.mjs`**: Unified zero-dependency outbound engine shared across HTTPS requests, WebSocket upgrades, Doctor, Auto-DPI, and Scanner:
-  - `UPSTREAM_IP`: Pinned IPv4/IPv6 override taking precedence over all DNS modes.
-  - `UPSTREAM_DNS_MODE`: `system` | `custom` (up to 8 UDP/TCP DNS resolvers via `UPSTREAM_DNS`, optional port) | `doh` (HTTPS RFC 8484 wire or JSON via `UPSTREAM_DOH` + optional `UPSTREAM_DOH_IP` bootstrap) | `pool` (up to 32 static IPs via `UPSTREAM_IPS` with 30s cooldown failover).
-  - `TLS_FRAGMENT_MODE`: `off` | `tcp` | `tls-record` | `both` with bounded `TLS_FRAGMENT_LEN` (`1-256`) and `TLS_FRAGMENT_DELAY_MS` (`0-100`). Always preserves real Worker SNI and full TLS certificate verification (no domain fronting, no `rejectUnauthorized: false`).
-  - `UPSTREAM_PROXY`: `socks5://`, `socks5h://`, or `http://` CONNECT chaining (credentials kept private, never emitted in logs, panel HTML, or `/_tg_relay_ping`).
 - **`scanner.mjs` & `scanner-panel.mjs`**: Zero-JS modal **IP Scanner** embedded in `/<PANEL_KEY>?scanner=1` with two independent views:
   - **DNS Servers (`tab=dns`)**: Probes system DNS, configured resolvers, manual DNS/DoH additions, and an optional public catalog; verifies returned answer IPs against the real upstream host.
-  - **Clean IPs (`tab=clean`)**: Probes manual/pool candidates or samples published Cloudflare IPv4/IPv6 prefixes. With `PROXY_SECRET`, check the applicable bridge, session and selected transport where possible. An HTTPS-only result does not prove the selected data transport (for example, a candidate IP can verify direct bootstrap without probing the fixed `hop`). Importing only prefills the form; it does not mutate `.env`.
-- **Auto-DPI**: Compares selected route/transport combinations, such as `h2-mux` with a configured IP pool or system DNS, `http-relay` with configured DoH or system DNS, and `hop` when explicitly configured. Authenticated tests need `PROXY_SECRET` and confirm a WebSocket upgrade or an HTTP relay exchange with ACK/cursor progression. Without it, a DNS/TLS or HTTPS result is reachability only. Nothing changes until Save or Apply. CLI `--apply` writes `.env` for the next load.
+  - **Clean IPs (`tab=clean`)**: Probes manual/pool candidates or samples published Cloudflare IPv4/IPv6 prefixes. With `PROXY_SECRET`, checks the applicable bridge, session, and carrier when possible. In full hop mode this still scans Worker destinations without using the HTTP hop; it does not prove hop reachability or change the forwarder's Worker settings. Importing only prefills the form; it does not mutate `.env`.
 - **`install.sh` & `tunnelgosha-cli.sh`**:
-  - Supports pairing via `--pair=<base64url>` or `--from-env` using the deliberate private exports in **[ProxyGosha](https://github.com/amirmarandidev/ProxyGosha) → ⚡ Tunnel Mode**, plus `--reset`. Keep pairing files, `.env`, tokens and command output private.
-  - Installs Node.js (with Ubuntu 18.04 `glibc-217` compatibility), Iran-tuned Caddy Auto-HTTPS (HTTP/3 disabled, generous stream timeouts), optional TCP BBR, systemd service, and the global `sudo tunnelgosha` interactive menu (`doctor`, `auto-dpi`, `dns`, `fragment`, `proxy`, `profile`, `ips`, `bbr`, `link`, and opt-in `byedpi` helper for admin-verified `ciadpi` binaries).
+  - Supports pairing via `--pair=<base64url>` or `--from-env` using the private exports in **[ProxyGosha](https://github.com/amirmarandidev/ProxyGosha) → ⚡ Tunnel Mode**, plus `--reset`. Keep pairing files and tokens private and out of logs. Restrict `.env` to the service account: `/etc/tunnelgosha/.env` is `0600`, owned by `tunnelgosha` on systemd installs. Use equivalent owner-only permissions on other platforms.
+  - Installs Node.js, Caddy Auto-HTTPS, optional TCP BBR, systemd units, and the `sudo tunnelgosha` menu and commands, including `doctor`, `auto-dpi`, `dns`, `fragment`, `proxy`, `reality`, `profile`, `ips`, `bbr`, `link`, and the opt-in `byedpi` helper for administrator-verified `ciadpi` binaries. There is no Xray download.
 
 ---
 
-## 2. Relay Transport and Channel Lifetime
+## 2. Outbound Routing
+
+`OUTBOUND_MODE` chooses the connection path, not the relay protocol. `auto` (default) selects a configured Reality profile, else a configured ordinary proxy, else direct. It does not fall back to a different outbound if the selected outbound fails. `direct` uses neither; `proxy` requires `UPSTREAM_PROXY` (`socks5://`, `socks5h://`, or `http://` CONNECT); `reality` requires `UPSTREAM_REALITY_URL` and a verified, user-supplied Xray executable. Proxy and Reality both work with default `RELAY_TRANSPORT=ws` and no `PROXY_DO`.
+
+### Separate Address Selection
+
+- **Worker:** `UPSTREAM_IP` pins a Worker destination IPv4/IPv6 address before considering `UPSTREAM_DNS_MODE`. Select `system`, `custom` (up to eight `UPSTREAM_DNS` resolver IPs, optional ports), `doh` (HTTPS RFC 8484 wire or JSON via `UPSTREAM_DOH`, optional `UPSTREAM_DOH_IP` bootstrap), or `pool` (up to 32 Worker destinations via `UPSTREAM_IPS`). The pool ranks connections by health and latency; a failed address cools down for 30 seconds. New connection failover does not replay user requests. System mode can delegate hostname resolution to an ordinary `socks5h://` or HTTP CONNECT proxy.
+- **Reality server:** `UPSTREAM_REALITY_CLEAN_IP` pins only the dial address of the Reality endpoint; it does not change the configured Reality SNI or transport identity. With no Reality pin, a hostname in the VLESS-Reality link resolves through the selected custom DNS/DoH, or the system resolver (including when Worker DNS mode is `pool`). It never uses `UPSTREAM_IP` or a Worker IP pool. An IP literal needs no DNS.
+- **HTTPS hop:** `RELAY_HOP_IP` takes precedence over `RELAY_HOP_IPS`, a separate list of up to 32 hop addresses. With neither, selected custom DNS/DoH applies to the hop too, otherwise system mode. The Worker IP pin and pool remain on the Worker side; for full hop they belong in the forwarder's Worker outbound settings, not in the TunnelGosha-to-hop dial path. The Reality endpoint pin is still separate.
+
+### TLS Fragmentation
+
+`TLS_FRAGMENT_MODE` (`off` by default, `tcp`, `tls-record`, `both`) is independent of `OUTBOUND_MODE`, address selection, and `RELAY_TRANSPORT`. `tcp` paces socket writes without guaranteeing packet boundaries; `tls-record` splits the ClientHello into valid records; `both` combines the two. `TLS_FRAGMENT_LEN` accepts a size/range of 1 to 256 bytes (default `4-12`); `TLS_FRAGMENT_DELAY_MS` is 0 to 100 ms between paced writes (default `2-8`). All carriers honor it on app-originated upstream HTTPS/WSS: explicit H2 still requires negotiated ALPN `h2`. The configured Worker or hop hostname remains the TLS identity with strict certificate and hostname verification, including through ordinary proxy and Reality routes. This does not modify Xray's own Reality handshake, forge packets, perform native DPI desynchronization, or require raw kernel privileges.
+
+### Optional VLESS-Reality with Xray
+
+- `UPSTREAM_REALITY_URL` accepts a standard `vless://` share link with `security=reality` and allowlisted TCP, XHTTP, or gRPC parameters. Duplicate or unknown parameters and arbitrary Xray JSON are not accepted. TCP requires `headerType=none` or omission and is the only transport that accepts Vision flow. XHTTP and gRPC have their own validated transport settings. Use a profile from your existing Reality service and keep the entire link private.
+- `XRAY_BIN` is the absolute path to an operator-verified local executable that the service account can run. TunnelGosha does not bundle, fetch, or verify the origin of a binary for you. With `XRAY_SOCKS_PORT` unset or empty, Xray runs as a non-root child under the app's sandbox with an ephemeral, authenticated `127.0.0.1` SOCKS listener. On installed Linux systemd, `1024` to `65535` selects `tunnelgosha-xray.service` with authenticated SOCKS on that loopback port. Do not expose either listener to the network.
+- Use the CLI on installed systemd for setup and rotation, especially for a managed Xray service. The panel does not rotate the managed URI. For this command, supply the URI at the hidden terminal prompt or on private stdin only, never in argv, shell history, or logs:
+
+  ```bash
+  sudo tunnelgosha reality set [--xray-bin=/absolute/verified/xray] [--socks-port=PORT]
+  ```
+
+- Omit optional arguments to retain their current values. Use `--socks-port=` to switch to the app child. In managed mode, `set` briefly restarts Xray with the new settings and tests the verified outbound before restarting TunnelGosha. On failure it attempts to restore the previous settings and service state and reports if recovery fails.
+- `sudo tunnelgosha reality test` checks verified outbound connectivity through Reality; it is not a relay protocol round-trip. `sudo tunnelgosha reality status` reports sanitized settings and service state. `sudo tunnelgosha reality remove` clears the link, pin, and port, disables the managed unit, and restarts TunnelGosha without removing the executable.
+
+---
+
+## 3. Relay Transport and Channel Lifetime
 
 - `ws` (default): Forward the WebSocket to ProxyGosha. No Durable Object is needed for this stateless Worker path.
 - `h2-mux`: Pool verified TLS connections with negotiated ALPN `h2`; share them across channels. Per channel, serialize upload requests and receive data via separate downlink long polls. This is HTTP multiplexing to the Worker endpoint, not a single duplex Worker request or a guarantee about HTTP/2 inside Cloudflare.
-- `http-relay`: Use the same serialized upload and downlink long-poll protocol over verified HTTPS/1.1. H2 and H1 use standard TLS for the translated backhaul.
-- `auto`: Prefer `h2-mux`, then `http-relay`, then stateless `ws` before accepting the client WebSocket (`101`). Once accepted, a failing H2 request may be retried over H1 to the **same** Durable Object and channel. There is no mid-session switch to a new WebSocket or `hop`. Explicit transports fail closed rather than changing carriers.
+- `http-relay`: Use the same serialized upload and downlink long-poll protocol over verified HTTPS/1.1. Both HTTP carriers honor the configured ClientHello fragmentation without changing the verified TLS identity.
+- `auto`: Prefer `h2-mux`, then `http-relay`, then stateless `ws` before accepting the client WebSocket (`101`). Cache verified carrier absence (authenticated discovery or `404` carrying `X-Relay-Unavailable: no-do`) for five minutes; back off for 30 seconds for transient connection failures, `502`, or `504`. A bare `404` is not proof of a missing binding. Once accepted, a failing H2 request may be retried over H1 to the **same** Durable Object and channel. There is no mid-session switch to a new WebSocket or `hop`. Explicit transports fail closed rather than changing carriers.
 - `hop`: Explicit only, never an `auto` fallback. See the fixed endpoint contract below.
 
-Translation expects the Worker's normal Telegram Desktop WebSocket bridge (`CARRIER` defaults to `websocket-lanes`). An existing `CARRIER=https` bridge speaks HTTP from the client and passes through on that path; it is not translated. Bridge and session bootstrap always use direct verified TLS to the `UPSTREAM_URL` Worker hostname, also in `hop` mode.
+Translation expects the Worker's normal Telegram Desktop WebSocket bridge (`CARRIER` defaults to `websocket-lanes`). Existing `CARRIER=https` clients already speak HTTP, so they pass through without WebSocket translation; full hop seals those existing paths as well. Bridge and session bootstrap go to the Worker via the selected verified outbound unless full hop is in use, in which case they go inside envelopes.
 
-For `h2-mux`, `http-relay`, or `hop`, bind a SQLite Durable Object as `PROXY_DO` to the existing `ProxySessionDO` class on ProxyGosha. Reuse an existing class binding/migration; the transport does not require a new class or a Workers KV binding. `SETTINGS_KV` is optional for saving **Worker panel settings**, not for channel state. These modes add no extra network capabilities, firewall mutations, or native packet spoofing.
+For `h2-mux`, `http-relay`, or `hop`, bind a SQLite Durable Object as `PROXY_DO` to the existing `ProxySessionDO` class on ProxyGosha. Reuse an existing class binding/migration; the transport does not require a new class or a Workers KV binding. `SETTINGS_KV` is optional for saving **Worker panel settings**, not for channel state. `MAX_TRANSLATED_WS` defaults to `256`, accepts `1` to `1024`, and is capped by `MAX_WS_CONNS`.
 
 Each translated WebSocket owns a distinct channel and its own uplink sequence/ACK (`X-Up-Seq`, `X-Up-Ack`) and downlink cursor (`X-Down-Cursor`). The relay can repeat the same unacknowledged upload and retry the last downlink cursor within bounded limits after a short interruption, while the client WebSocket, live DO state, and DC TCP connection still exist. No lost Durable Object state or DC TCP stream can be recovered. Recovery does not replay that stream into a new connection; a client must establish a fresh session if the channel is lost.
 
 ### Fixed HTTPS Hop
 
-Set `RELAY_TRANSPORT=hop` and choose a single operator-configured `RELAY_HOP_URL`. The endpoint accepts `POST` with an `application/octet-stream` body and forwards it unchanged to `https://<owned-worker>/_tg_relay/v1/envelope`. Return the Worker's HTTP status, binary body and `Content-Type` unchanged. No redirects, dynamic destinations, or general proxying. Do not put credentials or a fragment in the URL. Keep the URL and any query string private.
+Set `RELAY_TRANSPORT=hop` and choose one fixed, verified `RELAY_HOP_URL` HTTPS endpoint. Do not put credentials or a fragment in the URL. Keep the URL and any query string private. With the default `HOP_FULL_PROXY=true`, the public decoy, bridge capability, session bootstrap, translated WebSocket operations and existing HTTPS client paths (session/upload/download/close) all go through sealed envelopes. `HOP_FULL_PROXY=false` keeps verified non-hop requests for the decoy, bridge, bootstrap, and existing HTTP pass-through for an older Worker that supports translated envelopes only. Translated WebSockets still use envelopes in that compatibility mode.
 
-TunnelGosha and the Worker use AES-GCM with a key derived from the shared `RELAY_KEY`. It encrypts and authenticates the request metadata and body end to end and authenticates the response bound to the initiating request. The hop does not receive that key and is not trusted with plaintext. The Worker applies IP permit policy to the real connecting hop egress, not a forwarded client IP. If `RELAY_IP` is configured, list both actual egress addresses: TunnelGosha for direct bootstrap and the hop for envelope traffic.
+Run [the reference forwarder](../examples/hop-forwarder.mjs) with `node examples/hop-forwarder.mjs` and these environment settings: `HOP_WORKER_URL=https://your-worker.example` (a fixed origin, no path, query, credentials, or fragment), `HOP_LISTEN_PORT=8081`, and `HOP_MAX_REQUESTS=288` (default port and concurrent request limit; ranges `1024` to `65535` and `1` to `1056`). HTTP listens on `127.0.0.1` only. Put it behind verified HTTPS with a request-size limit, rate limits and restricted network access. Route only `POST /envelope` with `application/octet-stream` and a bounded `Content-Length` to this listener. It forwards the exact binary body to `/_tg_relay/v1/envelope` on the fixed Worker and returns successful sealed replies with the original status, body, and `Content-Type`. It does not follow redirects or accept caller-selected destinations. The reference forwards `429` and `5xx` statuses and rejects other unsealed responses. It uses the same verified TLS outbound code and can take separate Worker outbound settings such as a pin, pool, custom DNS/DoH, TLS fragmentation, or an ordinary proxy. It never needs `RELAY_KEY`.
+
+Envelope limits are 2 KiB of JSON metadata, 128 KiB per translated upload, 512 KiB per legacy HTTP upload, and 2 MiB reply bodies, plus framing. Requests have a 120-second clock window. TunnelGosha and the Worker use AES-GCM with a key derived from `RELAY_KEY`, authenticating and encrypting metadata and payload and binding each reply to its request. The hop does not see sealed plaintext, but can observe ciphertext sizes and timing, drop traffic, or replay envelopes within the window. A sealed authenticated ping can report Worker time and `clockOk`, `ipAllowed`, and `domainAllowed` booleans without revealing source addresses or policy values. The hop does not provide admin routes or replace HMAC client token authentication.
+
+On the Worker, `RELAY_DOMAIN` is the operator's public TunnelGosha hostname, not the hop or Worker hostname. If configured, `RELAY_IP` must allow the hop's actual Worker-facing egress, not the Worker destination clean IP, a client IP, or a forwarded header. Add the actual egress of the non-hop Worker route only when using legacy direct bootstrap or other non-hop traffic.
 
 ### Panel and Health
 
-- **TunnelGosha panel**: Zero JS with strict CSP and CSRF-protected saves. Change `RELAY_TRANSPORT` or replace/remove the write-only `RELAY_HOP_URL` without displaying it. A blank field keeps the configured URL unless removal is selected. New channels get new settings; active channels continue on their previous route snapshot.
+- **TunnelGosha panel**: Served directly by TunnelGosha even with `hop`. Zero JS with strict CSP and CSRF-protected saves. Sensitive URLs are write-only; a blank field keeps a configured secret unless removal is selected. Stored secret values are not emitted in HTML or diagnostics. New channels get new settings; active channels continue on their previous route snapshot.
 - **Private link export**: The TunnelGosha panel does not render secret-bearing Telegram links. With `PROXY_SECRET` set, intentionally export with `node server.mjs --print-link`; never run it in a logged session or put its output in logs. Keep the installed `tunnelgosha link` output private too.
 - **TunnelGosha health**: Authenticated `/_tg_relay_ping` on TunnelGosha returns JSON with `service: "tunnelgosha"`, configured `relayTransport`, observed `activeTransports`, and sanitized version/profile/counters. ProxyGosha's live panel displays the reported active modes when the authenticated remote health check succeeds. This is not a client or DC connectivity probe.
-- **Worker capabilities**: Separate authenticated `/_tg_relay_ping` on ProxyGosha returns JSON with `service: "proxygosha"`, `relayProtocol: 1`, and `transports`. An absent `PROXY_DO` leaves only `ws` advertised. An advertised `h2-mux` does not prove negotiated H2 or the path's readiness. Relay traffic cannot access Worker admin routes.
+- **Worker capabilities**: Separate authenticated `/_tg_relay_ping` on ProxyGosha returns JSON with `service: "proxygosha"`, `relayProtocol: 1`, and `transports`. An absent `PROXY_DO` leaves only `ws` advertised. Compatible Workers also advertise whether full hop is supported. An advertised `h2-mux` does not prove negotiated H2 or the path's readiness. Relay traffic cannot access Worker admin routes.
 
 ---
 
-## 3. Configuration Reference (`.env`)
+## 4. Doctor and Auto-DPI
+
+Doctor (`sudo tunnelgosha doctor`, `node server.mjs --doctor`, or the panel) separates five checks:
+
+1. Address resolution and selection for the active Worker or hop destination, including delegated proxy DNS where applicable.
+2. Readiness of the selected direct, proxy, or Reality outbound with verified upstream TLS and the configured fragmentation mode.
+3. Direct Worker HTTPS plus authenticated capability discovery. The direct baseline is tested separately; an authenticated response over the active route can establish capabilities and `PROXY_DO` availability even when the direct baseline fails.
+4. Active bridge, session bootstrap, and protocol round-trip with `PROXY_SECRET`. WebSocket requires both a verified `101` upgrade and an application PONG. HTTP translation or existing HTTPS verifies the upload ACK, downlink cursor, and PONG on the tested path. A bare TLS connection, capability ping, or handshake alone does not prove the active relay works.
+5. Sanity checks for listener DNS (or local hosts/trust guidance), clock skew, and the Worker's egress and domain policies. For hop mode, read sealed checks without displaying the raw egress or policy values.
+
+Auto-DPI (`sudo tunnelgosha auto-dpi` or the panel) runs bounded trials in batches of up to four. It compares the current configuration with selected combinations of direct IPv4/IPv6, DNS/DoH or Worker IPs, existing TLS fragmentation, configured proxy/Reality, supported HTTP carriers, and a hop if configured. It discovers advertised carriers and `PROXY_DO` through an authenticated Worker ping, skips unadvertised carriers or unsupported full hop, and checks the active protocol when `PROXY_SECRET` is available. Without it, results are limited to authenticated reachability, not session readiness. Auto-DPI and IP Scanner do not alter settings until explicitly saved or applied. Panel Apply updates live; CLI `--apply` writes `.env` and the installed CLI restarts TunnelGosha.
+
+---
+
+## 5. Configuration Reference (`.env`)
 
 - Required: `PUBLIC_DOMAIN`, `UPSTREAM_URL`, `RELAY_KEY`
-- Panel & Links: `PROXY_SECRET`, `PANEL_KEY`
-- Relay: `RELAY_TRANSPORT` (`ws` default, `auto`, `h2-mux`, `http-relay`, `hop`), `RELAY_HOP_URL` (required for `hop`)
-- Tuning: `TUNNEL_PROFILE` (`video` | `balanced` | `mobile`), `UPSTREAM_FAMILY` (`4` default | `6` | `auto`), `TCP_BUFFER_KB` (`16`–`1024`), `REQUEST_TIMEOUT_MS`, `WS_IDLE_TIMEOUT_MS`, `MAX_WS_CONNS`
-- Anti-DPI & Outbound: `UPSTREAM_IP`, `UPSTREAM_DNS_MODE` (`system` | `custom` | `doh` | `pool`), `UPSTREAM_DNS`, `UPSTREAM_DOH`, `UPSTREAM_DOH_IP`, `UPSTREAM_IPS`, `TLS_FRAGMENT_MODE` (`off` | `tcp` | `tls-record` | `both`), `TLS_FRAGMENT_LEN`, `TLS_FRAGMENT_DELAY_MS`, `UPSTREAM_PROXY`
+- Panel & Links: `PROXY_SECRET`, `PANEL_KEY` (generated by `install.sh`; without a key, the panel is disabled)
+- Relay: `RELAY_TRANSPORT` (`ws` default, `auto`, `h2-mux`, `http-relay`, `hop`), `MAX_TRANSLATED_WS` (`256` default, `1` to `1024`, capped by `MAX_WS_CONNS`)
+- Hop: `RELAY_HOP_URL` (required for `hop`), `HOP_FULL_PROXY` (`true` default), `RELAY_HOP_IP`, `RELAY_HOP_IPS` (up to 32)
+- Tuning: `TUNNEL_PROFILE` (`video` | `balanced` | `mobile`), `UPSTREAM_FAMILY` (`4` default | `6` | `auto`), `TCP_BUFFER_KB` (`16` to `1024`), `REQUEST_TIMEOUT_MS`, `WS_IDLE_TIMEOUT_MS`, `MAX_WS_CONNS`
+- Worker address: `UPSTREAM_IP`, `UPSTREAM_DNS_MODE` (`system` default | `custom` | `doh` | `pool`), `UPSTREAM_DNS`, `UPSTREAM_DOH`, `UPSTREAM_DOH_IP`, `UPSTREAM_IPS`
+- Outbound: `OUTBOUND_MODE` (`auto` default | `direct` | `proxy` | `reality`), `UPSTREAM_PROXY`, `UPSTREAM_REALITY_URL`, `UPSTREAM_REALITY_CLEAN_IP`, `XRAY_BIN`, `XRAY_SOCKS_PORT`
+- TLS: `TLS_FRAGMENT_MODE` (`off` default | `tcp` | `tls-record` | `both`), `TLS_FRAGMENT_LEN`, `TLS_FRAGMENT_DELAY_MS`
 - Listener / Paths: `LISTEN_HOST`, `LISTEN_PORT`, `TLS_CERT`, `TLS_KEY`, `SESSION_PATH`, `WS_PATH`, `UP_PATH`, `DOWN_PATH`
 
 ### Local Mode (Windows, Linux, macOS)
@@ -89,10 +135,10 @@ TunnelGosha and the Worker use AES-GCM with a key derived from the shared `RELAY
 
 ---
 
-## 4. Verification & Official Links
+## 6. Verification & Official Links
 
-- **Tests**: `npm test` runs `test_e2e.mjs` with a matching ProxyGosha `worker.js` (from a sibling checkout or `PROXYGOSHA_WORKER`) and `test/ip-scanner.test.mjs`. The Node harness uses real TLS, HTTP/2, HTTP/1.1, WebSocket and a mock Obfuscated2 DC on loopback, with a Worker/Durable Object shim. It exercises default `ws`, H2/H1 fallback, retry without duplicate delivery, failure after state loss, the opaque hop, and exact-host local TLS. This is not end-to-end verification on `workerd` or the Cloudflare edge.
-- **Local Worker smoke**: A separate offline check with cached `workerd 2026-10-19` and a local SQLite Durable Object exercised Worker capabilities, ACK/cursor behavior, and behavior without a binding. It did not exercise native H2 end to end or the live Cloudflare edge.
+- **Tests**: `npm test` runs `test_e2e.mjs` with a matching ProxyGosha `worker.js` (from a sibling checkout or `PROXYGOSHA_WORKER`) plus `test/ip-scanner.test.mjs` and `test/outbound-reality.test.mjs`. The Node harness uses real TLS, HTTP/2, HTTP/1.1, WebSocket, a Worker/Durable Object shim, and a mock Obfuscated2 DC on loopback. Coverage includes stateless `ws`, H2/H1 fallback, recovery while state survives, full and legacy hop, existing HTTPS clients through the reference hop, and exact-host local TLS.
+- **Verification limits**: Windows loopback coverage uses an authenticated SOCKS fixture in place of Xray to check verified WSS, TLS fragmentation, and Worker destination selection without `PROXY_DO`. It does not verify the real Xray core, Linux systemd service operation, or the live Cloudflare edge. A separate earlier offline `workerd 2026-10-19` smoke check covered Worker capability and ACK/cursor behavior with local SQLite, not live Cloudflare or end-to-end H2.
 - **Packaging**: Use complete, matching source checkouts for these modes. Run the installer or build the Docker image from that checkout rather than fetching an older published installer.
 - **GitHub Repository**: https://github.com/amirmarandidev/TunnelGosha
 - **Main Project (ProxyGosha)**: https://github.com/amirmarandidev/ProxyGosha

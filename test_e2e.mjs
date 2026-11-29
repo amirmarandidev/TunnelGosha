@@ -24,6 +24,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import tls from "node:tls";
 import { fileURLToPath } from "node:url";
 import { createTunnelServer, decodePairingToken, loadConfig as loadProductionConfig, parseDotEnv, runDoctor } from "./server.mjs";
+import { createHopForwarder } from "./examples/hop-forwarder.mjs";
+import { managedRealityProxy } from "./reality-runtime.mjs";
 import { assertSplitClientHello, listenLocal, startMockDns, startMockProxy, startWireTap } from "./test/loopback.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -576,6 +578,10 @@ function httpReq(port, method, reqPath, headers = {}, body = null, tlsOptions) {
       res.on("data", (c) => chunks.push(c));
       res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
       res.on("error", reject);
+    });
+    req.on("upgrade", (_res, socket) => {
+      socket.destroy();
+      reject(new Error("Unexpected HTTP protocol upgrade"));
     });
     req.on("error", reject);
     req.setTimeout(30000, () => req.destroy(new Error("E2E HTTP request timed out")));
@@ -1153,7 +1159,7 @@ async function runRelayTransportCases(workerMod, env, getCfIp, domain, dcWrites,
     const proxySecret = mux ? muxSecret : secret;
     const cap = b64u(hmacSha256(proxySecret, Buffer.from(`tdesktop-web-proxy-bridge-v1\n${domain}`)));
     const bridge = await tunnel.request("GET", `/?bridge=${cap}`);
-    assert.equal(bridge.status, 200, "Bridge bootstrap must stay on the normal client route");
+    assert.equal(bridge.status, 200, "Bridge bootstrap must return the live Worker page");
     const bootstrap = /bootstrap="([^"]+)"/.exec(bridge.body.toString())?.[1];
     assert.ok(bootstrap, "Expected a bridge bootstrap token");
     const res = await tunnel.request("POST", "/api/v1/session", {
@@ -1171,10 +1177,10 @@ async function runRelayTransportCases(workerMod, env, getCfIp, domain, dcWrites,
     assert.equal(reply.status, 200);
     assert.equal(reply.headers["cache-control"], "no-store");
     const body = reply.body.toString();
+    assertNoSecrets(body, [...sensitive, ...secrets], "Tunnel relay health");
     const health = JSON.parse(body);
     assert.equal(health.relayTransport, policy);
     assert.deepEqual(health.activeTransports, transports);
-    assertNoSecrets(body, [...sensitive, ...secrets], "Tunnel relay health");
   }
 
   async function expectEcho(ws, message, id = 1, proxySecret = secret) {
@@ -1190,6 +1196,14 @@ async function runRelayTransportCases(workerMod, env, getCfIp, domain, dcWrites,
   const requestsFor = (host, op) => host.requests.filter(({ path: route }) => route === `${RELAY_PREFIX}/${op}`);
   const channelOf = ({ headers }) => headers["x-relay-channel"];
   const rejectedUpgrade = /WebSocket closed before 101|ECONNRESET|Expected 101, got: HTTP\/1\.1 [45]\d\d/;
+  async function fragmentedRoute(host) {
+    const tap = await startWireTap(host.port);
+    resources.push(tap.close);
+    return {
+      tap,
+      settings: { UPSTREAM_URL: `https://${upstreamName}:${tap.port}`, TLS_FRAGMENT_MODE: "tls-record", TLS_FRAGMENT_LEN: "128" }
+    };
+  }
 
   try {
     // ---- E2E 19: Standard HTTP/2 multiplexing with real mux and lane upgrades ----
@@ -1210,7 +1224,8 @@ async function runRelayTransportCases(workerMod, env, getCfIp, domain, dcWrites,
       assert.ok(!String(denied.headers["content-type"]).includes("application/json"), "Unauthenticated health must not advertise capabilities");
       assertNoSecrets(denied.body.toString(), sensitive, "Unauthenticated Worker ping");
     }
-    const h2Tunnel = await startTunnel(h2Upstream, { RELAY_TRANSPORT: "h2-mux" });
+    const { tap: h2Tap, settings: h2Route } = await fragmentedRoute(h2Upstream);
+    const h2Tunnel = await startTunnel(h2Upstream, { ...h2Route, RELAY_TRANSPORT: "h2-mux" });
     const doctor = await runDoctor(loadConfig(tunnelEnv(h2Upstream, {
       RELAY_TRANSPORT: "h2-mux", PROXY_SECRET: "dd" + Buffer.from(secret).toString("hex")
     })), { skipExternalTrace: true });
@@ -1231,6 +1246,8 @@ async function runRelayTransportCases(workerMod, env, getCfIp, domain, dcWrites,
     assert.ok(multiplexed.every(({ alpn, servername, streamId }) => alpn === "h2" && servername === upstreamName && streamId > 0));
     assert.equal(new Set(multiplexed.map(({ connection }) => connection)).size, 1, "Live relay requests must share one H2 TLS connection");
     assert.equal(new Set(multiplexed.map(({ streamId }) => streamId)).size, multiplexed.length, "Each request needs a distinct HTTP/2 stream");
+    assert.ok(h2Tap.connections.length > 0, "H2 relay traffic must pass through the TLS wire tap");
+    for (const connection of h2Tap.connections) assertSplitClientHello(connection, upstreamName, false);
     const finishedSessions = (method) => h2Upstream.requests.slice(firstH2Request)
       .filter(({ path: route, method: verb }) => route === `${RELAY_PREFIX}/session` && verb === method);
     const opens = finishedSessions("POST");
@@ -1241,7 +1258,7 @@ async function runRelayTransportCases(workerMod, env, getCfIp, domain, dcWrites,
     mux.close();
     await waitForRelay(() => finishedSessions("DELETE").filter(({ reply }) => reply?.status === 204).length === 2,
       "Closing both WebSockets must release their Worker relay sessions");
-    console.log("PASS E2E 19: Authenticated relay discovery and live mux/lane echoes share one verified HTTP/2 TLS connection without an upstream upgrade");
+    console.log("PASS E2E 19: Live mux/lane echoes share one verified HTTP/2 TLS connection with split ClientHello records and no upstream upgrade");
 
     // ---- E2E 20: HTTP/1.1 retries of processed requests whose responses were lost ----
     let lostAck = false;
@@ -1252,7 +1269,8 @@ async function runRelayTransportCases(workerMod, env, getCfIp, domain, dcWrites,
           parseFrames(reply.body).some(({ type }) => type === 0x02)) return (lostDownload = true);
       return false;
     } });
-    const h1Tunnel = await startTunnel(h1Upstream, { RELAY_TRANSPORT: "http-relay" });
+    const { tap: h1Tap, settings: h1Route } = await fragmentedRoute(h1Upstream);
+    const h1Tunnel = await startTunnel(h1Upstream, { ...h1Route, RELAY_TRANSPORT: "http-relay" });
     const h1Session = await session(h1Tunnel);
     const knownDos = new Set(doInstances.keys());
     const httpLane = await h1Tunnel.open(h1Session.token, 1);
@@ -1294,6 +1312,8 @@ async function runRelayTransportCases(workerMod, env, getCfIp, domain, dcWrites,
     assert.ok(dropped.reply.body.equals(replay.reply.body), "Lost down response must replay byte-for-byte");
     await checkHealth(h1Tunnel, "http-relay", ["http-relay"], h1Session.secrets);
     assert.ok(!h1Upstream.requests.some(({ upgrade }) => upgrade));
+    assert.ok(h1Tap.connections.length > 1, "Initial and replacement HTTP/1.1 TLS connections must pass through the wire tap");
+    for (const connection of h1Tap.connections) assertSplitClientHello(connection, upstreamName, false);
 
     const openedIds = [...doInstances.keys()].filter((id) => !knownDos.has(id));
     assert.equal(openedIds.length, 1, "Retries must reuse the original DO");
@@ -1315,7 +1335,7 @@ async function runRelayTransportCases(workerMod, env, getCfIp, domain, dcWrites,
     assert.equal((await workerRequest(h1Upstream, "POST", `${RELAY_PREFIX}/down`, { ...retryHeaders, "X-Down-Cursor": cursor })).status, 404);
     httpLane.close();
     assert.ok(Buffer.concat(dcWrites.slice(dcStart)).equals(plaintext), "A retry cannot deliver data after DO eviction");
-    console.log("PASS E2E 20: Lost HTTP/1.1 ACK and down response retry exactly once per sequence/cursor, without duplicate DC bytes or replay after eviction");
+    console.log("PASS E2E 20: HTTP/1.1 retries use verified TLS with split ClientHello records, without duplicate DC bytes or replay after eviction");
 
     // ---- E2E 21: Fallbacks without HTTP/2 or a DO, and strict verified TLS ----
     let lostH2Ack = false;
@@ -1354,12 +1374,28 @@ async function runRelayTransportCases(workerMod, env, getCfIp, domain, dcWrites,
     const noDoPing = await workerRequest(stateless, "GET", "/_tg_relay_ping", workerAuth);
     assert.equal(noDoPing.status, 200);
     assert.deepEqual(JSON.parse(noDoPing.body.toString()).transports, ["ws"]);
+    const startStateless = stateless.requests.length;
     const wsAuto = await startTunnel(stateless, { RELAY_TRANSPORT: "auto" });
-    const wsFallback = await wsAuto.open((await session(wsAuto)).token, 1);
-    await expectEcho(wsFallback, "auto websocket fallback bytes");
-    await checkHealth(wsAuto, "auto", ["ws"]);
-    wsFallback.close();
-    assert.ok(stateless.requests.some(({ upgrade, path: route }) => upgrade && route === "/api/v1/ws"));
+    for (let client = 1; client <= 3; client++) {
+      const wsFallback = await wsAuto.open((await session(wsAuto)).token, 1);
+      await expectEcho(wsFallback, `stateless auto websocket fallback ${client}`);
+      await checkHealth(wsAuto, "auto", ["ws"]);
+      wsFallback.close();
+      assert.equal(requestsFor(stateless, "session").length, 1, "One no-DO response must suppress both translated transports and later session opens");
+    }
+    const [firstAttempt] = requestsFor(stateless, "session");
+    assert.equal(firstAttempt.method, "POST");
+    assert.equal(firstAttempt.alpn, "h2");
+    assert.equal(firstAttempt.reply?.status, 404);
+    assert.equal(firstAttempt.reply.headers["x-relay-unavailable"], "no-do");
+    assert.ok(firstAttempt.headers["x-tunnelgosha-auth"] === relayKey && firstAttempt.headers["x-tunnelgosha-host"] === domain,
+      "The no-DO response must come from an authenticated Worker request");
+    const statelessRequests = stateless.requests.slice(startStateless);
+    assert.equal(statelessRequests.filter(({ upgrade, path: route }) => upgrade && route === "/api/v1/ws").length, 3);
+    assert.ok(!statelessRequests.some(({ path: route }) => route === "/_tg_relay_ping"), "The no-DO marker must not need a discovery request");
+    const unauthenticatedOpen = await workerRequest(stateless, "POST", `${RELAY_PREFIX}/session`);
+    assert.equal(unauthenticatedOpen.status, 404);
+    assert.equal(unauthenticatedOpen.headers["x-relay-unavailable"], undefined, "Do not advertise the missing binding to unauthenticated clients");
     const explicit = await startTunnel(stateless, { RELAY_TRANSPORT: "http-relay" });
     const explicitSession = await session(explicit);
     const noUpgrade = stateless.requests.length;
@@ -1371,6 +1407,28 @@ async function runRelayTransportCases(workerMod, env, getCfIp, domain, dcWrites,
     await checkHealth(wsDefault, "ws", ["ws"]);
     defaultLane.close();
 
+    const limited = await startTunnel(h2Upstream, { RELAY_TRANSPORT: "h2-mux", MAX_TRANSLATED_WS: "1" });
+    const { token: limitedToken } = await session(limited);
+    const occupied = await limited.open(limitedToken, 1);
+    const beforeOverflow = requestsFor(h2Upstream, "session").length;
+    const overflow = await limited.request("GET", "/api/v1/ws", {
+      Upgrade: "websocket", Connection: "Upgrade", "Sec-WebSocket-Key": crypto.randomBytes(16).toString("base64"),
+      "Sec-WebSocket-Version": "13", "Sec-WebSocket-Protocol": `tproxy-lane-v1.${limitedToken}.2`
+    });
+    assert.equal(overflow.status, 503);
+    assert.equal(Number(overflow.headers["content-length"]), overflow.body.length);
+    assert.ok(overflow.body.equals(Buffer.from("Service Unavailable")), "Translated limit must return a complete 503 body");
+    assert.equal(requestsFor(h2Upstream, "session").length, beforeOverflow, "A rejected overflow must not open a Worker relay session");
+    assert.ok(!h2Upstream.requests.some(({ upgrade }) => upgrade), "A saturated explicit relay must not fall back to an upgrade");
+    occupied.close();
+    await waitForRelay(() => requestsFor(h2Upstream, "session").slice(beforeOverflow)
+      .some(({ method, reply }) => method === "DELETE" && reply?.status === 204), "Closing the occupied lane must release its relay session");
+    const replacement = await limited.open(limitedToken, 2);
+    const beforeReplacementClose = requestsFor(h2Upstream, "session").length;
+    replacement.close();
+    await waitForRelay(() => requestsFor(h2Upstream, "session").slice(beforeReplacementClose)
+      .some(({ method, reply }) => method === "DELETE" && reply?.status === 204), "Replacement lane cleanup must finish before TLS rejection checks");
+
     const untrusted = await upstream({ h2: true, tls: { ...certificates, cert: fs.readFileSync(path.join(TLS_FIXTURES, "loopback-untrusted.pem")) } });
     for (const [badHost, name] of [[h2Upstream, "wrong-name.test"], [untrusted, upstreamName]]) {
       const before = badHost.requests.length;
@@ -1379,20 +1437,24 @@ async function runRelayTransportCases(workerMod, env, getCfIp, domain, dcWrites,
       await assert.rejects(invalid.open(laneSession.token, 3), rejectedUpgrade);
       assert.equal(badHost.requests.length, before, "Invalid TLS identity must fail before any Worker HTTP or WS request");
     }
-    console.log("PASS E2E 21: Auto falls back to HTTP/1.1 or WSS as available; explicit HTTP fails without a DO and invalid upstream TLS never reaches the Worker");
+    console.log("PASS E2E 21: Auto caches the stateless WSS fallback, explicit translated capacity returns a full 503, and invalid TLS never reaches the Worker");
 
-    // ---- E2E 22: Fixed HTTPS hop forwards only the sealed request/reply bytes ----
+    // ---- E2E 22: The fixed HTTPS hop seals bootstrap, carrier traffic and decoys by default ----
     const hopWorker = await upstream();
     const hopRequests = [];
+    const envelopePath = `${RELAY_PREFIX}/envelope`;
+    const isHopForward = ({ method, path: route, upgrade, servername }) =>
+      method === "POST" && route === envelopePath && !upgrade && servername === upstreamName;
+    const hopName = "doh.test";
     const hopPath = "/fixed-relay?test=private-hop-endpoint-marker";
     const hop = await listenLocal(https.createServer(certificates, async (req, res) => {
       try {
         const chunks = [];
         for await (const chunk of req) chunks.push(chunk);
         const body = Buffer.concat(chunks);
-        hopRequests.push({ method: req.method, path: req.url, headers: req.headers, body });
+        hopRequests.push({ method: req.method, path: req.url, servername: req.socket.servername, headers: req.headers, body });
         if (req.method !== "POST" || req.url !== hopPath) return res.writeHead(404).end();
-        const reply = await workerRequest(hopWorker, "POST", `${RELAY_PREFIX}/envelope`, {
+        const reply = await workerRequest(hopWorker, "POST", envelopePath, {
           "Content-Type": "application/octet-stream", "Content-Length": body.length
         }, body);
         if (!res.destroyed) res.writeHead(reply.status, {
@@ -1403,48 +1465,48 @@ async function runRelayTransportCases(workerMod, env, getCfIp, domain, dcWrites,
       }
     }));
     resources.push(hop.close);
-    const hopUrl = `https://localhost:${hop.port}${hopPath}`;
     const panelKey = "PrivateRelayTransportPanelForE2ETest";
     const hopMessage = "private hop binary payload marker";
     const hopSecrets = [...sensitive, hopMessage, "private-hop-endpoint-marker", panelKey];
+    const hopSettings = {
+      RELAY_TRANSPORT: "hop", RELAY_HOP_URL: `https://${hopName}:${hop.port}${hopPath}`, RELAY_HOP_IP: loopback,
+      // The forwarder uses upstreamName, so a direct Worker request has a different TLS identity.
+      UPSTREAM_URL: `https://localhost:${hopWorker.port}`, UPSTREAM_IP: "", UPSTREAM_FAMILY: "4",
+      PROXY_SECRET: `dd${env.SECRET}`, QUIET: "false"
+    };
     const logs = await captureLogs(async () => {
-      const hopTunnel = await startTunnel(hopWorker, { RELAY_TRANSPORT: "hop", RELAY_HOP_URL: hopUrl, PANEL_KEY: panelKey, PROXY_SECRET: `dd${env.SECRET}`, QUIET: "false" });
+      const hopTunnel = await startTunnel(hopWorker, { ...hopSettings, PANEL_KEY: panelKey });
       const hopSession = await session(hopTunnel);
       hopSecrets.push(...hopSession.secrets);
-      assert.equal(hopRequests.length, 0, "Bridge page and session bootstrap must bypass the hop");
-      assert.equal(hopWorker.requests.filter(({ path: route }) => route.startsWith("/?bridge=") || route === "/api/v1/session").length, 2);
+      assert.equal(hopRequests.length, 2, "The bridge and session bootstrap must each go through the pinned hop");
+      assert.equal(hopWorker.requests.length, 2);
+      assert.ok(hopWorker.requests.every(isHopForward), "The Worker must receive Stage 2/3 only as envelopes forwarded by the hop");
+      for (const decoyPath of ["/_tg_relay_ping", `/${env.ADMIN_KEY}/status`]) {
+        const decoy = await hopTunnel.request("GET", decoyPath);
+        assert.equal(decoy.status, 200);
+        assertNoSecrets(decoy.body.toString(), hopSecrets, "Full-hop decoy");
+        assert.ok(decoy.body.includes("LUXVEIL"), "Unauthenticated health and Worker admin paths must only serve the public decoy");
+      }
+      assert.equal(hopRequests.length, 4, "Public decoys must also use the hop by default");
+
+      const beforeStage4 = hopWorker.requests.length;
       const ws = await hopTunnel.open(hopSession.token, 1);
       const { batch, echo, wire } = await expectEcho(ws, hopMessage);
       await checkHealth(hopTunnel, "hop", ["hop"], hopSecrets);
-      const envelopes = requestsFor(hopWorker, "envelope").filter(({ reply }) => reply?.status === 200);
-      assert.ok(envelopes.length >= 3, "Open, upload and downlink must transit the hop");
-      assert.ok(!hopWorker.requests.some(({ upgrade }) => upgrade));
-      const tampered = Buffer.from(envelopes[0].body);
+      const stage4 = hopWorker.requests.slice(beforeStage4).filter((request) => isHopForward(request) && request.reply?.status === 200);
+      assert.ok(stage4.length >= 3, "Stage 4 open, upload and downlink must transit the hop");
+      const tampered = Buffer.from(stage4[0].body);
       tampered[tampered.length - 1] ^= 1;
-      assert.equal((await workerRequest(hopWorker, "POST", `${RELAY_PREFIX}/envelope`, {
+      assert.equal((await httpReq(hop.port, "POST", hopPath, {
         "Content-Type": "application/octet-stream"
-      }, tampered)).status, 404, "Modified authenticated envelopes must fail closed");
-      for (const forwarded of envelopes) {
-        assert.ok(hopRequests.some(({ body }) => body.equals(forwarded.body)), "Hop must forward the opaque body unchanged");
-        for (const bytes of [forwarded.body, forwarded.reply?.body].filter(Boolean)) {
-          assertNoSecrets(bytes.toString("latin1"), [...hopSecrets, domain], "Hop envelope");
-          assert.ok(!bytes.includes(batch) && !bytes.includes(wire) && !bytes.includes(echo), "The hop must not see raw relay payload bytes");
-        }
-      }
-      for (const request of hopRequests) {
-        assert.equal(request.method, "POST");
-        assert.equal(request.path, hopPath);
-        assert.equal(request.headers["content-type"], "application/octet-stream");
-        const names = Object.keys(request.headers);
-        assert.ok(!names.some((name) => /^(authorization$|cookie$|x-(?:tunnelgosha|relay|up|down)-)/.test(name)));
-        assertNoSecrets(JSON.stringify(request.headers), [...hopSecrets, domain], "Hop request headers");
-      }
+      }, tampered, { servername: hopName, rejectUnauthorized: true })).status, 404, "Modified authenticated envelopes must fail closed");
       const panel = await hopTunnel.request("GET", `/${panelKey}`);
       assert.equal(panel.status, 200);
       assert.equal(panel.headers["cache-control"], "no-store");
-      assert.match(panel.headers["content-security-policy"], /default-src 'none'.*form-action 'self'.*frame-ancestors 'none'/);
-      assert.match(panel.body.toString(), /name="relay_transport"/);
       assertNoSecrets(panel.body.toString(), hopSecrets, "Tunnel relay panel");
+      assertNoSecrets(String(panel.headers["content-security-policy"]), hopSecrets, "Tunnel relay panel CSP");
+      assert.match(panel.headers["content-security-policy"], /default-src 'none'.*form-action 'self'.*frame-ancestors 'none'/);
+      assert.ok(panel.body.includes('name="relay_transport"'), "The secured panel must show the relay transport setting");
       const denied = await hopTunnel.request("POST", `/${panelKey}?save=1`, {
         "Content-Type": "application/x-www-form-urlencoded"
       }, "_csrf=invalid&relay_transport=ws");
@@ -1466,9 +1528,121 @@ async function runRelayTransportCases(workerMod, env, getCfIp, domain, dcWrites,
       assert.ok(Buffer.from(pong.payload).equals(ping));
       await checkHealth(hopTunnel, "http-relay", ["hop"], hopSecrets);
       ws.close();
+      assert.ok(hopWorker.requests.every(isHopForward), "Default hop mode must not send direct HTTP requests or upgrades to the Worker");
+
+      const beforeLegacy = hopWorker.requests.length;
+      const legacy = await startTunnel(hopWorker, { ...hopSettings, HOP_FULL_PROXY: "false" });
+      const legacySession = await session(legacy);
+      hopSecrets.push(...legacySession.secrets);
+      const directLegacy = () => hopWorker.requests.slice(beforeLegacy).filter((request) => !isHopForward(request));
+      const [legacyBridge, legacyBootstrap] = directLegacy();
+      assert.ok(legacyBridge?.method === "GET" && legacyBridge.path.startsWith("/?bridge="), "Legacy hop must fetch the bridge directly");
+      assert.ok(legacyBootstrap?.method === "POST" && legacyBootstrap.path === "/api/v1/session", "Legacy hop must open the client session directly");
+      const legacyWs = await legacy.open(legacySession.token, 1);
+      await expectEcho(legacyWs, "legacy hop still seals Stage 4");
+      await checkHealth(legacy, "hop", ["hop"], hopSecrets);
+      legacyWs.close();
+      assert.equal(directLegacy().length, 2, "Legacy hop must still seal Stage 4, not upgrade at the Worker");
+
+      const privateFields = [...hopSecrets, domain, "/?bridge=", "/api/v1/session"];
+      const privateHeader = /^(authorization|proxy-authorization|cookie|set-cookie|x-session-token|x-carrier-mode)$|^x-(tunnelgosha|relay|up|down)-/;
+      for (const request of hopRequests) {
+        assert.equal(request.method, "POST");
+        assert.ok(request.path === hopPath, "The fixed hop endpoint must not vary across relay operations");
+        assert.equal(request.servername, hopName, "The pinned hop must preserve its TLS identity");
+        assert.equal(request.headers["content-type"], "application/octet-stream");
+        assert.ok(!Object.keys(request.headers).some((name) => privateHeader.test(name)), "Private metadata must not appear in hop request headers");
+        assertNoSecrets(JSON.stringify(request.headers), privateFields, "Hop request headers");
+      }
+      for (const forwarded of requestsFor(hopWorker, "envelope").filter(({ reply }) => reply?.status === 200)) {
+        assert.ok(hopRequests.some(({ body }) => body.equals(forwarded.body)), "Hop must forward the opaque body unchanged");
+        assert.equal(forwarded.reply.headers["content-type"], "application/octet-stream");
+        assert.ok(!Object.keys(forwarded.reply.headers).some((name) => privateHeader.test(name)), "Private metadata must not appear in hop reply headers");
+        assertNoSecrets(JSON.stringify(forwarded.reply.headers), privateFields, "Hop reply headers");
+        for (const bytes of [forwarded.body, forwarded.reply.body]) {
+          assertNoSecrets(bytes.toString("latin1"), privateFields, "Hop envelope");
+          assert.ok(!bytes.includes(batch) && !bytes.includes(wire) && !bytes.includes(echo), "The hop must not see raw relay payload bytes");
+        }
+      }
     });
     assertNoSecrets(logs, hopSecrets, "Tunnel relay logs");
-    console.log("PASS E2E 22: Fixed HTTPS hop forwards only opaque bodies, bootstrap stays direct, and hop settings stay private behind CSP and CSRF protections");
+    console.log("PASS E2E 22: The pinned HTTPS hop seals bootstrap and Stage 4 by default, preserves decoys and panel security, and supports direct legacy bootstrap");
+
+    async function referenceHop(worker) {
+      const app = await listenLocal(createHopForwarder({ HOP_WORKER_URL: `https://${upstreamName}:${worker.port}`, UPSTREAM_IP: loopback }));
+      resources.push(app.close);
+      const edge = await listenLocal(https.createServer(certificates, (req, res) => {
+        const forward = http.request({ host: loopback, port: app.port, method: req.method, path: req.url, headers: req.headers }, (reply) => {
+          res.writeHead(reply.statusCode, reply.headers);
+          reply.pipe(res);
+        });
+        forward.once("error", () => { if (!res.headersSent) res.writeHead(502).end(); });
+        res.once("close", () => forward.destroy());
+        req.pipe(forward);
+      }));
+      resources.push(edge.close);
+      return { ...hopSettings, RELAY_HOP_URL: `https://${hopName}:${edge.port}/envelope`,
+        UPSTREAM_URL: `https://wrong-name.test:${worker.port}`, UPSTREAM_IP: loopback, QUIET: "true" };
+    }
+    const classicWorker = await upstream({ workerEnv: { ...env, CARRIER: "https" } });
+    const classicHop = await referenceHop(classicWorker);
+    const classicDoctor = await runDoctor(loadConfig(tunnelEnv(classicWorker, classicHop)), { skipExternalTrace: true });
+    assert.equal(classicDoctor.ok, true, "The reference hop must support full HTTPS sessions when direct Worker TLS fails");
+    assert.match(classicDoctor.checks.find(({ id }) => id === "worker").detailEn, /Direct Worker connection unavailable.*PROXY_DO: available/);
+    assert.match(classicDoctor.checks.find(({ id }) => id === "stage4").detailEn, /hop \(HTTPS client\).*ACK and cursor verified/);
+    assert.ok(classicWorker.requests.length >= 6 && classicWorker.requests.every(isHopForward));
+    const deniedWorker = await upstream({ workerEnv: { ...env, RELAY_IP: "192.0.2.243" } });
+    const deniedDoctor = await runDoctor(loadConfig(tunnelEnv(deniedWorker, await referenceHop(deniedWorker))), { skipExternalTrace: true });
+    assert.equal(deniedDoctor.ok, false);
+    assert.match(deniedDoctor.checks.find(({ id }) => id === "sanity").detailEn, /RELAY_IP denied the hop.*Worker-facing egress/);
+    assertNoSecrets(JSON.stringify(deniedDoctor), [...hopSecrets, "192.0.2.243"], "Hop Doctor diagnostics");
+
+    const hopKey = crypto.createHash("sha256").update("tunnelgosha-relay-v1\0").update(relayKey).digest();
+    async function staleEnvelope(op, fields = {}) {
+      const nonce = crypto.randomBytes(12);
+      const seal = crypto.createCipheriv("aes-256-gcm", hopKey, nonce).setAAD(Buffer.from("tunnelgosha-relay-v1:request"));
+      const meta = Buffer.from(JSON.stringify({ op, host: domain, ts: Date.now() - 121000, ...fields }));
+      const size = Buffer.alloc(2);
+      size.writeUInt16BE(meta.length);
+      const wire = Buffer.concat([nonce, seal.update(Buffer.concat([size, meta])), seal.final(), seal.getAuthTag()]);
+      const reply = await workerRequest(classicWorker, "POST", envelopePath, { "Content-Type": "application/octet-stream" }, wire);
+      if (reply.status !== 200) return { status: reply.status };
+      const decode = crypto.createDecipheriv("aes-256-gcm", hopKey, reply.body.subarray(0, 12))
+        .setAAD(Buffer.concat([Buffer.from("tunnelgosha-relay-v1:response:"), nonce])).setAuthTag(reply.body.subarray(-16));
+      const decrypted = Buffer.concat([decode.update(reply.body.subarray(12, -16)), decode.final()]);
+      const end = 2 + decrypted.readUInt16BE();
+      return { status: JSON.parse(decrypted.toString("utf8", 2, end)).status, ping: JSON.parse(decrypted.toString("utf8", end)) };
+    }
+    const stalePing = await staleEnvelope("ping");
+    assert.equal(stalePing.status, 403);
+    assert.equal(stalePing.ping.clockOk, false);
+    assert.equal((await staleEnvelope("public", { asset: "/", head: false })).status, 404);
+    console.log("PASS reference hop: classic HTTPS forwarding, no direct Worker access, sealed egress and clock diagnostics");
+
+    const uuid = "2205e433-16aa-4c16-b540-ec46862004f7";
+    const pbk = Buffer.alloc(32, 8).toString("base64url");
+    const sid = "31ee515415964a20";
+    const realityUri = `vless://${uuid}@reality.test:443?encryption=none&security=reality&sni=server.test&fp=chrome&pbk=${pbk}&sid=${sid}&type=tcp`;
+    const realitySettings = {
+      UPSTREAM_REALITY_URL: realityUri, UPSTREAM_REALITY_CLEAN_IP: "192.0.2.31", OUTBOUND_MODE: "reality",
+      UPSTREAM_DNS_MODE: "pool", UPSTREAM_IP: "", UPSTREAM_IPS: "127.0.0.9", TLS_FRAGMENT_MODE: "tls-record", PANEL_KEY: panelKey,
+      PROXY_SECRET: `dd${env.SECRET}`
+    };
+    const socksCredentials = managedRealityProxy(loadConfig(tunnelEnv(stateless, realitySettings)));
+    const realitySocks = await startMockProxy("socks5", stateless.port, socksCredentials.user, socksCredentials.password);
+    resources.push(realitySocks.close);
+    const realityTunnel = await startTunnel(stateless, { ...realitySettings, XRAY_SOCKS_PORT: String(realitySocks.port) });
+    const realityWs = await realityTunnel.open((await session(realityTunnel)).token, 1);
+    await expectEcho(realityWs, "Reality SOCKS fixture, stateless Worker");
+    assert.ok(realitySocks.requests.length >= 2 && realitySocks.requests.every(({ host, port }) => host === "127.0.0.9" && port === stateless.port));
+    const realityPanel = await realityTunnel.request("GET", `/${panelKey}`);
+    assert.ok(realityPanel.body.includes("Clean IP pool + Reality + TLS: tls-record + WS"));
+    assertNoSecrets(realityPanel.body.toString(), [uuid, pbk, sid, realityUri, socksCredentials.password, ...hopSecrets], "Reality panel HTML");
+    const realityHealth = JSON.parse((await realityTunnel.request("GET", "/_tg_relay_ping", workerAuth)).body);
+    assert.equal(realityHealth.realityDriver, "managed");
+    assertNoSecrets(JSON.stringify(realityHealth), [uuid, pbk, sid, socksCredentials.password], "Reality health");
+    realityWs.close();
+    console.log("PASS Reality routing: authenticated loopback SOCKS to verified WSS with a destination pool and no PROXY_DO (Xray mocked)");
 
     // ---- E2E 23: Opt-in local TLS with a per-test CA and exact hostname ----
     const opensslEnv = { ...process.env };
@@ -2033,7 +2207,7 @@ async function runTests() {
         assert.equal(docRes.status, 200);
         const docHtml = docRes.body.toString();
         assert.ok(docHtml.includes("5-Stage Live Doctor Report"));
-        assert.ok(docHtml.includes("Stage 4: WebSocket Upgrade (101)") && docHtml.includes("101 Switching Protocols"));
+        assert.ok(docHtml.includes("4. Active relay round-trip") && docHtml.includes("WebSocket 101 + application PONG"));
         assert.ok(!docHtml.includes(RELAY_KEY), "Doctor report must NEVER leak RELAY_KEY");
         console.log("PASS E2E 13: Secret Web Panel (/<PANEL_KEY>), CSRF, live tuning persistence & 5-Stage Doctor verified");
       } finally {

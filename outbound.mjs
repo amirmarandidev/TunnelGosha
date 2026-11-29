@@ -2,9 +2,12 @@ import dns from "node:dns";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
+import path from "node:path";
 import tls from "node:tls";
 import { randomInt } from "node:crypto";
 import { Duplex } from "node:stream";
+import { parseRealityUrl } from "./outbound-reality.mjs";
+import { managedRealityProxy, startXray } from "./reality-runtime.mjs";
 
 const DNS_CACHE_MS = 60000;
 const DNS_TIMEOUT_MS = 4000;
@@ -16,6 +19,8 @@ const MAX_PROXY_HEADER_BYTES = 16384;
 
 export const DNS_MODES = ["system", "custom", "doh", "pool"];
 export const TLS_FRAGMENT_MODES = ["off", "tcp", "tls-record", "both"];
+export const OUTBOUND_MODES = ["auto", "direct", "proxy", "reality"];
+const realityRunners = new WeakMap();
 
 export function ipLiteral(value) {
   const ip = value.replace(/^\[([^\]]+)\]$/, "$1");
@@ -89,6 +94,24 @@ export function loadOutboundConfig(env, { upstreamIp, upstreamFamily }) {
   const tlsFragmentMode = option(env, "TLS_FRAGMENT_MODE", "off").toLowerCase();
   if (!DNS_MODES.includes(upstreamDnsMode)) throw new Error("UPSTREAM_DNS_MODE must be system, custom, doh, or pool.");
   if (!TLS_FRAGMENT_MODES.includes(tlsFragmentMode)) throw new Error("TLS_FRAGMENT_MODE must be off, tcp, tls-record, or both.");
+  const outboundMode = option(env, "OUTBOUND_MODE", "auto").toLowerCase();
+  if (!OUTBOUND_MODES.includes(outboundMode)) throw new Error("OUTBOUND_MODE must be auto, direct, proxy, or reality.");
+  const upstreamProxy = readProxy(option(env, "UPSTREAM_PROXY"));
+  const upstreamRealityUrl = option(env, "UPSTREAM_REALITY_URL");
+  const upstreamReality = upstreamRealityUrl ? parseRealityUrl(upstreamRealityUrl) : null;
+  const rawRealityPin = option(env, "UPSTREAM_REALITY_CLEAN_IP");
+  const realityCleanIp = ipLiteral(rawRealityPin);
+  if (rawRealityPin && !realityCleanIp) throw new Error("UPSTREAM_REALITY_CLEAN_IP must be a valid IP address.");
+  const xrayBin = option(env, "XRAY_BIN");
+  if (xrayBin && !path.isAbsolute(xrayBin)) throw new Error("XRAY_BIN must be an absolute path to a verified local executable.");
+  const rawXrayPort = option(env, "XRAY_SOCKS_PORT");
+  const xraySocksPort = rawXrayPort ? Number(rawXrayPort) : 0;
+  if (rawXrayPort && (!/^\d{4,5}$/.test(rawXrayPort) || xraySocksPort < 1024 || xraySocksPort > 65535)) {
+    throw new Error("XRAY_SOCKS_PORT must be a loopback port between 1024 and 65535.");
+  }
+  if ((outboundMode === "proxy" && !upstreamProxy) || (outboundMode === "reality" && !upstreamReality)) {
+    throw new Error("The selected OUTBOUND_MODE requires its matching outbound URL.");
+  }
 
   const upstreamDns = readList(env, "UPSTREAM_DNS", 8, dnsServer);
   const upstreamIps = readList(env, "UPSTREAM_IPS", 32, ipLiteral);
@@ -121,8 +144,12 @@ export function loadOutboundConfig(env, { upstreamIp, upstreamFamily }) {
     upstreamDnsMode, upstreamDns, upstreamDoh, upstreamDohIp, upstreamIps, tlsFragmentMode,
     tlsFragmentLen: readRange(env, "TLS_FRAGMENT_LEN", "4-12", 1, 256),
     tlsFragmentDelayMs: readRange(env, "TLS_FRAGMENT_DELAY_MS", "2-8", 0, 100),
-    upstreamProxy: readProxy(option(env, "UPSTREAM_PROXY"))
+    outboundMode, upstreamProxy, upstreamRealityUrl, upstreamReality, realityCleanIp, xrayBin, xraySocksPort
   };
+}
+
+export function activeOutboundMode(cfg) {
+  return cfg.outboundMode && cfg.outboundMode !== "auto" ? cfg.outboundMode : cfg.upstreamReality ? "reality" : cfg.upstreamProxy ? "proxy" : "direct";
 }
 
 function failure(code) {
@@ -419,6 +446,63 @@ function createDnsLookup(cfg, family) {
   };
 }
 
+function resolveHost(cfg, host, signal) {
+  if (net.isIP(host)) return Promise.resolve([host]);
+  const family = Number(cfg.upstreamFamily) || 0;
+  if (cfg.upstreamDnsMode === "custom" || cfg.upstreamDnsMode === "doh") {
+    return withAbort(createDnsLookup({ ...cfg, upstreamHost: host }, family)(), signal);
+  }
+  return withAbort(dns.promises.lookup(host, { all: true, family }), signal).then((answers) => answers.map(({ address }) => address));
+}
+
+export async function resolveOutbound(cfg, signal = AbortSignal.timeout(DNS_TIMEOUT_MS)) {
+  if (cfg.upstreamIp) return [cfg.upstreamIp];
+  if (cfg.upstreamDnsMode === "pool") return cfg.upstreamIps.filter((ip) => !Number(cfg.upstreamFamily) || net.isIP(ip) === Number(cfg.upstreamFamily));
+  return resolveHost(cfg, cfg.upstreamHost, signal);
+}
+
+export async function launchReality(cfg, managed = false) {
+  if (!cfg.xrayBin) throw failure("ERR_TG_XRAY_MISSING");
+  const signal = AbortSignal.timeout(DNS_TIMEOUT_MS);
+  const address = cfg.realityCleanIp || (await resolveHost({ ...cfg, upstreamDnsMode: cfg.realityDnsMode || cfg.upstreamDnsMode }, cfg.upstreamReality.host, signal))[0];
+  if (!address) throw failure("ERR_TG_DNS_NO_ADDRESS");
+  return startXray(cfg, address, managed);
+}
+
+async function realityProxy(cfg, signal) {
+  if (cfg.xraySocksPort) return { proxy: managedRealityProxy(cfg), release() {} };
+  const key = cfg.upstreamReality;
+  let state = realityRunners.get(key);
+  if (!state) {
+    const entry = { users: 0, timer: null };
+    const expire = () => { if (realityRunners.get(key) === entry) realityRunners.delete(key); };
+    entry.ready = launchReality(cfg).then((runner) => {
+      void runner.exited.then(expire);
+      return runner;
+    }, (error) => { expire(); throw error; });
+    state = entry;
+    realityRunners.set(key, state);
+  }
+  clearTimeout(state.timer);
+  state.users++;
+  const release = () => {
+    if (--state.users) return;
+    state.timer = setTimeout(() => {
+      if (realityRunners.get(key) === state) realityRunners.delete(key);
+      void state.ready.then((runner) => runner.stop(), () => {});
+    }, 15000);
+    state.timer.unref();
+  };
+  try {
+    const runner = await withAbort(state.ready, signal);
+    if (runner.dead) throw failure("ERR_TG_XRAY_START");
+    return { proxy: runner.proxy, release };
+  } catch (error) {
+    release();
+    throw error;
+  }
+}
+
 function awaitSocket(socket, event, signal) {
   return new Promise((resolve, reject) => {
     const ready = () => finish();
@@ -636,8 +720,11 @@ export function createAntiDpiSocket(raw, cfg) {
   return wrapper;
 }
 
-export function createOutbound(cfg, { probePool = false } = {}) {
-  const { upstreamHost, upstreamPort, upstreamIsHttps, upstreamIp, upstreamDnsMode, upstreamProxy } = cfg;
+export function createOutbound(cfg, { probePool = false, maxSockets = 256 } = {}) {
+  const { upstreamHost, upstreamPort, upstreamIsHttps, upstreamIp, upstreamDnsMode } = cfg;
+  const activeMode = activeOutboundMode(cfg);
+  const upstreamProxy = activeMode === "proxy" ? cfg.upstreamProxy : null;
+  const reality = activeMode === "reality";
   const family = Number(cfg.upstreamFamily) || 0;
   const mode = upstreamIp ? "pinned" : upstreamDnsMode;
   const lookup = mode === "custom" || mode === "doh" ? createDnsLookup(cfg, family) : null;
@@ -649,18 +736,21 @@ export function createOutbound(cfg, { probePool = false } = {}) {
 
   async function dial(host, signal, alpn = "http/1.1") {
     signal.throwIfAborted();
-    const target = upstreamProxy || { host, port: upstreamPort };
+    const realityRoute = reality ? await realityProxy(cfg, signal) : null;
+    const proxy = realityRoute?.proxy || upstreamProxy;
+    const target = proxy || { host, port: upstreamPort };
     const raw = net.connect({
       host: target.host, port: target.port,
-      ...(!upstreamProxy && !net.isIP(host) ? { family, autoSelectFamily: !family } : {}),
+      ...(!proxy && !net.isIP(host) ? { family, autoSelectFamily: !family } : {}),
       highWaterMark: cfg.tcpBufferBytes
     });
+    if (realityRoute) raw.once("close", realityRoute.release);
     raw.setNoDelay(true).setKeepAlive(true, cfg.wsKeepAliveMs);
     let connected = false;
     try {
       await awaitSocket(raw, "connect", signal);
       connected = true;
-      if (upstreamProxy) await negotiateProxy(raw, upstreamProxy, host, upstreamPort, signal);
+      if (proxy) await negotiateProxy(raw, proxy, host, upstreamPort, signal);
       if (!upstreamIsHttps) return raw;
 
       signal.throwIfAborted();
@@ -676,12 +766,13 @@ export function createOutbound(cfg, { probePool = false } = {}) {
       return secure;
     } catch (err) {
       raw.destroy();
-      if (upstreamProxy && !connected) throw failure("ERR_TG_PROXY_UNREACHABLE");
+      if (proxy && !connected) throw failure("ERR_TG_PROXY_UNREACHABLE");
       throw err;
     }
   }
 
-  const proxyUnavailable = (err) => err.code === "ERR_TG_PROXY_AUTH" || err.code === "ERR_TG_PROXY_UNREACHABLE";
+  const proxyUnavailable = (err) => typeof err.code === "string" &&
+    (err.code === "ERR_TG_PROXY_AUTH" || err.code === "ERR_TG_PROXY_UNREACHABLE" || err.code.startsWith("ERR_TG_XRAY_"));
   const dialBudget = (ms) => Math.min(0x7fffffff, Math.max(1, Math.floor(ms)));
 
   function markHealthy(candidate, started) {
@@ -727,7 +818,7 @@ export function createOutbound(cfg, { probePool = false } = {}) {
       candidates = pool.filter(({ availableAt }) => availableAt <= Date.now())
         .sort((a, b) => a.failures - b.failures || a.latency - b.latency);
     } else if (lookup) candidates = (await withAbort(lookup(), total)).map((ip) => ({ ip }));
-    else if (upstreamProxy?.scheme === "socks5" && !net.isIP(upstreamHost)) {
+    else if ((reality || upstreamProxy?.scheme === "socks5") && !net.isIP(upstreamHost)) {
       const addresses = await withAbort(dns.promises.lookup(upstreamHost, { all: true, family }), total);
       candidates = addresses.map(({ address }) => ({ ip: address }));
     } else candidates = [{ ip: upstreamHost }];
@@ -761,12 +852,12 @@ export function createOutbound(cfg, { probePool = false } = {}) {
   }
 
   const Agent = upstreamIsHttps ? https.Agent : http.Agent;
-  const agent = new Agent({ keepAlive: true, keepAliveMsecs: cfg.wsKeepAliveMs, maxSockets: 256, maxFreeSockets: 32 });
+  const agent = new Agent({ keepAlive: true, keepAliveMsecs: cfg.wsKeepAliveMs, maxSockets, maxFreeSockets: 32 });
   // Return only a verified, ready socket. Failover never replays HTTP or WS bytes.
   agent.createConnection = (options, callback) => {
     connect({ signal: options.tgSignal, timeoutMs: options.tgConnectTimeout }).then((socket) => {
       callback(null, socket);
-      if (!upstreamIsHttps && upstreamProxy) process.nextTick(() => socket.resume());
+      if (!upstreamIsHttps && (upstreamProxy || reality)) process.nextTick(() => socket.resume());
     }, callback);
   };
 

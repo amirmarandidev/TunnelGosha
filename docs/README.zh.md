@@ -1,6 +1,6 @@
 # TunnelGosha — ProxyGosha 官方可选中转伴侣
 
-> **[ProxyGosha](https://github.com/amirmarandidev/ProxyGosha)** 的官方可选中转 VPS 伴侣。一行命令安装、零第三方依赖、内置 IP 与 DNS 扫描器、Auto-DPI 自动测路及私密网页控制面板。
+> **[ProxyGosha](https://github.com/amirmarandidev/ProxyGosha)** 的可选中转工具，可部署在 VPS 或本地运行。无 npm 依赖，内置 IP 与 DNS 扫描器、Auto-DPI 自动测路和私密网页控制面板。
 
 <p align="center">
   <a href="https://github.com/amirmarandidev/TunnelGosha/stargazers"><img src="https://img.shields.io/github/stars/amirmarandidev/TunnelGosha?style=for-the-badge&color=gold" alt="GitHub Stars"></a>
@@ -32,10 +32,10 @@
 
 ---
 
-## ✨ v1.2.0 版本更新内容
+## 主要功能
 
 - 🔎 **面板内置 IP 与 DNS 扫描器：** 在网页面板的 DNS 模式旁点击 **IP Scanner**，即可直接从服务器测试 DNS/DoH 解析器或扫描 Cloudflare IP 段；验证通过的结果可一键填入表单，点击保存后生效。
-- 🛡️ **智能抗 DPI 出口引擎与 Auto-DPI 自动测路：** 自由选择中转服务器连接 **[ProxyGosha](https://github.com/amirmarandidev/ProxyGosha)** 的方式——自定义 DNS/SmartDNS、DNS over HTTPS (DoH)、自动故障转移的纯净 IP 池、TLS 握手分片（严格保留证书校验）或 SOCKS5/HTTP 代理链。运行 **Auto-DPI** 即可先对比再决定是否应用。
+- **独立的出站配置：** 保留默认 WebSocket，可选择直连、普通 SOCKS5/HTTP CONNECT 代理，或通过您自行提供的 Xray 使用 VLESS-Reality。DNS、目标 IP 和 TLS ClientHello 分片可单独配置。**Auto-DPI** 会在应用前测试有限的一组线路。
 - 🎨 **全新响应式毛玻璃网页面板（`/<PANEL_KEY>`）：** 无需 JavaScript，适配手机与电脑，提供英语和波斯语设置、`video` / `balanced` / `mobile` 性能档位切换和 5 阶段诊断。
 - ⚡ **与 [ProxyGosha v1.7.0+](https://github.com/amirmarandidev/ProxyGosha) 实时联动：** ProxyGosha 面板顶部状态栏实时显示 TunnelGosha 连通状态（绿色已连接 + 版本与延迟；红色未连接/未配置），并支持一键开关隧道模式。
 - 🚀 **配对安装（`--pair=`）与交互菜单：** 从 **ProxyGosha → ⚡ Tunnel Mode** 私密下载配对命令，在 VPS 上设置 Node.js、Caddy 自动 HTTPS、TCP BBR、`sudo tunnelgosha` 菜单及私密网页面板。
@@ -53,16 +53,17 @@ Telegram  ──(HTTPS/WSS :443)──▶  TunnelGosha（您的中转 VPS）  �
 ```
 
 - **外观与普通网站无异：** 浏览器访问中转域名看到的是 ProxyGosha 的伪装商城页面。
-- **无法偷看聊天内容：** Telegram 全程端到端加密，TunnelGosha 只转发密文流量。
+- **不会解密聊天内容：** TunnelGosha 转发 Telegram 已加密的传输数据，不改变 Telegram 的加密方式。
 - **管理后台严格隔离：** ProxyGosha 彻底屏蔽经由中转链路访问管理面板的请求。
-- **零外部依赖：** 仅需标准 Node.js（`>= 18.18`）。
+- **一台 VPS 即可：** 默认 WebSocket 不需要第二台 VPS，也不需要 Worker 的 `PROXY_DO`。即使使用可选的普通出站代理或 Reality，也可以继续使用不依赖 `PROXY_DO` 的 WebSocket。
+- **无 npm 依赖：** 默认线路只需标准 Node.js（`>= 18.18`）。Xray 是可选项，项目不附带也不下载它。
 
 ---
 
 ## 准备工作
 
 1. **已部署好的 [ProxyGosha](https://github.com/amirmarandidev/ProxyGosha) Worker。** 私密下载与新传输方式需要两项目相互兼容的源码构建。
-2. **一台能连通 Cloudflare 的中转 VPS（Ubuntu / Debian 或 Docker）。**
+2. **一台能访问 Worker 的中转 VPS（Ubuntu / Debian 或 Docker）。** 独立出站代理、Reality 服务端或 HTTPS 转发节点都不是必需的。
 3. **绑定到该 VPS IP 的域名（必需）：** 官方 Telegram WEB 代理不接受裸 IP，要求 `443` 端口具备有效 HTTPS 证书——添加 **`A` 记录**并保持 **仅 DNS（灰色云朵）**，同时放行 `80` 和 `443` 端口供 Caddy 自动签发 SSL 证书。
 
 ---
@@ -90,19 +91,46 @@ docker compose up -d --build
 ```
 
 ### 第 3 步 — 轻松管理与连接
-- **网页面板管理：** 私密面板（`https://ir.yourdomain.ir/<PANEL_KEY>`）用于设置和诊断，不显示含密钥的 Telegram 链接。配置 `PROXY_SECRET` 后，在私密终端运行 `node server.mjs --print-link` 导出链接。`sudo tunnelgosha link` 也可能同时显示面板地址和 Telegram 链接；请勿将这些输出写入日志。
+
+确保只有所有者可以读写 `.env`（Unix 权限为 `0600`，其他系统使用等效的访问控制）。系统服务安装后的 `/etc/tunnelgosha/.env` 归 `tunnelgosha` 服务账户所有。
+
+- **网页面板管理：** 私密面板（`https://ir.yourdomain.ir/<PANEL_KEY>`）由 TunnelGosha 直接提供，即使使用 `hop` 也不会通过转发节点。面板无需 JavaScript，并提供 CSRF 防护；HTML 和诊断结果不会回显已存储的密钥等敏感值。配置 `PROXY_SECRET` 后，在私密终端运行 `node server.mjs --print-link` 导出 Telegram 链接。`sudo tunnelgosha link` 也可显示面板地址和 Telegram 链接；请勿将这些输出写入日志。
 - **SSH 菜单：** 运行 `sudo tunnelgosha` 打开数字编号菜单，无需死记 Linux 命令。
 - **ProxyGosha 实时监控：** 设置 `RELAY_DOMAIN` 后，经认证的健康检查成功时状态栏才会显示绿色，并可显示 TunnelGosha 上报的活跃传输方式。
 
 ---
 
-## 中转传输与本地模式
+## 中转传输
 
-- `RELAY_TRANSPORT=ws` 是默认值，直接将 WebSocket 转发给 Worker。`auto` 会在接受客户端 WebSocket 前按 `h2-mux`、`http-relay`、`ws` 的顺序尝试。活跃通道的 H2 请求失败时可通过 H1 重试到同一个 Durable Object；显式选择的传输方式失败时不会切换。
-- `h2-mux` 在经 ALPN 协商为 `h2` 的池化 TLS 连接上串行发送上行请求，并对下行使用长轮询；`http-relay` 则通过 HTTPS/1.1 完成同样的工作，不依赖 Worker 的双工请求。这两种方式及 `hop` 都需要将 SQLite Durable Object `PROXY_DO` 绑定到现有 `ProxySessionDO` 类。`SETTINGS_KV` 仅用于保存 Worker 面板设置，可不绑定。转换需要 Worker 默认的 WebSocket 桥接页面；`CARRIER=https` 客户端已使用 HTTP，不会被转换。
+- 默认的 `RELAY_TRANSPORT=ws` 将 WebSocket 转发给 Worker，无需 `PROXY_DO`。`auto` 在接受客户端 WebSocket 前按 `h2-mux`、`http-relay`、`ws` 的顺序尝试。已验证缺少的传输方式或标记为 `no-do` 的 `404` 会缓存五分钟；遇到暂时性故障会暂停尝试 30 秒。活动 H2 通道可通过 H1 向同一个 Durable Object 重试，不会新建替代通道。显式选择的传输方式失败时不会切换。
+- `h2-mux` 在经 ALPN 协商为 `h2` 的池化 TLS 连接上串行发送上行请求，下行使用长轮询；`http-relay` 通过 HTTPS/1.1 完成同样的工作。这两种方式和 `hop` 都需要将 SQLite Durable Object `PROXY_DO` 绑定到现有 `ProxySessionDO` 类。`SETTINGS_KV` 仅用于保存 Worker 面板设置，可不绑定。转换适用于 Worker 默认的 WebSocket 桥接；`CARRIER=https` 客户端已使用 HTTP，不做转换，但完整的 `hop` 模式会封装这些请求。
 - 转换后的 WebSocket 各自维护上行确认与下行游标。只有 Durable Object 与到 Telegram 数据中心的 TCP 连接都仍然存活时，短时网络中断后才能继续；不会恢复已丢失的状态。
-- `hop` 必须显式选择。`RELAY_HOP_URL` 是固定的 HTTPS POST 端点，应将二进制请求体原样转发给您自己的 Worker 的 `/_tg_relay/v1/envelope`，并原样返回状态、响应体和 `Content-Type`；不得重定向、动态选择目标或与中转端共享 `RELAY_KEY`。AES-GCM 保护请求元数据和正文，并将认证响应与对应请求绑定。初始化仍需经 TLS 直连 ProxyGosha；启用 `RELAY_IP` 时请同时放行 TunnelGosha 和中转端的实际出口 IP。
-- 在无 JavaScript 且有 CSRF 防护的 TunnelGosha 面板选择传输方式。`RELAY_HOP_URL` 为只写，URL 中不得包含登录凭据，查询字符串须保密。活跃通道沿用原路由配置。Worker 独立的认证 JSON 探测只公布支持的方式，不代表 H2 可用。请使用两项目相互兼容的完整源码；端到端测试使用 Node 回环环境，没有经过 Cloudflare 边缘。**Auto-DPI** 与 **IP Scanner** 不会自动更改设置，需手动保存或应用。[技术参考](llms-full.txt)
+- `MAX_TRANSLATED_WS` 默认 `256`，可设为 `1` 到 `1024`，上限不超过 `MAX_WS_CONNS`。活动通道沿用原来的线路配置。请使用两项目相互兼容的完整源码。[技术参考](llms-full.txt)
+
+### 可选 HTTPS 转发节点
+
+`hop` 必须显式选择，不属于 `auto` 的回退选项。默认 `HOP_FULL_PROXY=true`，将公开伪装页、桥接和会话初始化、转换后的 WebSocket 及已有 HTTPS 客户端请求全部封装加密后转发。若较旧的 Worker 只支持封装 WebSocket 转换流量，请设置 `HOP_FULL_PROXY=false`；伪装页、初始化及 HTTPS 客户端请求将经所选出站线路直接发送给 Worker，不经过转发节点，TLS 仍须验证。
+
+- **TunnelGosha 到转发节点：** `RELAY_HOP_URL` 须为固定且严格校验 TLS 的 HTTPS 地址。面板字段只写，留空保留原值。不要在 URL 中放入凭据或片段，并对查询字符串保密。`RELAY_HOP_IP` 优先于 `RELAY_HOP_IPS`（最多 32 个地址）。两者均未设置时，使用所选自定义 DNS 或 DoH，否则使用系统 DNS。Worker 的固定 IP 和地址池不用于选择转发节点地址。
+- **转发节点到 Worker：** [参考转发器](../examples/hop-forwarder.mjs) 使用 `HOP_WORKER_URL=https://your-worker.example` 指定固定的 Worker 源站；`HOP_LISTEN_PORT=8081`、`HOP_MAX_REQUESTS=288` 是默认值。HTTP 只监听 `127.0.0.1`。在前面部署 HTTPS，限制来源网络和请求速率，只公开固定的 `POST /envelope` 路由。转发器使用相同的严格 TLS 校验代码和可选的 Worker 出站配置，将二进制正文原样发给 Worker 的 `/_tg_relay/v1/envelope`；它不需要 `RELAY_KEY`，也不是通用代理。
+- **限制与信任：** 元数据上限 2 KiB，转换后上行 128 KiB，旧版 HTTP 上传 512 KiB，响应正文 2 MiB，时钟窗口 120 秒。AES-GCM 保护元数据与正文，并将响应绑定到原请求。转发节点能观察封装包的大小及时间，也能在窗口内丢弃或重放。经认证的探测可用加密响应返回时钟、IP 和域名检查的布尔结果，但不返回实际值。管理路由不对中转开放，客户端 HMAC 令牌认证仍然必需。
+- **Worker 策略：** `RELAY_DOMAIN` 填写您管理的 TunnelGosha 公网域名，而非转发节点域名。在 `RELAY_IP` 中放行 Worker 实际看到的转发节点出口 IP，而非用于连接 Worker 的纯净目标 IP。仅在旧版直接初始化模式下，还应放行绕过转发节点的线路出口。
+
+## 出站线路
+
+`OUTBOUND_MODE`（`auto`、`direct`、`proxy`、`reality`）与中转传输方式独立。默认 `auto` 优先选已配置的 Reality，其次是已配置的普通代理，最后为直连；选定线路失败后不会自动切换。`proxy` 使用 `UPSTREAM_PROXY`（`socks5://`、`socks5h://` 或 `http://` CONNECT）。普通代理与 Reality 均可与 `ws` 搭配，不需要 `PROXY_DO`。
+
+Worker 固定 IP `UPSTREAM_IP`、按连通状况切换的 `UPSTREAM_IPS` 地址池及自定义 DNS/DoH，与 `UPSTREAM_REALITY_CLEAN_IP` 互相独立；后者只固定 Reality 服务器的连接地址。不设 Reality 固定 IP 时，其主机名使用所选自定义 DNS/DoH，否则使用系统 DNS；Worker 地址池不会用于 Reality 服务器。
+
+`UPSTREAM_REALITY_URL` 只接受规定参数范围内的标准 TCP、XHTTP 或 gRPC VLESS-Reality 分享链接。`XRAY_BIN` 是您自行提供并验证的 Xray 可执行文件的绝对路径。`XRAY_SOCKS_PORT` 留空或不设置时，Xray 在应用沙箱中以非 root 子进程运行，使用需要认证的临时回环 SOCKS 端口。在 systemd 安装中指定 `1024` 到 `65535` 的端口会使用 `tunnelgosha-xray.service`；请用 CLI 更新受管链接。
+
+```bash
+sudo tunnelgosha reality set [--xray-bin=/absolute/verified/xray] [--socks-port=PORT]
+```
+
+URI 只通过终端隐藏输入或私密的 stdin 提供，不要作为命令行参数。省略选项会保留原配置；用 `--socks-port=` 选择子进程模式。`sudo tunnelgosha reality` 的 `test`、`remove`、`status` 子命令可测试线路、移除配置或查看状态，不输出链接。受管模式下，`set` 会先重启 Xray 并测试线路，再重启 TunnelGosha；失败时会尝试恢复原设置及服务状态。TunnelGosha 不会下载 Xray。
+
+`TLS_FRAGMENT_MODE` 独立生效：`tcp` 按间隔写入，`tls-record` 将 ClientHello 拆成有效的 TLS 记录，`both` 组合两者。所有传输方式的应用出站 HTTPS/WSS 连接均遵循此配置，并严格校验证书及主机名。它不修改 Xray 自己的 Reality 握手，不伪造数据包，不执行底层 DPI 失同步，也不需要内核原始套接字权限。
 
 **本地模式：** 在 Windows、Linux 或 macOS 上设置 `MITM_MODE=local` 或使用 `--local-mitm`。使用 `LISTEN_HOST=127.0.0.1`、`LISTEN_PORT=443`（可省略，配置后默认使用 `443`），并选择一个与 Worker 主机名不同的自有 `PUBLIC_DOMAIN`，仅在 `hosts` 中把该确切域名映射到 `127.0.0.1`，不用通配符。`node server.mjs --local-mitm --ca-init` 需使用 OpenSSL 显式初始化；`node server.mjs --local-mitm --ca-print` 只输出公开 CA 证书。信任需在应用或系统中手动添加；不会自动修改代理或信任设置，入站 CA 也不用作上游 TLS 信任。
 
@@ -116,16 +144,29 @@ docker compose up -d --build
 | `UPSTREAM_URL` | 是 | — | 您的 **[ProxyGosha](https://github.com/amirmarandidev/ProxyGosha)** Worker HTTPS 地址。 |
 | `RELAY_KEY` | 是 | — | 与 ProxyGosha 一致的共享访问密钥。 |
 | `PROXY_SECRET` | 否 | — | 来自 ProxyGosha 的 Telegram 密钥（用于私密 `--print-link` 导出与完整诊断）。 |
-| `PANEL_KEY` | 否 | *(自动)* | 网页面板私密路径密钥 `/<PANEL_KEY>`。 |
+| `PANEL_KEY` | 否 | 仅 `install.sh` 自动生成 | 私密面板路径密钥 `/<PANEL_KEY>`；未设置时面板不启用。 |
+| `RELAY_TRANSPORT` | 否 | `ws` | `ws`、`auto`、`h2-mux`、`http-relay` 或 `hop`。 |
+| `MAX_TRANSLATED_WS` | 否 | `256` | 并发转换 WebSocket 数量（`1` 至 `1024`，不超过 `MAX_WS_CONNS`）。 |
+| `RELAY_HOP_URL` | `hop` 必填 | — | 转发节点的固定 HTTPS 地址，在面板中只写。 |
+| `HOP_FULL_PROXY` | 否 | `true` | 封装初始化、HTTPS 客户端请求及转换后的 WebSocket；`false` 用于兼容。 |
+| `RELAY_HOP_IP` / `RELAY_HOP_IPS` | 否 | — | 转发节点固定 IP 或最多 32 个地址的池。 |
 | `TUNNEL_PROFILE` | 否 | `balanced` | `video`、`balanced` 或 `mobile`。 |
 | `UPSTREAM_FAMILY` | 否 | `4` | `4`（仅 IPv4）、`6` 或 `auto`。 |
-| `UPSTREAM_DNS_MODE` | 否 | `system` | `system`、`custom`、`doh` 或 `pool`（纯净 IP 池）。 |
-| `TLS_FRAGMENT_MODE` | 否 | `off` | TLS 握手分片（`off` / `tcp` / `tls-record` / `both`）。 |
-| `UPSTREAM_PROXY` | 否 | — | 可选出口代理（`socks5://`、`socks5h://` 或 `http://`）。 |
+| `UPSTREAM_IP` / `UPSTREAM_IPS` | 否 | — | Worker 固定 IP 或最多 32 个 Worker 目标地址。 |
+| `UPSTREAM_DNS_MODE` | 否 | `system` | `system`、`custom`（`UPSTREAM_DNS`）、`doh`（`UPSTREAM_DOH`）或 `pool`（`UPSTREAM_IPS`）。 |
+| `OUTBOUND_MODE` | 否 | `auto` | `auto`、`direct`、`proxy` 或 `reality`。 |
+| `UPSTREAM_PROXY` | `proxy` 必填 | — | 普通出站代理（`socks5://`、`socks5h://` 或 `http://` CONNECT）。 |
+| `UPSTREAM_REALITY_URL` / `UPSTREAM_REALITY_CLEAN_IP` | `reality` 需链接；IP 可选 | — | 私密 VLESS-Reality 链接及 Reality 服务器的可选固定 IP。 |
+| `XRAY_BIN` / `XRAY_SOCKS_PORT` | `reality` 需可执行文件；端口可选 | — | 已验证的 Xray 绝对路径；端口留空为子进程，`1024` 至 `65535` 为 systemd 服务。 |
+| `TLS_FRAGMENT_MODE` | 否 | `off` | `off`、`tcp`、`tls-record`、`both`，搭配 `TLS_FRAGMENT_LEN` 和 `TLS_FRAGMENT_DELAY_MS`。 |
 
 ---
 
 ## 常见问题排查
+
+**五阶段诊断（Doctor）：** 检查地址解析、严格 TLS 校验下的出站就绪情况、直连 Worker 和认证能力探测、活动线路的桥接和会话及协议往返（应用层 PONG，HTTP 还校验上行确认和下行游标），最后检查时钟、出口与域名。往返测试需要 `PROXY_SECRET`。基线直连失败时，活动线路仍可能正常；Worker 声明支持 H2 不代表该线路的 H2 可用。
+
+**Auto-DPI** 根据 Worker 公布的传输能力和 `PROXY_DO` 绑定状态进行有限次数的测试。缺少 `PROXY_SECRET` 时不能确认会话可用。**Auto-DPI** 和 **IP Scanner** 不会自动修改设置，必须手动保存或应用（CLI 使用 `--apply`）。
 
 | 现象 | 解决方法 |
 |---|---|
@@ -139,6 +180,7 @@ docker compose up -d --build
 ## 免责声明与支持
 
 - 请遵守您 VPS 服务商的服务条款与流量配额；若国际出口完全中断，外部隧道也无法连通。
+- 端到端测试使用 Node 回环环境及模拟 Xray 的 SOCKS 测试端；Windows 测试环境未验证真实 Xray 核心、Linux systemd 或 Cloudflare 线上边缘节点。
 - TunnelGosha 与 **[ProxyGosha](https://github.com/amirmarandidev/ProxyGosha)** 均为免费开源项目，欢迎点亮 Star 或捐赠支持：
 
 - **USDT (BEP20):** `0xd593ae9D32bEA690EC62460C54BF3951aFFF7803`

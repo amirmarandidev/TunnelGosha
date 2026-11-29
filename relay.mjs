@@ -1,23 +1,29 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 import http2 from "node:http2";
 import https from "node:https";
+import { isIP } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
-import { createOutbound } from "./outbound.mjs";
+import { createOutbound, ipLiteral } from "./outbound.mjs";
 
 export const RELAY_TRANSPORTS = ["ws", "auto", "h2-mux", "http-relay", "hop"];
 export const RELAY_PREFIX = "/_tg_relay/v1";
 export const MAX_RELAY_MESSAGE = 2 * 1024 * 1024;
 const UP_LIMIT = 128 * 1024;
 const META_LIMIT = 2048;
-const RELAY_MAX_RESPONSE = MAX_RELAY_MESSAGE + META_LIMIT + 30;
+export const HOP_HTTP_UP_LIMIT = 512 * 1024;
+export const HOP_MAX_REQUEST = HOP_HTTP_UP_LIMIT + META_LIMIT + 30;
+export const HOP_MAX_RESPONSE = MAX_RELAY_MESSAGE + META_LIMIT + 30;
+const HOP_RESPONSE_HEADERS = ["content-type", "content-security-policy", "referrer-policy", "x-content-type-options",
+  "x-robots-tag", "x-session-token", "x-carrier-mode", "retry-after"];
 const H2_STREAMS_PER_CONNECTION = 64;
-const H2_MAX_CONNECTIONS = 4;
 const OPEN_COOLDOWN_MS = 30_000;
+const CAPABILITY_TTL_MS = 300_000;
+const HTTP_CARRIERS = ["h2-mux", "http-relay"];
 const EMPTY = Buffer.alloc(0);
 const REQUEST_AAD = Buffer.from("tunnelgosha-relay-v1:request");
 const RESPONSE_AAD = Buffer.from("tunnelgosha-relay-v1:response:");
 
-export function loadRelayConfig(env, upstreamIsHttps) {
+export function loadRelayConfig(env, upstreamIsHttps, upstreamFamily) {
   const relayTransport = String(env.RELAY_TRANSPORT || "ws").trim().toLowerCase();
   if (!RELAY_TRANSPORTS.includes(relayTransport)) throw new Error("Invalid RELAY_TRANSPORT.");
   if (relayTransport !== "ws" && !upstreamIsHttps) throw new Error("HTTP relay carriers require a verified HTTPS upstream.");
@@ -33,7 +39,30 @@ export function loadRelayConfig(env, upstreamIsHttps) {
     }
   }
   if (relayTransport === "hop" && !relayHopUrl) throw new Error("RELAY_TRANSPORT=hop requires RELAY_HOP_URL.");
-  return { relayTransport, relayHopUrl };
+  const full = String(env.HOP_FULL_PROXY ?? "true").trim().toLowerCase();
+  if (full !== "true" && full !== "false") throw new Error("HOP_FULL_PROXY must be true or false.");
+  const rawPin = String(env.RELAY_HOP_IP || "").trim();
+  const relayHopIp = ipLiteral(rawPin);
+  if (rawPin && !relayHopIp) throw new Error("RELAY_HOP_IP must be a valid IP address.");
+  const rawPool = String(env.RELAY_HOP_IPS || "").trim();
+  const relayHopIps = rawPool ? rawPool.split(",").map((entry) => ipLiteral(entry.trim())) : [];
+  if (relayHopIps.length > 32 || relayHopIps.includes("") || (!relayHopIp && relayHopIps.length &&
+      !relayHopIps.some((ip) => !Number(upstreamFamily) || Number(upstreamFamily) === isIP(ip)))) {
+    throw new Error("RELAY_HOP_IPS must contain up to 32 valid IPs, including one matching UPSTREAM_FAMILY.");
+  }
+  return { relayTransport, relayHopUrl, relayHopIp, relayHopIps: [...new Set(relayHopIps)], hopFullProxy: full === "true" };
+}
+
+export function hopRoute(cfg) {
+  const url = cfg.relayHopUrl;
+  return {
+    ...cfg, upstreamUrl: url, upstreamHost: ipLiteral(url.hostname) || url.hostname,
+    upstreamPort: Number(url.port || 443), upstreamIsHttps: true, upstreamIp: cfg.relayHopIp,
+    realityDnsMode: cfg.upstreamDnsMode,
+    upstreamIps: cfg.relayHopIps,
+    upstreamDnsMode: cfg.relayHopIps.length ? "pool" : cfg.upstreamDnsMode === "custom" && cfg.upstreamDns.length ? "custom" :
+      cfg.upstreamDnsMode === "doh" && cfg.upstreamDoh ? "doh" : "system"
+  };
 }
 
 export function parseRelayProtocol(protocol) {
@@ -44,7 +73,21 @@ export function parseRelayProtocol(protocol) {
   return { token: lane[1], lane: Number(lane[2]) };
 }
 
-async function readResponse(stream, maxBytes) {
+export function parseRelayPing(reply, started) {
+  if (![200, 403].includes(reply.status) || reply.body.length > 4096) return null;
+  let ping;
+  try { ping = JSON.parse(reply.body.toString("utf8")); } catch { return null; }
+  if (ping?.service !== "proxygosha" || ping.relayProtocol !== 1) return null;
+  const transports = Array.isArray(ping.transports) ? ping.transports.filter((name) => RELAY_TRANSPORTS.includes(name)) : [];
+  const ok = reply.status === 200 && ping.ok === true && transports.includes("ws");
+  return {
+    ok, transports, proxyDo: ok && transports.includes("http-relay"), hopFullProxy: ok && ping.hopFullProxy === true,
+    ipAllowed: ping.ipAllowed, domainAllowed: ping.domainAllowed, clockOk: ping.clockOk,
+    clockOffsetMs: Number.isSafeInteger(ping.workerTime) ? Math.round(ping.workerTime - (started + Date.now()) / 2) : null
+  };
+}
+
+export async function readResponse(stream, maxBytes) {
   const chunks = [];
   let size = 0;
   for await (const chunk of stream) {
@@ -55,7 +98,7 @@ async function readResponse(stream, maxBytes) {
   return Buffer.concat(chunks, size);
 }
 
-function createRelayHttp2(origin, dial) {
+function createRelayHttp2(origin, dial, maxSockets) {
   const sessions = new Set();
   let opening;
   let retired = false;
@@ -97,17 +140,20 @@ function createRelayHttp2(origin, dial) {
 
   return {
     async request(path, { method, headers, body, signal }) {
+      const down = path === `${RELAY_PREFIX}/down`;
       let entry;
       while (!entry) {
         signal.throwIfAborted();
         if (retired) throw new Error("HTTP/2 pool retired");
-        entry = [...sessions].find(({ session, streams, limit }) => !session.closed && !session.destroyed && streams < limit);
+        entry = [...sessions].find(({ session, streams, downStreams, limit }) => !session.closed && !session.destroyed && streams < limit &&
+          (!down || (downStreams || 0) < Math.max(1, limit - 8)));
         if (!entry) {
-          if (sessions.size >= H2_MAX_CONNECTIONS) throw new Error("HTTP/2 pool at capacity");
+          if (sessions.size >= Math.max(4, Math.ceil(maxSockets / (H2_STREAMS_PER_CONNECTION - 8)))) throw new Error("HTTP/2 pool at capacity");
           await (opening || openSession());
         }
       }
       entry.streams++;
+      if (down) entry.downStreams = (entry.downStreams || 0) + 1;
       clearTimeout(entry.timer);
       try {
         const stream = entry.session.request({
@@ -118,7 +164,7 @@ function createRelayHttp2(origin, dial) {
         stream.on("response", (value) => { responseHeaders = value; });
         if (body?.length) stream.end(body);
         try {
-          const response = await readResponse(stream, RELAY_MAX_RESPONSE);
+          const response = await readResponse(stream, HOP_MAX_RESPONSE);
           if (!responseHeaders) throw new Error("Missing HTTP/2 relay response");
           return { status: responseHeaders[":status"], headers: responseHeaders, body: response };
         } finally {
@@ -126,6 +172,7 @@ function createRelayHttp2(origin, dial) {
         }
       } finally {
         entry.streams--;
+        if (down) entry.downStreams--;
         if (!entry.streams && !entry.session.closed && !entry.session.destroyed) {
           entry.timer = setTimeout(() => entry.session.close(), 60_000);
           entry.timer.unref();
@@ -139,12 +186,12 @@ function createRelayHttp2(origin, dial) {
   };
 }
 
-function requestHttps(target, path, agent, { method, headers, body, signal }) {
+export function requestHttps(target, path, agent, { method, headers, body, signal, maxBytes = HOP_MAX_RESPONSE }) {
   return new Promise((resolve, reject) => {
     const req = https.request(target, {
       path, method, headers, agent, signal, tgSignal: signal, rejectUnauthorized: true
     }, (res) => {
-      readResponse(res, RELAY_MAX_RESPONSE).then((data) => {
+      readResponse(res, maxBytes).then((data) => {
         resolve({ status: res.statusCode, headers: res.headers, body: data });
       }, reject);
     });
@@ -225,7 +272,9 @@ function* uploadBatches(message, lane) {
 export function createRelayCarrier(cfg, onDestroy = () => {}) {
   const shutdown = new AbortController();
   const cooldowns = new Map();
-  let h1, h2, h2Outbound, hopAgent, key;
+  const discoveries = new Map();
+  const maxSockets = (cfg.maxTranslatedWs || 256) + 32; // Down polls cannot consume every HTTP/1.1 socket.
+  let h1, h2, h2Outbound, hop, key;
   let leases = 0;
   let retired = false;
 
@@ -235,7 +284,7 @@ export function createRelayCarrier(cfg, onDestroy = () => {}) {
     h2?.close();
     h2Outbound?.destroy();
     h1?.destroy();
-    hopAgent?.destroy();
+    hop?.destroy();
     onDestroy();
   }
 
@@ -250,15 +299,15 @@ export function createRelayCarrier(cfg, onDestroy = () => {}) {
     signal.throwIfAborted();
     if (mode === "hop") {
       key ??= createHash("sha256").update("tunnelgosha-relay-v1\0").update(cfg.relayKey).digest();
-      hopAgent ??= new https.Agent({ keepAlive: true, maxSockets: 128, maxFreeSockets: 16 });
+      hop ??= createOutbound(hopRoute(cfg), { maxSockets });
       const envelope = seal(key, REQUEST_AAD, { op, ts: Date.now(), ...fields }, body);
-      const result = await requestHttps(cfg.relayHopUrl, cfg.relayHopUrl.pathname + cfg.relayHopUrl.search, hopAgent, {
+      const result = await requestHttps(cfg.relayHopUrl, cfg.relayHopUrl.pathname + cfg.relayHopUrl.search, hop.agent, {
         method: "POST", signal, body: envelope, headers: {
           "content-type": "application/octet-stream", "content-length": envelope.length,
           accept: "application/octet-stream", "cache-control": "no-store"
         }
       });
-      if (result.status >= 500 || result.status === 429) return result;
+      if (result.status >= 500 || result.status === 429) return { status: result.status, headers: {}, body: EMPTY };
       if (result.status !== 200 || result.headers["content-type"] !== "application/octet-stream") {
         throw new Error("Relay hop rejected the envelope");
       }
@@ -266,9 +315,14 @@ export function createRelayCarrier(cfg, onDestroy = () => {}) {
       if (!Number.isInteger(metadata?.status) || metadata.status < 200 || metadata.status > 599) {
         throw new Error("Invalid relay hop response");
       }
-      return { status: metadata.status, body: reply, headers: {
-        "x-up-ack": metadata.upAck, "x-down-cursor": metadata.downCursor
-      } };
+      const headers = {};
+      for (const [name, value] of [
+        ...HOP_RESPONSE_HEADERS.map((name) => [name, metadata.headers?.[name]]),
+        ["x-up-ack", metadata.upAck], ["x-down-cursor", metadata.downCursor]
+      ]) {
+        if (typeof value === "string" && !/[^\x20-\x7e]/.test(value)) headers[name] = value;
+      }
+      return { status: metadata.status, body: reply, headers };
     }
 
     const path = op === "ping" ? "/_tg_relay_ping" : `${RELAY_PREFIX}/${op === "open" || op === "close" ? "session" : op}`;
@@ -286,37 +340,69 @@ export function createRelayCarrier(cfg, onDestroy = () => {}) {
       ...(op === "down" ? { "x-down-cursor": String(fields.cursor) } : {})
     };
     if (mode === "h2-mux") {
-      h2Outbound ??= createOutbound({ ...cfg, tlsFragmentMode: "off" });
+      h2Outbound ??= createOutbound(cfg);
       h2 ??= createRelayHttp2(cfg.upstreamUrl.origin, () => h2Outbound.connect({
         alpn: "h2", signal: shutdown.signal, timeoutMs: Math.min(cfg.wsHandshakeTimeoutMs, 2500)
-      }));
+      }), maxSockets);
       return h2.request(path, { method, headers, body, signal });
     }
-    h1 ??= createOutbound({ ...cfg, tlsFragmentMode: "off" });
+    h1 ??= createOutbound(cfg, { maxSockets });
     return requestHttps(cfg.upstreamUrl, path, h1.agent, { method, headers, body, signal });
+  }
+
+  function backOff(mode, host, ms) {
+    const id = `${mode}:${host}`;
+    cooldowns.set(id, Math.max(cooldowns.get(id) || 0, Date.now() + ms));
+  }
+
+  function discover(mode, host, timeoutMs = 5000) {
+    const id = `${mode}:${host}`;
+    const cached = discoveries.get(id);
+    if (cached?.expires > Date.now()) return cached.promise;
+    const entry = { expires: Date.now() + OPEN_COOLDOWN_MS };
+    entry.promise = (async () => {
+      const started = Date.now();
+      const reply = await request(mode, "ping", { host }, EMPTY, undefined, timeoutMs);
+      const ping = parseRelayPing(reply, started);
+      if (ping?.ok && mode !== "hop") {
+        for (const candidate of HTTP_CARRIERS) if (!ping.transports.includes(candidate)) backOff(candidate, host, CAPABILITY_TTL_MS);
+      }
+      entry.expires = Date.now() + (ping?.ok ? CAPABILITY_TTL_MS : OPEN_COOLDOWN_MS);
+      return ping;
+    })().catch(() => null);
+    discoveries.set(id, entry);
+    return entry.promise;
   }
 
   return {
     async open({ token, lane, host }, signal, selected = cfg.relayTransport) {
       if (retired || shutdown.signal.aborted) throw new Error("Relay carrier retired");
       const automatic = selected === "auto";
-      const candidates = automatic ? ["h2-mux", "http-relay"] : [selected];
+      const candidates = automatic ? HTTP_CARRIERS : [selected];
       const fields = { token, lane, host, channel: randomBytes(16).toString("hex") };
       let mode;
       leases++;
       try {
         for (const candidate of candidates) {
-          if (automatic && (cooldowns.get(candidate) || 0) > Date.now()) continue;
+          if (automatic && (cooldowns.get(`${candidate}:${host}`) || 0) > Date.now()) continue;
           signal?.throwIfAborted();
           const result = await request(candidate, "open", fields, EMPTY, signal,
             Math.min(cfg.wsHandshakeTimeoutMs, automatic ? 2500 : 5000)).catch(() => null);
+          signal?.throwIfAborted();
           if (result?.status === 204) {
             mode = candidate;
             break;
           }
-          // A 404 can be caused by one client's bad token, not by the transport.
-          if (automatic && (!result || result.status === 502 || result.status === 504)) {
-            cooldowns.set(candidate, Date.now() + OPEN_COOLDOWN_MS);
+          if (!automatic) continue;
+          if (result?.status === 404) {
+            if (result.headers["x-relay-unavailable"] === "no-do") {
+              for (const name of HTTP_CARRIERS) backOff(name, host, CAPABILITY_TTL_MS);
+            } else {
+              // Legacy Workers lack the marker. Do not disable a carrier for a bad token.
+              await discover("http-relay", host, 1250);
+            }
+          } else if (!result || result.status === 502 || result.status === 504) {
+            backOff(candidate, host, OPEN_COOLDOWN_MS);
           }
         }
         if (!mode || signal?.aborted) throw new Error("Relay session unavailable");
@@ -403,15 +489,14 @@ export function createRelayCarrier(cfg, onDestroy = () => {}) {
         await channel?.close();
       }
     },
-    async capabilities(mode, host) {
+    discover,
+    async hopHttp(op, fields, body, signal, timeoutMs) {
+      if (retired || shutdown.signal.aborted || body.length > HOP_HTTP_UP_LIMIT) throw new Error("Hop forwarding unavailable");
+      leases++;
       try {
-        const reply = await request(mode, "ping", { host }, EMPTY, undefined, 5000);
-        if (reply.status !== 200 || reply.body.length > 4096) return false;
-        const ping = JSON.parse(reply.body.toString("utf8"));
-        return ping?.ok === true && ping.service === "proxygosha" && ping.relayProtocol === 1 &&
-          Array.isArray(ping.transports) && ping.transports.includes(mode);
-      } catch {
-        return false;
+        return await request("hop", op, fields, body, signal, timeoutMs);
+      } finally {
+        release();
       }
     },
     retire() {

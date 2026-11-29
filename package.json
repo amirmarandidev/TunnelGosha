@@ -9,8 +9,8 @@
   },
   "scripts": {
     "start": "node server.mjs",
-    "check": "node --check server.mjs && node --check outbound.mjs && node --check relay.mjs && node --check relay-websocket.mjs && node --check local-ca.mjs && node --check scanner.mjs && node --check scanner-panel.mjs && node --check test_e2e.mjs && node --check test/loopback.mjs && node --check test/ip-scanner.test.mjs",
+    "check": "node --check server.mjs && node --check outbound.mjs && node --check outbound-reality.mjs && node --check reality-runtime.mjs && node --check relay.mjs && node --check relay-websocket.mjs && node --check local-ca.mjs && node --check scanner.mjs && node --check scanner-panel.mjs && node --check examples/hop-forwarder.mjs && node --check test_e2e.mjs && node --check test/loopback.mjs && node --check test/ip-scanner.test.mjs && node --check test/outbound-reality.test.mjs",
     "doctor": "node server.mjs --doctor",
-    "test": "node test_e2e.mjs && node test/ip-scanner.test.mjs"
+    "test": "node test_e2e.mjs && node test/ip-scanner.test.mjs && node --test test/outbound-reality.test.mjs"
   }
 }

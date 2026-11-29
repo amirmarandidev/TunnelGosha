@@ -11,6 +11,8 @@ INSTALL_SH="${APP_DIR}/install.sh"
 NODE_BIN="$(command -v node || echo /usr/bin/node)"
 BYEDPI_SERVICE="tunnelgosha-byedpi.service"
 BYEDPI_UNIT="/etc/systemd/system/${BYEDPI_SERVICE}"
+XRAY_SERVICE="tunnelgosha-xray.service"
+XRAY_UNIT="/etc/systemd/system/${XRAY_SERVICE}"
 
 require_root() {
   if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
@@ -32,8 +34,8 @@ write_settings() {
     expected_proxy="$2"
     shift 2
   fi
-  # Pipe values so upstream proxy credentials do not appear in process arguments or the environment.
-  printf '%s\0' "$@" | "${NODE_BIN}" --input-type=module -e '
+  # Pipe settings so credentials do not appear in process arguments or the environment.
+  builtin printf '%s\0' "$@" | "${NODE_BIN}" --input-type=module -e '
     import { readFileSync } from "node:fs";
     import { loadConfig, parseDotEnv, updateDotEnvFile } from "/opt/tunnelgosha/server.mjs";
     const [file, expectedProxy] = process.argv.slice(1);
@@ -43,6 +45,9 @@ write_settings() {
     try {
       const current = parseDotEnv(file);
       if (expectedProxy && current.UPSTREAM_PROXY !== expectedProxy) process.exit(2);
+      if (expectedProxy && updates.UPSTREAM_PROXY === "" && current.OUTBOUND_MODE?.trim().toLowerCase() === "proxy") {
+        updates.OUTBOUND_MODE = "direct";
+      }
       loadConfig({ ...current, ...updates, ENV_FILE: file });
       updateDotEnvFile(file, updates);
     } catch {
@@ -229,16 +234,230 @@ change_proxy() {
   echo "Outbound proxy: 1) direct  2) SOCKS5 (local DNS)  3) SOCKS5h (proxy DNS)  4) HTTP CONNECT  0) Cancel"
   read -rp "Select [0-4]: " scheme || return
   case "${scheme}" in
-    1|direct) apply_settings UPSTREAM_PROXY ''; return ;;
+    1|direct) scheme=direct ;;
     2|socks5) scheme=socks5 ;;
     3|socks5h) scheme=socks5h ;;
     4|http) scheme=http ;;
     0) return 0 ;;
     *) echo "Invalid proxy mode."; return 1 ;;
   esac
-  IFS= read -rsp "Proxy host:port or user:password@host:port (hidden; percent-encode credentials): " authority || return
-  printf '\n' >&2
-  apply_settings UPSTREAM_PROXY "${scheme}://${authority}"
+  if [[ "${scheme}" == direct ]]; then
+    write_settings OUTBOUND_MODE direct UPSTREAM_PROXY '' || return
+  else
+    IFS= read -rsp "Proxy host:port or user:password@host:port (hidden; percent-encode credentials): " authority || return
+    printf '\n' >&2
+    write_settings OUTBOUND_MODE proxy UPSTREAM_PROXY "${scheme}://${authority}" || return
+  fi
+  disable_managed_reality || return
+  systemctl restart tunnelgosha || return
+  echo "[ok] Configuration saved and TunnelGosha restarted."
+}
+
+disable_managed_reality() {
+  if [[ -f "${XRAY_UNIT}" ]] && ! systemctl disable --now "${XRAY_SERVICE}" >/dev/null 2>&1; then
+    echo "[!] Could not stop and disable the managed Xray service." >&2
+    return 1
+  fi
+}
+
+read_settings() {
+  "${NODE_BIN}" --input-type=module -e '
+    import { parseDotEnv } from "/opt/tunnelgosha/server.mjs";
+    const [file, ...keys] = process.argv.slice(1);
+    const settings = parseDotEnv(file);
+    for (const key of keys) process.stdout.write((settings[key] ?? "") + "\0");
+  ' "${ENV_PATH}" "$@" 2>/dev/null
+}
+
+run_as_relay() (
+  cd "${APP_DIR}" || exit
+  ulimit -c 0 || exit
+  umask 077
+  exec -c runuser -u tunnelgosha -- /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin ENV_FILE="${ENV_PATH}" \
+    /usr/bin/setpriv --no-new-privs "${NODE_BIN}" "${SERVER_JS}" "$@"
+) </dev/null
+
+run_reality() { run_as_relay "$@" 2>/dev/null; }
+
+diagnose() {
+  if [[ "${EUID}" -eq 0 && "${ENV_PATH}" == "${DEFAULT_ENV_PATH}" ]] && id -u tunnelgosha >/dev/null 2>&1; then
+    run_as_relay "$@"
+  else
+    ENV_FILE="${ENV_PATH}" "${NODE_BIN}" "${SERVER_JS}" "$@"
+  fi
+}
+
+reality_usage() {
+  echo "Usage: sudo tunnelgosha reality set [--xray-bin=/absolute/path] [--socks-port=PORT] | test | remove | status" >&2
+  echo "Enter the URI at the hidden prompt or pipe it on stdin. Use --socks-port= for app child mode." >&2
+}
+
+set_reality() {
+  local -a keys=(OUTBOUND_MODE UPSTREAM_REALITY_URL XRAY_BIN XRAY_SOCKS_PORT)
+  local -a before=() next=() changes=() undo=()
+  local arg i was_active=0 was_enabled=0 xray_changed=0 relay_restarted=0 failed=0
+  mapfile -d '' -t before < <(read_settings "${keys[@]}")
+  if [[ "${#before[@]}" -ne "${#keys[@]}" ]]; then
+    echo "[!] Could not read the current Reality settings." >&2
+    return 1
+  fi
+  next=("${before[@]}")
+  next[0]=reality
+  for arg in "$@"; do
+    case "${arg}" in
+      --xray-bin=*) next[2]="${arg#--xray-bin=}" ;;
+      --socks-port=*) next[3]="${arg#--socks-port=}" ;;
+      *) reality_usage; return 2 ;;
+    esac
+  done
+  if [[ "${next[2]}" != /* || "${next[2]}" == *[[:space:]] || "${next[2]}" == *[$'\r\n']* ||
+        ! -f "${next[2]}" || ! -x "${next[2]}" ]]; then
+    echo "[!] Set XRAY_BIN or use --xray-bin with an absolute path to an operator-verified Xray executable." >&2
+    return 1
+  fi
+  if [[ -n "${next[3]}" ]]; then
+    if [[ ! "${next[3]}" =~ ^[0-9]{4,5}$ ]] || (( 10#${next[3]} < 1024 || 10#${next[3]} > 65535 )); then
+      echo "[!] Use a managed SOCKS port from 1024 to 65535, or leave it empty for child mode." >&2
+      return 1
+    fi
+    if [[ ! -f "${XRAY_UNIT}" ]]; then
+      echo "[!] The managed Xray unit is missing. Re-run install.sh or use --socks-port= for child mode." >&2
+      return 1
+    fi
+  fi
+
+  if [[ -t 0 ]]; then
+    IFS= read -rsp "VLESS-REALITY URI (hidden): " 'next[1]' || next[1]=''
+    printf '\n' >&2
+  else
+    # Read up to the URI size limit plus CRLF, rejecting NUL and oversized input.
+    if IFS= read -rn 4099 -d '' 'next[1]'; then
+      next[1]=''
+    fi
+    next[1]="${next[1]%$'\n'}"
+    next[1]="${next[1]%$'\r'}"
+  fi
+  if [[ "${next[1]}" != vless://* || "${next[1]}" == *[[:space:]]* || "${#next[1]}" -gt 4096 ]]; then
+    echo "[!] Expected a single VLESS-REALITY URI on stdin, not a command argument." >&2
+    return 1
+  fi
+
+  for i in "${!keys[@]}"; do
+    if [[ "${next[i]}" != "${before[i]}" ]]; then
+      changes+=("${keys[i]}" "${next[i]}")
+      undo+=("${keys[i]}" "${before[i]}")
+    fi
+  done
+  if [[ -f "${XRAY_UNIT}" ]]; then
+    systemctl is-active --quiet "${XRAY_SERVICE}" && was_active=1
+    systemctl is-enabled --quiet "${XRAY_SERVICE}" && was_enabled=1
+  fi
+  if (( ${#changes[@]} )); then
+    write_settings "${changes[@]}" || return
+  fi
+
+  if [[ -n "${next[3]}" ]]; then
+    echo "[*] Testing the change briefly restarts the managed Xray service."
+    xray_changed=1
+    systemctl reset-failed "${XRAY_SERVICE}" >/dev/null 2>&1 || true
+    systemctl restart "${XRAY_SERVICE}" >/dev/null 2>&1 || failed=1
+  fi
+  if (( ! failed )) && run_reality --reality-test >/dev/null; then
+    xray_changed=1
+    if [[ -n "${next[3]}" ]]; then
+      systemctl enable "${XRAY_SERVICE}" >/dev/null 2>&1 || failed=1
+    else
+      disable_managed_reality || failed=1
+    fi
+    if (( ! failed )); then
+      relay_restarted=1
+      if systemctl restart tunnelgosha >/dev/null 2>&1; then
+        echo "[ok] Reality test passed. Configuration saved and TunnelGosha restarted."
+        return 0
+      fi
+    fi
+  fi
+
+  echo "[!] Reality could not be tested or activated." >&2
+  if (( ${#undo[@]} )) && ! write_settings "${undo[@]}"; then
+    echo "[!] Could not restore the previous Reality settings." >&2
+    if (( xray_changed )); then disable_managed_reality || true; fi
+    return 1
+  fi
+  local restored=1
+  if (( xray_changed )) && [[ -f "${XRAY_UNIT}" ]]; then
+    if (( was_enabled )); then
+      systemctl is-enabled --quiet "${XRAY_SERVICE}" || systemctl enable "${XRAY_SERVICE}" >/dev/null 2>&1 || restored=0
+    elif systemctl is-enabled --quiet "${XRAY_SERVICE}"; then
+      systemctl disable "${XRAY_SERVICE}" >/dev/null 2>&1 || restored=0
+    fi
+    if (( was_active )); then
+      systemctl reset-failed "${XRAY_SERVICE}" >/dev/null 2>&1 || true
+      systemctl restart "${XRAY_SERVICE}" >/dev/null 2>&1 || restored=0
+    else
+      systemctl stop "${XRAY_SERVICE}" >/dev/null 2>&1 || restored=0
+    fi
+  fi
+  if (( relay_restarted )); then
+    systemctl restart tunnelgosha >/dev/null 2>&1 || restored=0
+  fi
+  if (( restored )); then
+    echo "[!] Previous settings and service state restored." >&2
+  else
+    echo "[!] Previous settings restored, but service recovery failed. Check unit state." >&2
+  fi
+  return 1
+}
+
+reality() {
+  local action="${1:-}" active=inactive enabled=disabled
+  case "${action}" in
+    set) ;;
+    test|remove|status) if [[ $# -ne 1 ]]; then reality_usage; return 2; fi ;;
+    *) reality_usage; return 2 ;;
+  esac
+  require_root reality "${action}"
+  if [[ "${ENV_PATH}" != "${DEFAULT_ENV_PATH}" || ! -f "${ENV_PATH}" || -L "${ENV_PATH}" ||
+        "$(stat -c '%a:%U' -- "${ENV_PATH}" 2>/dev/null)" != 600:tunnelgosha ]]; then
+    echo "[!] Reality management requires the installed, private ${DEFAULT_ENV_PATH} (0600, owned by tunnelgosha)." >&2
+    return 1
+  fi
+  case "${action}" in
+    set) set_reality "${@:2}" ;;
+    test)
+      if ! run_reality --reality-test >/dev/null; then
+        echo "[!] Reality test failed. For managed mode, the configured Xray unit must be running." >&2
+        return 1
+      fi
+      echo "[ok] Reality test passed."
+      ;;
+    remove)
+      local -a current=() settings=(UPSTREAM_REALITY_URL '' UPSTREAM_REALITY_CLEAN_IP '' XRAY_SOCKS_PORT '')
+      mapfile -d '' -t current < <(read_settings OUTBOUND_MODE)
+      if [[ "${#current[@]}" -ne 1 ]]; then
+        echo "[!] Could not read the current outbound mode." >&2
+        return 1
+      fi
+      [[ "${current[0],,}" =~ ^[[:space:]]*reality[[:space:]]*$ ]] && settings+=(OUTBOUND_MODE auto)
+      write_settings "${settings[@]}" || return
+      disable_managed_reality || return
+      systemctl restart tunnelgosha || return
+      echo "[ok] Reality removed and TunnelGosha restarted. The Xray executable was left installed."
+      ;;
+    status)
+      if ! run_reality --reality-status; then
+        echo "[!] Could not read Reality status." >&2
+        return 1
+      fi
+      if [[ -f "${XRAY_UNIT}" ]]; then
+        systemctl is-active --quiet "${XRAY_SERVICE}" && active=active
+        systemctl is-enabled --quiet "${XRAY_SERVICE}" && enabled=enabled
+        echo "Managed Xray unit: ${active}, ${enabled} at boot."
+      else
+        echo "Managed Xray unit: not installed."
+      fi
+      ;;
+  esac
 }
 
 auto_dpi() {
@@ -249,7 +468,7 @@ auto_dpi() {
   if [[ $# -eq 1 ]]; then
     require_root auto-dpi --apply
   fi
-  ENV_FILE="${ENV_PATH}" "${NODE_BIN}" "${SERVER_JS}" --auto-dpi "$@" || return
+  diagnose --auto-dpi "$@" || return
   if [[ $# -eq 1 && "${ENV_PATH}" == "${DEFAULT_ENV_PATH}" ]]; then
     systemctl restart tunnelgosha
   fi
@@ -362,7 +581,8 @@ EOF
       sleep 0.2
     done
   fi
-  if [[ "${ready}" -eq 1 ]] && systemctl enable "${BYEDPI_SERVICE}" && write_settings UPSTREAM_PROXY "socks5h://127.0.0.1:${port}"; then
+  if [[ "${ready}" -eq 1 ]] && systemctl enable "${BYEDPI_SERVICE}" && write_settings OUTBOUND_MODE proxy UPSTREAM_PROXY "socks5h://127.0.0.1:${port}"; then
+    disable_managed_reality || return
     systemctl restart tunnelgosha || return
     echo "[ok] ByeDPI ${preset} on 127.0.0.1:${port} is TunnelGosha's outbound SOCKS5 proxy."
     return
@@ -459,6 +679,7 @@ uninstall_or_reset() {
   read -rp "Select [0-2]: " c
   case "${c}" in
     1)
+      disable_managed_reality || return
       systemctl stop tunnelgosha 2>/dev/null || true
       rm -f "${ENV_PATH}"
       if [[ -f "${INSTALL_SH}" ]]; then
@@ -470,11 +691,12 @@ uninstall_or_reset() {
     2)
       read -rp "Type YES to confirm full uninstall: " confirm
       if [[ "${confirm}" == "YES" ]]; then
+        disable_managed_reality || return
         if managed_byedpi_port >/dev/null; then
           remove_byedpi uninstall || return
         fi
         systemctl disable --now tunnelgosha 2>/dev/null || true
-        rm -f /etc/systemd/system/tunnelgosha.service /usr/local/bin/tunnelgosha /etc/sysctl.d/99-tunnelgosha-bbr.conf
+        rm -f /etc/systemd/system/tunnelgosha.service "${XRAY_UNIT}" /usr/local/bin/tunnelgosha /etc/sysctl.d/99-tunnelgosha-bbr.conf
         rm -rf /opt/tunnelgosha /etc/tunnelgosha
         systemctl daemon-reload
         echo "[ok] TunnelGosha completely removed (Caddy left installed in case other sites use it)."
@@ -490,7 +712,7 @@ if [[ $# -gt 0 ]]; then
   case "$1" in
     link|links) show_links_and_panel; exit 0 ;;
     panel) show_links_and_panel; exit 0 ;;
-    doctor) ENV_FILE="${ENV_PATH}" "${NODE_BIN}" "${SERVER_JS}" --doctor; exit $? ;;
+    doctor) diagnose --doctor; exit $? ;;
     ca)
       case "${2:-}" in
         init|print) ENV_FILE="${ENV_PATH}" "${NODE_BIN}" "${SERVER_JS}" --local-mitm "--ca-${2}"; exit $? ;;
@@ -501,6 +723,13 @@ if [[ $# -gt 0 ]]; then
     dns) require_root dns; change_dns; exit $? ;;
     fragment) require_root fragment; change_fragmentation; exit $? ;;
     proxy) require_root proxy; change_proxy; exit $? ;;
+    reality)
+      set +x
+      set +a
+      shift
+      reality "$@"
+      exit $?
+      ;;
     byedpi) shift; byedpi "$@"; exit $? ;;
     ips) show_ips; exit 0 ;;
     bbr) require_root "$@"; enable_bbr; exit 0 ;;
@@ -512,6 +741,7 @@ if [[ $# -gt 0 ]]; then
     *)
       echo "Usage: tunnelgosha [link|panel|doctor|ca|ips|profile|family|bbr|restart|logs|status]"
       echo "Outbound settings: tunnelgosha dns | fragment | proxy | auto-dpi [--apply] | byedpi [install|remove|status]"
+      echo "Reality lifecycle: sudo tunnelgosha reality set | test | remove | status"
       exit 1
       ;;
   esac
@@ -564,7 +794,7 @@ while true; do
   read -rp "Choose [0-10]: " opt || exit 0
   case "${opt}" in
     1) show_links_and_panel ;;
-    2) ENV_FILE="${ENV_PATH}" "${NODE_BIN}" "${SERVER_JS}" --doctor || true ;;
+    2) diagnose --doctor || true ;;
     3) change_profile || true ;;
     4) change_family || true ;;
     5) enable_bbr ;;

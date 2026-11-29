@@ -16,6 +16,8 @@ fi
 RAW_BASE="${TUNNELGOSHA_RAW_BASE:-https://raw.githubusercontent.com/amirmarandidev/TunnelGosha/main}"
 APP_DIR="/opt/tunnelgosha"
 ENV_PATH="/etc/tunnelgosha/.env"
+XRAY_SERVICE="tunnelgosha-xray.service"
+XRAY_UNIT="/etc/systemd/system/${XRAY_SERVICE}"
 
 PAIR_TOKEN=""
 FROM_ENV=0
@@ -48,8 +50,9 @@ if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]:-}" ]]; then
   SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 fi
 
-install -d -m 755 "${APP_DIR}" /etc/tunnelgosha
-RELAY_MODULES=(server.mjs outbound.mjs relay.mjs relay-websocket.mjs local-ca.mjs scanner.mjs scanner-panel.mjs)
+install -d -m 755 "${APP_DIR}"
+install -d -m 750 /etc/tunnelgosha
+RELAY_MODULES=(server.mjs outbound.mjs outbound-reality.mjs reality-runtime.mjs relay.mjs relay-websocket.mjs local-ca.mjs scanner.mjs scanner-panel.mjs)
 
 if [[ -n "${SCRIPT_DIR}" && -f "${SCRIPT_DIR}/server.mjs" ]]; then
   for module in "${RELAY_MODULES[@]}"; do
@@ -123,6 +126,9 @@ NODE_BIN="$(command -v node)"
 
 if [[ "${RESET_FIRST}" -eq 1 ]]; then
   echo "[*] Resetting previous TunnelGosha configuration..."
+  if [[ -f "${XRAY_UNIT}" ]]; then
+    systemctl disable --now "${XRAY_SERVICE}"
+  fi
   systemctl stop tunnelgosha 2>/dev/null || true
   rm -f "${ENV_PATH}"
 fi
@@ -364,7 +370,7 @@ if [[ -f "${SOURCE_ENV}" ]]; then
   install -m 600 "${SOURCE_ENV}" "${TMP_ENV}"
 fi
 
-if ! printf '%s\0' \
+if ! MANAGED_REALITY="$(printf '%s\0' \
   PUBLIC_DOMAIN "${PUBLIC_DOMAIN}" UPSTREAM_URL "${UPSTREAM_URL}" RELAY_KEY "${RELAY_KEY}" \
   PANEL_KEY "${PANEL_KEY}" TUNNEL_PROFILE "${TUNNEL_PROFILE}" UPSTREAM_FAMILY "${UPSTREAM_FAMILY}" \
   LISTEN_HOST 127.0.0.1 LISTEN_PORT 8080 TLS_CERT '' TLS_KEY '' ALLOW_INSECURE_UPSTREAM '' \
@@ -372,20 +378,28 @@ if ! printf '%s\0' \
   SESSION_PATH "${SESSION_PATH_VAL}" WS_PATH "${WS_PATH_VAL}" \
   UP_PATH "${UP_PATH_VAL}" DOWN_PATH "${DOWN_PATH_VAL}" |
   "${NODE_BIN}" --input-type=module -e '
-    import { readFileSync } from "node:fs";
+    import { accessSync, constants, readFileSync, statSync } from "node:fs";
     import { loadConfig, parseDotEnv, updateDotEnvFile } from "/opt/tunnelgosha/server.mjs";
+    import { activeOutboundMode } from "/opt/tunnelgosha/outbound.mjs";
     const file = process.argv[1];
     const fields = readFileSync(0, "utf8").split("\0");
     const updates = {};
     for (let i = 0; i + 1 < fields.length; i += 2) updates[fields[i]] = fields[i + 1];
     try {
       updateDotEnvFile(file, updates);
-      loadConfig({ ...parseDotEnv(file), ENV_FILE: file });
+      const config = loadConfig({ ...parseDotEnv(file), ENV_FILE: file });
+      const reality = activeOutboundMode(config) === "reality";
+      if (reality) {
+        if (!config.xrayBin || !statSync(config.xrayBin).isFile()) throw new Error();
+        accessSync(config.xrayBin, constants.X_OK);
+      }
+      process.stdout.write(reality && config.xraySocksPort ? "1" : "0");
     } catch {
       process.exitCode = 1;
     }
-  ' "${TMP_ENV}"; then
+  ' "${TMP_ENV}")"; then
   echo "[!] Config validation failed. Check your settings. The live config was not replaced." >&2
+  echo "    If using Reality, XRAY_BIN must point to an operator-verified executable." >&2
   exit 1
 fi
 
@@ -393,6 +407,9 @@ fi
 echo "[*] Applying configuration and restarting services..."
 systemctl stop tunnelgosha 2>/dev/null || true
 systemctl reset-failed tunnelgosha 2>/dev/null || true
+if [[ -f "${XRAY_UNIT}" ]]; then
+  systemctl stop "${XRAY_SERVICE}"
+fi
 
 chown tunnelgosha:tunnelgosha "${TMP_ENV}" /etc/tunnelgosha
 mv -fT "${TMP_ENV}" "${ENV_PATH}"
@@ -408,7 +425,7 @@ fi
 cat > /etc/systemd/system/tunnelgosha.service <<EOF
 [Unit]
 Description=TunnelGosha — ProxyGosha Iran Server Relay
-After=network-online.target
+After=network-online.target ${XRAY_SERVICE}
 Wants=network-online.target
 
 [Service]
@@ -421,11 +438,47 @@ ExecStart=${NODE_BIN} ${APP_DIR}/server.mjs
 Restart=always
 RestartSec=3
 LimitNOFILE=65535
+LimitCORE=0
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ReadWritePaths=/etc/tunnelgosha
 ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+# The app reads the private file itself; do not export its settings through systemd.
+cat > "${XRAY_UNIT}" <<EOF
+[Unit]
+Description=TunnelGosha managed Reality loopback proxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tunnelgosha
+Group=tunnelgosha
+WorkingDirectory=${APP_DIR}
+Environment=ENV_FILE=${ENV_PATH}
+ExecStart=${NODE_BIN} ${APP_DIR}/server.mjs --reality-run
+Restart=on-failure
+RestartSec=3
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=true
+CapabilityBoundingSet=
+PrivateDevices=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+StandardOutput=null
+StandardError=null
 
 [Install]
 WantedBy=multi-user.target
@@ -480,6 +533,13 @@ fi
 
 # 5. Start/restart services
 systemctl daemon-reload
+if [[ "${MANAGED_REALITY}" -eq 1 ]]; then
+  systemctl reset-failed "${XRAY_SERVICE}" 2>/dev/null || true
+  systemctl restart "${XRAY_SERVICE}"
+  systemctl enable "${XRAY_SERVICE}" >/dev/null 2>&1
+else
+  systemctl disable --now "${XRAY_SERVICE}" >/dev/null 2>&1
+fi
 systemctl enable tunnelgosha >/dev/null 2>&1 || true
 systemctl restart tunnelgosha
 systemctl reset-failed caddy 2>/dev/null || true

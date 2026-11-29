@@ -27,9 +27,10 @@ import dns from "node:dns";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { createOutbound, DNS_MODES, loadOutboundConfig, TLS_FRAGMENT_MODES } from "./outbound.mjs";
-import { createRelayCarrier, loadRelayConfig, MAX_RELAY_MESSAGE, parseRelayProtocol, RELAY_TRANSPORTS } from "./relay.mjs";
+import { activeOutboundMode, createOutbound, DNS_MODES, launchReality, loadOutboundConfig, OUTBOUND_MODES, resolveOutbound, TLS_FRAGMENT_MODES } from "./outbound.mjs";
+import { createRelayCarrier, HOP_HTTP_UP_LIMIT, hopRoute, loadRelayConfig, MAX_RELAY_MESSAGE, parseRelayPing, parseRelayProtocol, RELAY_TRANSPORTS } from "./relay.mjs";
 import { acceptRelayWebSocket, validateRelayWebSocket } from "./relay-websocket.mjs";
 import { initLocalCa, readLocalCa, readLocalTls } from "./local-ca.mjs";
 import { canScanCloudflare, parseCleanScanOptions, parseScanOptions, scanSelection, startCleanIpScan, startIpScan } from "./scanner.mjs";
@@ -39,7 +40,7 @@ export const VERSION = "1.2.0";
 const MAX_BODY_BYTES = 16 * 1024 * 1024 + 65536; // Matches ProxyGosha REQUEST_LIMIT + headroom
 const MAX_WS_HEADER_BYTES = 16384;
 const RELAY_PING_PATH = "/_tg_relay_ping";
-const MAX_TRANSLATED_WS = 64;
+const DEFAULT_TRANSLATED_WS = 256;
 const FORWARD_PUBLIC_HEADERS = ["accept", "accept-language", "user-agent", "if-none-match", "if-modified-since"];
 const FORWARD_CARRIER_HEADERS = ["authorization", "content-type", "content-length", "x-up-seq", "x-down-cursor"];
 
@@ -404,7 +405,13 @@ export function loadConfig(envInput = process.env, { allowHttpInTests = false } 
   const wsIdleTimeoutMs = Math.max(15000, parseInt(String(merged.WS_IDLE_TIMEOUT_MS || profile.wsIdleTimeoutMs), 10) || profile.wsIdleTimeoutMs);
   const wsKeepAliveMs = Math.max(5000, parseInt(String(merged.WS_KEEPALIVE_MS || profile.wsKeepAliveMs), 10) || profile.wsKeepAliveMs);
   const wsHandshakeTimeoutMs = Math.max(4000, parseInt(String(merged.WS_HANDSHAKE_TIMEOUT_MS || profile.wsHandshakeTimeoutMs), 10) || profile.wsHandshakeTimeoutMs);
-  const maxWsConns = Math.max(16, Math.min(16384, parseInt(String(merged.MAX_WS_CONNS || profile.maxWsConns), 10) || profile.maxWsConns));
+  const maxWsOverride = parseInt(String(merged.MAX_WS_CONNS || ""), 10) || 0;
+  const maxWsConns = Math.max(16, Math.min(16384, maxWsOverride || profile.maxWsConns));
+  const rawTranslatedWs = String(merged.MAX_TRANSLATED_WS ?? "").trim();
+  const translatedWsLimit = rawTranslatedWs ? Number(rawTranslatedWs) : DEFAULT_TRANSLATED_WS;
+  if ((rawTranslatedWs && !/^\d{1,4}$/.test(rawTranslatedWs)) || translatedWsLimit < 1 || translatedWsLimit > 1024) {
+    throw new Error("MAX_TRANSLATED_WS must be an integer between 1 and 1024.");
+  }
   const quiet = String(merged.QUIET || "").toLowerCase() === "true" || String(merged.QUIET || "") === "1";
 
   return {
@@ -417,7 +424,7 @@ export function loadConfig(envInput = process.env, { allowHttpInTests = false } 
     upstreamIp,
     upstreamFamily,
     ...loadOutboundConfig(merged, { upstreamIp, upstreamFamily }),
-    ...loadRelayConfig(merged, upstreamUrl.protocol === "https:"),
+    ...loadRelayConfig(merged, upstreamUrl.protocol === "https:", upstreamFamily),
     profile: profile.id,
     tcpBufferKb,
     tcpBufferOverrideKb: rawBufKb ? tcpBufferKb : 0,
@@ -441,6 +448,9 @@ export function loadConfig(envInput = process.env, { allowHttpInTests = false } 
     wsKeepAliveMs,
     wsHandshakeTimeoutMs,
     maxWsConns,
+    hasMaxWsOverride: !!maxWsOverride,
+    translatedWsLimit,
+    maxTranslatedWs: Math.min(maxWsConns, translatedWsLimit),
     quiet
   };
 }
@@ -475,33 +485,6 @@ function verifyPanelCsrf(cfg, token) {
     .update(`tg-panel-csrf-v1\n${expStr}.${nonce}`)
     .digest("base64url");
   return safeEqual(mac, expected);
-}
-
-// ---- Live 5-Stage Doctor Diagnostics (used by both `--doctor` CLI and Web Panel `?doctor=1`) ----
-function fetchTraceIp(family, timeoutMs = 4500) {
-  return new Promise((resolve) => {
-    const req = https.request({
-      hostname: "www.cloudflare.com",
-      port: 443,
-      path: "/cdn-cgi/trace",
-      method: "GET",
-      family,
-      signal: AbortSignal.timeout(timeoutMs),
-      rejectUnauthorized: true,
-      headers: { "User-Agent": `TunnelGosha-Doctor/${VERSION}` }
-    }, (res) => {
-      let body = "";
-      res.setEncoding("utf8");
-      res.on("data", (chunk) => { if (body.length < 2048) body += chunk; });
-      res.on("end", () => {
-        const ip = /^ip=(.+)$/m.exec(body)?.[1].trim();
-        resolve(net.isIP(ip) === family ? ip : "");
-      });
-      res.on("error", () => resolve(""));
-    });
-    req.on("error", () => resolve(""));
-    req.end();
-  });
 }
 
 function probeHttp(cfg, outbound, { path, headers, body, method, relayAuth = true, headersOnly = false, readLimit = 0, signal: scanSignal }) {
@@ -540,12 +523,20 @@ function probeHttp(cfg, outbound, { path, headers, body, method, relayAuth = tru
         saved += part.length;
       });
       res.on("end", () => {
-        resolve({ status: res.statusCode || 0, headers: res.headers, text: Buffer.concat(chunks, saved).toString("utf8") });
+        const body = Buffer.concat(chunks, saved);
+        resolve({ status: res.statusCode || 0, headers: res.headers, body, text: body.toString("utf8") });
       });
     });
     req.on("error", () => resolve({ status: 0 }));
     req.end(body);
   });
+}
+
+async function probeWorkerPing(cfg, outbound) {
+  const started = Date.now();
+  const result = await probeHttp(cfg, outbound, { path: RELAY_PING_PATH, readLimit: 4097 });
+  const ping = parseRelayPing({ status: result.status, body: Buffer.from(result.text || "") }, started);
+  return { status: result.status, ping };
 }
 
 async function probeUpstreamWs(cfg, outbound, sessionToken, carrier, scanSignal) {
@@ -559,7 +550,8 @@ async function probeUpstreamWs(cfg, outbound, sessionToken, carrier, scanSignal)
       const accept = crypto.createHash("sha1").update(wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
       const protocol = carrier === "websocket-lanes" ? `tproxy-lane-v1.${sessionToken}.1` : `tproxy-v1.${sessionToken}`;
       let buf = Buffer.alloc(0);
-      const fail = () => finish(false, 0);
+      let upgraded = false;
+      const fail = () => finish(false, upgraded ? 101 : 0);
       function finish(ok, status) {
         signal.removeEventListener("abort", fail);
         resolve({ ok, status });
@@ -569,13 +561,22 @@ async function probeUpstreamWs(cfg, outbound, sessionToken, carrier, scanSignal)
       socket.once("error", fail);
       socket.on("data", (chunk) => {
         buf = Buffer.concat([buf, chunk]);
-        const end = buf.indexOf("\r\n\r\n");
-        if (end === -1 && buf.length <= MAX_WS_HEADER_BYTES) return;
-        if (end === -1 || end + 4 > MAX_WS_HEADER_BYTES) return fail();
-        const header = buf.toString("latin1", 0, end);
-        const status = Number(/^HTTP\/1\.[01] (\d{3})\b/.exec(header)?.[1] || 0);
-        const gotAccept = /^Sec-WebSocket-Accept:[ \t]*([^\r\n]+)$/im.exec(header)?.[1].trim();
-        finish(status === 101 && gotAccept === accept, status);
+        if (!upgraded) {
+          const end = buf.indexOf("\r\n\r\n");
+          if (end === -1 && buf.length <= MAX_WS_HEADER_BYTES) return;
+          if (end === -1 || end + 4 > MAX_WS_HEADER_BYTES) return fail();
+          const header = buf.toString("latin1", 0, end);
+          const status = Number(/^HTTP\/1\.[01] (\d{3})\b/.exec(header)?.[1] || 0);
+          const gotAccept = /^Sec-WebSocket-Accept:[ \t]*([^\r\n]+)$/im.exec(header)?.[1].trim();
+          if (status !== 101 || gotAccept !== accept) return finish(false, status);
+          upgraded = true;
+          buf = buf.subarray(end + 4);
+          const mask = crypto.randomBytes(4);
+          const ping = Buffer.from([5, 0, 0, 0, 0, 0, 0, 0]);
+          for (let i = 0; i < ping.length; i++) ping[i] ^= mask[i & 3];
+          socket.write(Buffer.concat([Buffer.from([0x82, 0x88]), mask, ping]));
+        }
+        if (buf.length >= 10) finish(buf.subarray(0, 10).equals(Buffer.from([0x82, 8, 6, 0, 0, 0, 0, 0, 0, 0])), 101);
       });
       if (signal.aborted || socket.destroyed) return fail();
       socket.write([
@@ -599,14 +600,33 @@ async function probeUpstreamWs(cfg, outbound, sessionToken, carrier, scanSignal)
   }
 }
 
-async function probeStages(cfg, outbound, { signal, stopAtHttps = false } = {}) {
+async function probeStages(cfg, outbound, { signal, stopAtHttps = false, relay } = {}) {
+  if (!relay && cfg.relayTransport !== "ws") {
+    const carrier = createRelayCarrier(cfg);
+    try {
+      return await probeStages(cfg, outbound, { signal, stopAtHttps, relay: carrier });
+    } finally {
+      carrier.destroy();
+    }
+  }
   const checks = [];
+  const fullHop = cfg.relayTransport === "hop" && cfg.hopFullProxy;
+  const host = cfg.publicDomains[0];
+  const probeHop = async (op, fields, body = Buffer.alloc(0)) => {
+    try {
+      const response = await relay.hopHttp(op, { host, ...fields }, body, signal, 7000);
+      return { ...response, text: response.body.toString("utf8") };
+    } catch {
+      return { status: 0 };
+    }
+  };
   const cap = crypto.createHmac("sha256", Buffer.from(cfg.proxySecret, "hex"))
-    .update("tdesktop-web-proxy-bridge-v1\n" + cfg.publicDomains[0]).digest("base64url");
+    .update("tdesktop-web-proxy-bridge-v1\n" + host).digest("base64url");
   const knownCarrier = (value) => ["websocket", "websocket-lanes", "https"].includes(value) ? value : "";
   const token = (value) => typeof value === "string" && /^[A-Za-z0-9._~-]{1,4096}$/.test(value) ? value : "";
   let started = Date.now();
-  const bridge = await probeHttp(cfg, outbound, { path: `/?bridge=${encodeURIComponent(cap)}`, readLimit: 65536, signal });
+  const bridge = fullHop ? await probeHop("bridge", { capability: cap }) :
+    await probeHttp(cfg, outbound, { path: `/?bridge=${encodeURIComponent(cap)}`, readLimit: 65536, signal });
   const bootstrap = token(bridge.text?.match(/bootstrap="([^"]+)"/)?.[1]);
   const s2 = {
     ok: bridge.status === 200 && !!bootstrap, status: bridge.status, ms: Date.now() - started,
@@ -617,7 +637,7 @@ async function probeStages(cfg, outbound, { signal, stopAtHttps = false } = {}) 
 
   started = Date.now();
   const hello = Buffer.from([0x10, 0, 0, 0, 0, 0, 0, 1, 1]);
-  const session = await probeHttp(cfg, outbound, {
+  const session = fullHop ? await probeHop("session", { token: bootstrap }, hello) : await probeHttp(cfg, outbound, {
     path: cfg.sessionPath,
     body: hello,
     signal,
@@ -631,25 +651,43 @@ async function probeStages(cfg, outbound, { signal, stopAtHttps = false } = {}) 
   checks.push(s3);
   if (!s3.ok) return checks;
   const releaseHttps = async () => {
+    if (fullHop) return await probeHop("session-close", { token: sessionToken });
     // Release the temporary HTTPS session so a range scan does not leave live sessions behind.
     await probeHttp(cfg, outbound, {
       path: cfg.sessionPath, method: "DELETE", headers: { Authorization: `Bearer ${sessionToken}` },
       signal: AbortSignal.timeout(1500)
     }).catch(() => {});
   };
-  if (stopAtHttps && (cfg.relayTransport === "hop" || (s3.carrier === "https" && cfg.relayTransport === "ws"))) {
+  if (stopAtHttps && ((cfg.relayTransport === "hop" && !fullHop) || (s3.carrier === "https" && cfg.relayTransport === "ws"))) {
     if (s3.carrier === "https") await releaseHttps();
     return checks;
   }
 
   started = Date.now();
-  let mode;
-  if (cfg.relayTransport !== "ws") {
-    const relay = createRelayCarrier(cfg);
+  if (s3.carrier === "https" && (cfg.relayTransport === "ws" || fullHop)) {
+    const ping = Buffer.from([5, 0, 0, 0, 0, 0, 0, 0]);
+    const auth = { Authorization: `Bearer ${sessionToken}` };
     try {
-      mode = await relay.probe(cfg.relayTransport, cfg.publicDomains[0], { token: sessionToken, lane: 0 }, signal);
+      const up = fullHop ? await probeHop("https-up", { token: sessionToken, seq: "1" }, ping) : await probeHttp(cfg, outbound, {
+        path: cfg.upPath, signal, body: ping,
+        headers: { ...auth, "Content-Type": "application/octet-stream", "Content-Length": ping.length, "X-Up-Seq": "1" }
+      });
+      const ack = up.status === 204 && up.headers?.["x-up-ack"] === "1";
+      const down = !ack ? up : fullHop ? await probeHop("https-down", { token: sessionToken, cursor: "0" }) :
+        await probeHttp(cfg, outbound, { method: "POST", path: cfg.downPath, signal, readLimit: 9, headers: { ...auth, "X-Down-Cursor": "0" } });
+      const pong = ack && down.status === 200 && down.headers?.["x-down-cursor"] === "1" &&
+        down.body?.equals(Buffer.from([6, 0, 0, 0, 0, 0, 0, 0]));
+      checks.push({ ok: !!pong, testedTransport: fullHop ? "hop (HTTPS client)" : "https", status: down.status, ms: Date.now() - started });
     } finally {
-      relay.destroy();
+      await releaseHttps();
+    }
+    return checks;
+  }
+  let mode;
+  if (relay) {
+    try {
+      mode = await relay.probe(cfg.relayTransport, host, { token: sessionToken, lane: 0 }, signal);
+    } finally {
       if (s3.carrier === "https") await releaseHttps();
     }
   }
@@ -663,7 +701,9 @@ async function probeStages(cfg, outbound, { signal, stopAtHttps = false } = {}) 
 }
 
 async function verifyScanIp(cfg, address, signal, requireHttpsReply = false) {
-  const route = { ...cfg, upstreamIp: address, upstreamFamily: String(net.isIP(address)) };
+  // In full hop mode the origin IP is selected by the forwarder, not this VPS.
+  const route = { ...cfg, ...(cfg.relayTransport === "hop" && cfg.hopFullProxy ? { relayTransport: "ws" } : {}),
+    upstreamIp: address, upstreamFamily: String(net.isIP(address)) };
   const outbound = createOutbound(route);
   try {
     if (!cfg.proxySecret) {
@@ -695,22 +735,36 @@ function formatRange([min, max]) {
 
 function outboundEnv(cfg) {
   return {
+    OUTBOUND_MODE: cfg.outboundMode,
     UPSTREAM_DNS_MODE: cfg.upstreamDnsMode,
     UPSTREAM_DNS: cfg.upstreamDns.join(","),
     UPSTREAM_DOH: cfg.upstreamDoh?.href || "",
     UPSTREAM_DOH_IP: cfg.upstreamDohIp,
     UPSTREAM_IPS: cfg.upstreamIps.join(","),
     UPSTREAM_PROXY: cfg.upstreamProxy?.value || "",
+    UPSTREAM_REALITY_URL: cfg.upstreamRealityUrl,
+    UPSTREAM_REALITY_CLEAN_IP: cfg.realityCleanIp,
     TLS_FRAGMENT_MODE: cfg.tlsFragmentMode,
     TLS_FRAGMENT_LEN: formatRange(cfg.tlsFragmentLen),
     TLS_FRAGMENT_DELAY_MS: formatRange(cfg.tlsFragmentDelayMs)
   };
 }
 
+function relayEnv(cfg) {
+  return {
+    RELAY_TRANSPORT: cfg.relayTransport,
+    RELAY_HOP_URL: cfg.relayHopUrl?.href || "",
+    RELAY_HOP_IP: cfg.relayHopIp,
+    RELAY_HOP_IPS: cfg.relayHopIps.join(","),
+    HOP_FULL_PROXY: String(cfg.hopFullProxy)
+  };
+}
+
 function dpiStrategies(cfg) {
-  const direct = { ...cfg, relayTransport: "ws", upstreamIp: "", upstreamDnsMode: "system", upstreamProxy: null, tlsFragmentMode: "off" };
+  const direct = { ...cfg, relayTransport: "ws", upstreamIp: "", upstreamDnsMode: "system", outboundMode: "direct", upstreamProxy: null, tlsFragmentMode: "off" };
   const strategies = [];
   const add = (id, labelEn, labelFa, tuning, baseline = direct) => strategies.push({ id, labelEn, labelFa, route: { ...baseline, ...tuning } });
+  add("current", "Current layered route", "مسیر لایه‌ای فعلی", {}, cfg);
   add("direct4", "Direct IPv4", "اتصال مستقیم IPv4", { upstreamFamily: "4" });
   add("direct6", "Direct IPv6", "اتصال مستقیم IPv6", { upstreamFamily: "6" });
   if (cfg.upstreamIsHttps) {
@@ -723,19 +777,22 @@ function dpiStrategies(cfg) {
   }
   if (cfg.upstreamDns.length) add("custom", "Custom DNS", "DNS سفارشی", { upstreamDnsMode: "custom" });
   if (cfg.upstreamDoh) add("doh", "DNS over HTTPS", "DNS روی HTTPS", { upstreamDnsMode: "doh" });
-  if (cfg.upstreamIps.some((ip) => cfg.upstreamFamily === "auto" || net.isIP(ip) === Number(cfg.upstreamFamily))) {
+  const pool = cfg.upstreamIps.some((ip) => cfg.upstreamFamily === "auto" || net.isIP(ip) === Number(cfg.upstreamFamily));
+  if (pool) {
     add("pool", "Clean IP pool", "مجموعه آی‌پی تمیز", { upstreamDnsMode: "pool" });
   }
   if (cfg.upstreamIp) add("pinned", "Pinned upstream IP", "آی‌پی ثابت بالادست", { upstreamIp: cfg.upstreamIp });
-  if (cfg.upstreamProxy) add("proxy", "Configured outbound proxy", "پروکسی خروجی فعلی", { relayTransport: "ws" }, cfg);
-  if (cfg.upstreamIsHttps && cfg.proxySecret) {
-    const pool = cfg.upstreamIps.some((ip) => cfg.upstreamFamily === "auto" || net.isIP(ip) === Number(cfg.upstreamFamily));
-    add("h2-mux", pool ? "HTTP/2 + IP pool" : "HTTP/2 + system DNS", pool ? "HTTP/2 با مجموعهٔ آی‌پی" : "HTTP/2 با DNS سیستم",
-      { relayTransport: "h2-mux", upstreamDnsMode: pool ? "pool" : "system" });
-    add("http-relay", cfg.upstreamDoh ? "HTTP/1.1 relay + DoH" : "HTTP/1.1 relay + system DNS",
-      cfg.upstreamDoh ? "رلهٔ HTTP/1.1 با DoH" : "رلهٔ HTTP/1.1 با DNS سیستم",
-      { relayTransport: "http-relay", upstreamDnsMode: cfg.upstreamDoh ? "doh" : "system" });
-    if (cfg.relayHopUrl) add("hop", "Encrypted HTTPS hop", "واسط رمزنگاری‌شدهٔ HTTPS", { relayTransport: "hop" }, cfg);
+  if (cfg.upstreamProxy) add("proxy", "Configured outbound proxy", "پروکسی خروجی فعلی", { relayTransport: "ws", outboundMode: "proxy" }, cfg);
+  if (cfg.upstreamReality) add("reality", "VLESS-Reality + WebSocket", "وب‌سوکت با VLESS-Reality", { relayTransport: "ws", outboundMode: "reality" }, cfg);
+  if (cfg.upstreamIsHttps) {
+    if (pool || cfg.upstreamDoh) {
+      add("dns-tls", pool ? "Clean IP pool + TLS records" : "DoH + TLS records", pool ? "آی‌پی تمیز با رکورد TLS" : "DoH با رکورد TLS", {
+        upstreamDnsMode: pool ? "pool" : "doh", tlsFragmentMode: "tls-record"
+      });
+    }
+    add("h2-mux", "Current route + HTTP/2", "مسیر فعلی با HTTP/2", { relayTransport: "h2-mux" }, cfg);
+    add("http-relay", "Current route + HTTP/1.1 relay", "مسیر فعلی با رلهٔ HTTP/1.1", { relayTransport: "http-relay" }, cfg);
+    if (cfg.relayHopUrl && cfg.relayTransport !== "hop") add("hop", "Encrypted HTTPS hop", "واسط رمزنگاری‌شدهٔ HTTPS", { relayTransport: "hop" }, cfg);
   }
   return strategies;
 }
@@ -746,7 +803,7 @@ function dpiUpdates(cfg, id) {
   const settings = outboundEnv(route);
   return {
     UPSTREAM_FAMILY: route.upstreamFamily, UPSTREAM_IP: route.upstreamIp, UPSTREAM_DNS_MODE: route.upstreamDnsMode,
-    RELAY_TRANSPORT: route.relayTransport,
+    RELAY_TRANSPORT: route.relayTransport, OUTBOUND_MODE: route.outboundMode,
     UPSTREAM_PROXY: settings.UPSTREAM_PROXY, TLS_FRAGMENT_MODE: settings.TLS_FRAGMENT_MODE,
     TLS_FRAGMENT_LEN: settings.TLS_FRAGMENT_LEN, TLS_FRAGMENT_DELAY_MS: settings.TLS_FRAGMENT_DELAY_MS,
     ...(route.upstreamDnsMode === "custom" ? { UPSTREAM_DNS: settings.UPSTREAM_DNS } : {}),
@@ -756,163 +813,162 @@ function dpiUpdates(cfg, id) {
 }
 
 export async function runAutoDpiTest(cfg) {
-  const protocol = cfg.upstreamIsHttps ? "TLS" : "TCP";
-  const strategies = await Promise.all(dpiStrategies(cfg).map(async ({ id, labelEn, labelFa, route }) => {
+  const candidates = dpiStrategies(cfg);
+  const strategies = [];
+  const test = async ({ id, labelEn, labelFa, route }) => {
     const literalFamily = net.isIP(route.upstreamHost);
     if ((id === "direct4" || id === "direct6") && literalFamily && literalFamily !== Number(route.upstreamFamily)) {
       return { id, labelEn, labelFa, ok: false, status: "Address family unavailable", ms: 0 };
     }
     const started = performance.now();
     const outbound = createOutbound(route);
-    let ok = false;
-    let status = `${protocol} connection failed`;
+    const carrier = route.relayTransport !== "ws" ? createRelayCarrier(route) : null;
+    let proxyDo = null;
+    const result = (ok, status, skipped = false) => ({ id, labelEn, labelFa, ok, status, skipped, proxyDo, ms: Math.round(performance.now() - started) });
     try {
+      const mode = route.relayTransport;
+      const hop = mode === "hop";
+      const ping = hop ? await carrier.discover("hop", route.publicDomains[0]) : (await probeWorkerPing(route, outbound)).ping;
+      if (!ping?.ok) return result(false, "Authenticated Worker ping failed");
+      proxyDo = ping.proxyDo;
+      if (mode !== "auto" && !ping.transports.includes(mode)) return result(false, "Worker does not advertise this carrier", true);
+      if (hop && route.hopFullProxy && !ping.hopFullProxy) return result(false, "Worker does not support full hop", true);
       if (cfg.proxySecret) {
-        const stages = await probeStages(route, outbound);
+        const stages = await probeStages(route, outbound, { relay: carrier });
         const last = stages.at(-1);
-        ok = stages.length === 3 && last.ok;
-        status = ok ? (last.testedTransport === "ws" ? `${cfg.upstreamIsHttps ? "WSS" : "WS"} 101` : `${last.testedTransport} ACK / cursor`) :
-          `Stage ${stages.length + 1} failed${last.status ? ` (HTTP ${last.status})` : ""}`;
-      } else {
-        const socket = await outbound.connect();
-        socket.destroy();
-        ok = true;
-        status = cfg.upstreamIsHttps ? "TLS verified" : "TCP reachable (HTTP test mode)";
+        if (!last?.ok || stages.length !== 3) return result(false, `Stage ${stages.length + 1} failed${last?.status ? ` (HTTP ${last.status})` : ""}`);
+        return result(true, last.testedTransport === "ws" ? `${cfg.upstreamIsHttps ? "WSS" : "WS"} 101 + PONG` : `${last.testedTransport} ACK / cursor`);
       }
+      if (mode === "h2-mux" && !(await carrier.discover(mode, route.publicDomains[0]))?.ok) return result(false, "Verified HTTP/2 unavailable");
+      return result(true, `${cfg.upstreamIsHttps ? "Verified TLS + " : ""}authenticated ping only`);
     } catch (_) {
-      // Never include raw errors (DNS, proxy, TLS, or HTTP details) in the report.
+      return result(false, "Route probe failed");
     } finally {
+      carrier?.destroy();
       outbound.destroy();
     }
-    return { id, labelEn, labelFa, ok, status, ms: Math.round(performance.now() - started) };
-  }));
+  };
+  for (let i = 0; i < candidates.length; i += 4) strategies.push(...await Promise.all(candidates.slice(i, i + 4).map(test)));
   const recommendation = strategies.filter(({ ok }) => ok).sort((a, b) => a.ms - b.ms)[0] ?? null;
-  return { protocol: cfg.proxySecret ? "Bridge / Session / Relay" : protocol, strategies, recommendation };
+  return { protocol: cfg.proxySecret ? "Worker ping / Bridge / Session / Relay" : "Worker ping only (no session tested)", strategies, recommendation };
 }
 
 export async function runDoctor(cfg, opts = {}) {
-  const skipExternalTrace = !!opts.skipExternalTrace || cfg.mitmMode === "local";
   const domain = cfg.publicDomains[0];
-  const checks = [];
-
-  // 1. DNS & Cloudflare Orange-Cloud Detection
-  let dnsIps = [];
-  let orangeCloud = false;
-  try {
-    const records = await dns.promises.lookup(domain, { all: true });
-    dnsIps = records.map((r) => r.address);
-    orangeCloud = dnsIps.some(isCloudflareIpv4);
-    checks.push({
-      id: "dns",
-      ok: dnsIps.length > 0 && !orangeCloud,
-      labelEn: `DNS (${domain})`,
-      labelFa: `DNS دامنه (${domain})`,
-      detailEn: orangeCloud
-        ? "Resolves to Cloudflare. Switch DNS to gray cloud (DNS-only)."
-        : "Resolves outside the detected Cloudflare ranges.",
-      detailFa: orangeCloud
-        ? "به کلودفلر اشاره دارد. ابر را خاکستری (DNS-only) کنید."
-        : "نشانی خارج از محدوده‌های شناسایی‌شدهٔ کلودفلر است."
-    });
-  } catch {
-    checks.push({
-      id: "dns",
-      ok: false,
-      labelEn: `DNS (${domain})`,
-      labelFa: `DNS دامنه (${domain})`,
-      detailEn: "DNS lookup failed.",
-      detailFa: "جستجوی DNS ناموفق بود."
-    });
-  }
-
-  // 2. Outbound IPs toward Cloudflare (helps prevent RELAY_IP IPv4/IPv6 mismatch!)
-  if (!skipExternalTrace) {
-    const [outV4, outV6] = await Promise.all([fetchTraceIp(4), fetchTraceIp(6)]);
-    checks.push({
-      id: "egress_ip",
-      ok: !!(outV4 || outV6),
-      labelEn: "Outbound IP toward Cloudflare",
-      labelFa: "آی‌پی خروجی سمت کلودفلر (برای RELAY_IP)",
-      detailEn: `IPv4: ${outV4 ? "reachable" : "unavailable"} | IPv6: ${outV6 ? "reachable" : "unavailable"}`,
-      detailFa: `IPv4: ${outV4 ? "در دسترس" : "ناموجود"} | IPv6: ${outV6 ? "در دسترس" : "ناموجود"}`
-    });
-  }
-
-  // 3. Stage 2 -> Stage 3 -> Stage 4 live protocol test against upstream ProxyGosha
-  if (!cfg.proxySecret) {
-    if (cfg.relayTransport !== "ws") {
-      const relay = createRelayCarrier(cfg);
-      const modes = cfg.relayTransport === "auto" ? ["h2-mux", "http-relay"] : [cfg.relayTransport];
-      const advertised = (await Promise.all(modes.map(async (mode) => await relay.capabilities(mode, domain) ? mode : null))).filter(Boolean);
-      relay.destroy();
-      checks.push({
-        id: "relay-capabilities", ok: advertised.length > 0,
-        labelEn: "Relay capability check", labelFa: "بررسی قابلیت رله",
-        detailEn: advertised.length ? `Advertised: ${advertised.join(", ")}; no session tested.` : "No supported HTTP carrier reported.",
-        detailFa: advertised.length ? `قابلیت‌ها: ${advertised.join("، ")}؛ نشستی آزمایش نشد.` : "حامل HTTP پشتیبانی‌شده‌ای گزارش نشد."
-      });
-    }
-    checks.push({
-      id: "bridge",
-      ok: false,
-      labelEn: "Live Bridge / Session / Relay Test",
-      labelFa: "تست زندهٔ صفحهٔ اتصال، نشست و رله",
-      detailEn: "Set PROXY_SECRET in .env to run full end-to-end Stage 2–4 verification.",
-      detailFa: "برای اجرای تست کامل مراحل ۲ تا ۴، مقدار PROXY_SECRET را در فایل .env تنظیم کنید."
-    });
-  } else {
-    const outbound = createOutbound(cfg);
-    let stages;
+  const hop = cfg.relayTransport === "hop";
+  const activeRoute = hop ? hopRoute(cfg) : cfg;
+  const mode = activeOutboundMode(cfg);
+  const active = createOutbound(activeRoute);
+  const worker = hop ? createOutbound(cfg) : active;
+  const baselineCfg = { ...cfg, outboundMode: "direct" };
+  const baseline = mode === "direct" ? worker : createOutbound(baselineCfg);
+  const relay = createRelayCarrier(cfg);
+  const dnsMode = activeRoute.upstreamIp ? "pinned" : activeRoute.upstreamDnsMode;
+  const delegated = dnsMode === "system" && mode === "proxy" && cfg.upstreamProxy.scheme !== "socks5";
+  const tlsMode = cfg.upstreamIsHttps ? cfg.tlsFragmentMode : "off";
+  const check = (id, ok, labelEn, labelFa, detailEn, detailFa) => ({ id, ok, labelEn, labelFa, detailEn, detailFa });
+  const testOutbound = async () => {
     try {
-      stages = await probeStages(cfg, outbound);
-    } finally {
-      outbound.destroy();
-    }
+      const socket = await active.connect();
+      socket.destroy();
+      return "ok";
+    } catch (err) { return err.code || "unavailable"; }
+  };
+  const local = cfg.mitmMode === "local";
+  const checkDomain = async () => {
+    if (local || opts.skipExternalTrace) return "skipped";
+    try {
+      const answers = await dns.promises.lookup(domain, { all: true });
+      return answers.some(({ address }) => isCloudflareIpv4(address)) ? "orange" : "ok";
+    } catch { return "failed"; }
+  };
+
+  try {
+    const [resolved, readiness, direct, routed, stages, domainStatus] = await Promise.all([
+      delegated ? true : resolveOutbound(activeRoute).then((answers) => answers.length > 0, () => false),
+      testOutbound(),
+      probeWorkerPing(baselineCfg, baseline),
+      hop ? relay.discover("hop", domain) : mode !== "direct" ? probeWorkerPing(cfg, active).then(({ ping }) => ping) : null,
+      cfg.proxySecret ? probeStages(cfg, worker, { relay: cfg.relayTransport === "ws" ? null : relay }) : [],
+      checkDomain()
+    ]);
+    const ping = hop || mode !== "direct" ? routed : direct.ping;
+    const advertised = ping?.ok ? ping : direct.ping;
+    const doCheck = advertised?.ok ? (advertised.proxyDo ? "available" : "not bound") : "unknown";
+    const binary = mode !== "reality" ? "" : cfg.xraySocksPort ? " (managed Xray SOCKS)" : " (Xray child)";
+    const fix = readiness === "ERR_TG_XRAY_MISSING" ? "Set XRAY_BIN to a verified Xray executable." :
+      readiness === "ERR_TG_XRAY_ROOT" ? "Run TunnelGosha without root." :
+      mode === "reality" ? "Check Xray, its SOCKS listener and the configured Reality server." :
+      "Check address selection, outbound connectivity and TLS trust.";
     const [s2, s3, s4] = stages;
-    checks.push({
-      id: "stage2",
-      ok: s2.ok,
-      labelEn: "Stage 2: ProxyGosha Bridge Handshake",
-      labelFa: "مرحله ۲: هندشیک Bridge با ProxyGosha",
-      detailEn: s2.ok
-        ? `OK (${s2.ms} ms, carrier=${s2.carrier || "-"})`
-        : `FAIL (${s2.status ? `HTTP ${s2.status}; check RELAY_KEY, RELAY_DOMAIN, RELAY_IP, or PROXY_SECRET` : "upstream unavailable; run Auto-DPI"})`,
-      detailFa: s2.ok
-        ? `موفق (${s2.ms} میلی‌ثانیه، حامل=${s2.carrier || "-"})`
-        : `ناموفق (وضعیت ${s2.status || "خطا"} — صفحه پوششی برگشت؛ RELAY_KEY، RELAY_DOMAIN، RELAY_IP یا PROXY_SECRET را چک کنید)`
-    });
+    const phase = (s) => s ? (s.ok ? `${s.ms} ms` : `FAIL${s.status ? ` (HTTP ${s.status})` : ""}`) : "not tested";
+    const roundTrip = s4?.testedTransport === "ws" ? "WebSocket 101 + application PONG" : "ACK and cursor verified";
+    const protocol = `Stage 2 Bridge: ${phase(s2)}; Stage 3 Session Bootstrap: ${phase(s3)}; Stage 4 ${s4?.testedTransport || cfg.relayTransport}: ${phase(s4)}`;
+    const skew = ping?.clockOffsetMs;
+    const clockBad = ping?.clockOk === false || (Number.isFinite(skew) && Math.abs(skew) > 120000);
+    const sanity = [
+      domainStatus === "orange" ? "Listener domain appears proxied. Use DNS-only (gray cloud)." :
+        domainStatus === "failed" ? "Listener domain DNS did not resolve." : local ? "Local mode: verify the hosts-file entry and client trust." :
+          domainStatus === "skipped" ? "Public listener DNS not tested." : "Listener domain resolved.",
+      clockBad ? "Worker clock difference exceeds 120 s. Synchronize the TunnelGosha host with NTP." :
+        Number.isFinite(skew) ? `Estimated Worker clock offset: ${Math.round(skew / 1000)} s.` : "Worker clock offset unavailable.",
+      ping?.ipAllowed === false ? "RELAY_IP denied the hop. Pin the hop's Worker-facing egress, not this VPS." :
+        ping?.domainAllowed === false ? "Set Worker RELAY_DOMAIN to the TunnelGosha PUBLIC_DOMAIN." :
+          hop && !routed?.ok ? "If the hop cannot authenticate, check RELAY_KEY, RELAY_DOMAIN and the hop egress in RELAY_IP." :
+            ping?.ok ? "Worker accepted the relay domain and egress policy on the tested route." : "Check Worker RELAY_KEY, RELAY_DOMAIN, and actual egress against RELAY_IP."
+    ];
+    if (hop && cfg.hopFullProxy && routed?.ok && !routed.hopFullProxy) sanity.push("Deploy the updated Worker with PROXY_DO to use full hop forwarding.");
+    const directRequired = !hop && mode === "direct";
+    const checks = [
+      check("dns", resolved, "1. DNS / Clean IP", "۱. DNS و آی‌پی تمیز",
+        `${hop ? "Hop" : "Worker"} address selection: ${dnsMode}; ${delegated ? "resolved by proxy" : resolved ? "address available" : "no address"}.`,
+        `روش انتخاب نشانی ${hop ? "واسط" : "Worker"}: ${dnsMode}؛ ${resolved ? "در دسترس" : "ناموفق"}.`),
+      check("outbound", readiness === "ok", "2. Outbound readiness", "۲. آمادگی مسیر خروجی",
+        `${mode}${binary}; TLS fragmentation: ${tlsMode}. No native desync or raw kernel capability required. ${readiness === "ok" ? "Connection verified." : fix}`,
+        `${mode}${binary}؛ تقسیم TLS: ${tlsMode}. بدون دستکاری بسته یا دسترسی ویژهٔ کرنل. ${readiness === "ok" ? "اتصال تأیید شد." : "پیکربندی و دسترسی مسیر خروجی را بررسی کنید."}`),
+      check("worker", !!direct.ping?.ok || (!directRequired && !!routed?.ok), "3. Direct Worker HTTPS / discovery", "۳. دسترسی مستقیم و قابلیت‌های Worker",
+        `${direct.ping?.ok ? cfg.upstreamIsHttps ? "TLS verified; authenticated ping accepted." : "HTTP test ping accepted." : direct.status ? `HTTP ${direct.status}; authenticated ping not accepted.` : "Direct Worker connection unavailable."} PROXY_DO: ${doCheck}${routed?.ok ? " (observed through active route)" : ""}.`,
+        `${direct.ping?.ok ? "پاسخ معتبر Worker دریافت شد." : "پاسخ معتبر از مسیر مستقیم دریافت نشد."} PROXY_DO: ${doCheck}.`),
+      check("stage4", !!s4?.ok, "4. Active relay round-trip", "۴. رفت‌وبرگشت رلهٔ فعال",
+        cfg.proxySecret ? `${protocol}${s4?.ok ? ` (${roundTrip})` : "."}` : "Set PROXY_SECRET to verify Bridge, Session Bootstrap, and a relay round-trip.",
+        cfg.proxySecret ? protocol : "برای آزمایش اتصال، نشست و رفت‌وبرگشت رله، PROXY_SECRET را تنظیم کنید."),
+      check("sanity", !clockBad && domainStatus !== "orange" && domainStatus !== "failed" && !!ping?.ok && (!hop || !!routed?.ok),
+        "5. Clock, egress and domain", "۵. ساعت، نشانی خروجی و دامنه", sanity.join(" "),
+        `${clockBad ? "ساعت سرور را با NTP همگام کنید. اختلاف بیش از ۱۲۰ ثانیه است. " : ""}${ping?.ipAllowed === false ? "در RELAY_IP نشانی خروجی واسط را وارد کنید. " : ""}${domainStatus === "orange" ? "دامنه را روی DNS-only بگذارید. " : ""}${ping?.ok ? "سیاست Worker در مسیر آزموده‌شده پذیرفته شد." : "RELAY_KEY، RELAY_DOMAIN و RELAY_IP را بررسی کنید."}`)
+    ];
+    return { ok: checks.every((c) => c.ok), domain, relayTransport: cfg.relayTransport, tlsMode, checks };
+  } finally {
+    relay.destroy();
+    active.destroy();
+    if (worker !== active) worker.destroy();
+    if (baseline !== worker) baseline.destroy();
+  }
+}
 
-    if (s3) {
-      checks.push({
-        id: "stage3",
-        ok: s3.ok,
-        labelEn: "Stage 3: Session Bootstrap",
-        labelFa: "مرحله ۳: ساخت نشست (/api/v1/session)",
-        detailEn: s3.ok ? `OK (${s3.ms} ms, carrier=${s3.carrier})` : `FAIL (HTTP ${s3.status || "err"})`,
-        detailFa: s3.ok ? `موفق (${s3.ms} میلی‌ثانیه، حامل=${s3.carrier})` : `ناموفق (${s3.status || "خطا"})`
-      });
-
-      if (s4) {
-        const ws = s4.testedTransport === "ws";
-        checks.push({
-          id: "stage4",
-          ok: s4.ok,
-          labelEn: ws ? "Stage 4: WebSocket Upgrade (101)" : `Stage 4: Relay (${s4.testedTransport})`,
-          labelFa: ws ? "مرحله ۴: اتصال WebSocket (کد 101)" : `مرحله ۴: رله (${s4.testedTransport})`,
-          detailEn: s4.ok ? `OK (${s4.ms} ms, ${ws ? "101 Switching Protocols" : "ACK and cursor verified"})` : `FAIL (${s4.status ? `HTTP ${s4.status}` : "rejected or unavailable"})`,
-          detailFa: s4.ok ? `موفق (${s4.ms} میلی‌ثانیه، ${ws ? "101 Switching Protocols" : "تأیید شمارهٔ ارسال و دریافت"})` : `ناموفق (${s4.status ? `HTTP ${s4.status}` : "رد شد"})`
-        });
+async function testRealityConnection(cfg) {
+  if (!cfg.upstreamReality || !cfg.xrayBin) return false;
+  const selected = { ...cfg, outboundMode: "reality" };
+  const route = cfg.relayTransport === "hop" ? hopRoute(selected) : selected;
+  const outbound = createOutbound(route);
+  const signal = AbortSignal.timeout(10000);
+  try {
+    while (!signal.aborted) {
+      try {
+        const socket = await outbound.connect({ signal });
+        socket.destroy();
+        return true;
+      } catch (error) {
+        // Type=simple can report active before Xray binds its loopback port.
+        if (!cfg.xraySocksPort || error.code !== "ERR_TG_PROXY_UNREACHABLE") return false;
+        await delay(150, undefined, { signal });
       }
     }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    outbound.destroy();
   }
-
-  return {
-    ok: checks.every((c) => c.ok),
-    domain,
-    relayTransport: cfg.relayTransport,
-    legacyTlsMode: cfg.upstreamIsHttps ? cfg.tlsFragmentMode : "off",
-    checks
-  };
 }
 
 // ---- Optional Zero-JS Glassmorphism Web Panel (served ONLY at /<PANEL_KEY>) ----
@@ -924,7 +980,7 @@ function bi(en, fa) {
 
 function renderAntiDpiFields(cfg, lang) {
   const fa = lang === "fa";
-  const values = { ...outboundEnv(cfg), RELAY_TRANSPORT: cfg.relayTransport };
+  const values = { ...outboundEnv(cfg), ...relayEnv(cfg) };
   const field = (key, title, control) => {
     const name = key.toLowerCase();
     const id = `p-${name}-${lang}`;
@@ -948,9 +1004,12 @@ function renderAntiDpiFields(cfg, lang) {
   ${field("RELAY_HOP_URL", fa ? "نشانی HTTPS واسط" : "HTTPS hop endpoint", (id, name) =>
     `<input type="password" id="${id}" name="${name}" autocomplete="new-password" maxlength="2048" dir="ltr" placeholder="https://relay.example/path">`)}
   <div class="ffield ffield-chk"><label class="chk-inline"><input type="checkbox" name="clear_relay_hop_url" value="1"><span>${fa ? "حذف واسط HTTPS" : "Remove HTTPS hop"}</span></label></div>
+  ${select("HOP_FULL_PROXY", fa ? "مسیر آغاز نشست" : "Hop bootstrap", ["true", "false"], fa ? ["از طریق واسط", "مستقیم (سازگاری)"] : ["Via hop", "Direct (legacy compatibility)"])}
+  ${text("RELAY_HOP_IP", fa ? "آی‌پی ثابت واسط" : "Hop IP pin", "", 47)}
+  ${text("RELAY_HOP_IPS", fa ? "فهرست آی‌پی واسط" : "Hop IP pool", "", 1536)}
 </div>
 <p class="muted">${cfg.relayHopUrl ? (fa ? "واسط تنظیم شده است؛ برای حفظ آن فیلد را خالی بگذارید." : "Hop configured; leave the field blank to keep it.") : (fa ? "واسط تنظیم نشده است." : "No hop configured.")}
-  ${fa ? "حامل‌های HTTP به PROXY_DO نیاز دارند و از TLS عادی استفاده می‌کنند." : "HTTP carriers require PROXY_DO and use standard verified TLS."}</p>
+  ${fa ? "حامل‌های HTTP به PROXY_DO نیاز دارند؛ وب‌سوکت بدون آن کار می‌کند." : "HTTP carriers require PROXY_DO. WebSocket works without it."}</p>
 <div class="gsec gsec-sub">${fa ? "تنظیمات ضد DPI و DNS" : "Anti-DPI &amp; DNS Settings"}</div>
 <div class="fgrid">
   ${select("TLS_FRAGMENT_MODE", fa ? "تقسیم ClientHello" : "ClientHello fragmentation", TLS_FRAGMENT_MODES,
@@ -963,10 +1022,18 @@ function renderAntiDpiFields(cfg, lang) {
   ${text("UPSTREAM_DOH", fa ? "آدرس DoH" : "DoH endpoint", "https://dns.google/resolve", 2048, hiddenDoh ? "" : values.UPSTREAM_DOH)}
   ${text("UPSTREAM_DOH_IP", fa ? "آی‌پی ثابت DoH (اختیاری)" : "DoH endpoint IP (optional)", "1.1.1.1", 47)}
   ${text("UPSTREAM_IPS", fa ? "فهرست آی‌پی تمیز (حداکثر ۳۲)" : "Clean IP list (up to 32)", "104.16.132.229,104.16.133.229", 1536)}
+  ${select("OUTBOUND_MODE", fa ? "مسیر خروجی" : "Outbound route", OUTBOUND_MODES, fa ? ["خودکار", "مستقیم", "پروکسی", "Reality"] : ["Auto (saved proxy/Reality)", "Direct", "Proxy", "Reality"])}
   ${field("UPSTREAM_PROXY", fa ? "پروکسی خروجی" : "Outbound proxy", (id, name) =>
     `<input type="password" id="${id}" name="${name}" placeholder="socks5h://127.0.0.1:1080" autocomplete="new-password" maxlength="2048" dir="ltr">`)}
-  <div class="ffield ffield-chk"><label class="chk-card"><input type="checkbox" name="clear_upstream_proxy" value="1"><span class="chk-copy"><span class="chk-title">${fa ? "حذف پروکسی خروجی" : "Remove outbound proxy"}</span><span class="chk-sub">${cfg.upstreamProxy ? (fa ? "پروکسی فعال است. برای حفظ آن، فیلد کنار را خالی بگذارید." : "Proxy active. Leave the field blank to keep it.") : (fa ? "پروکسی تنظیم نشده است." : "No proxy configured.")}</span></span></label></div>
+  <div class="ffield ffield-chk"><label class="chk-card"><input type="checkbox" name="clear_upstream_proxy" value="1"><span class="chk-copy"><span class="chk-title">${fa ? "حذف پروکسی خروجی" : "Remove outbound proxy"}</span><span class="chk-sub">${cfg.upstreamProxy ? (fa ? "برای حفظ پروکسی فیلد کنار را خالی بگذارید." : "Proxy configured. Leave the field blank to keep it.") : (fa ? "پروکسی تنظیم نشده است." : "No proxy configured.")}</span></span></label></div>
+  ${field("UPSTREAM_REALITY_URL", fa ? "پیوند خصوصی Reality" : "Private Reality link", (id, name) =>
+    `<input type="password" id="${id}" name="${name}" placeholder="vless://..." autocomplete="new-password" maxlength="4096" dir="ltr"${cfg.xraySocksPort ? " disabled" : ""}>`)}
+  ${cfg.xraySocksPort ? "" : text("UPSTREAM_REALITY_CLEAN_IP", fa ? "آی‌پی ثابت سرور Reality" : "Reality server IP pin", "", 47)}
+  <div class="ffield ffield-chk"><label class="chk-inline"><input type="checkbox" name="clear_upstream_reality_url" value="1"${cfg.xraySocksPort ? " disabled" : ""}><span>${fa ? "حذف پیوند Reality" : "Remove Reality link"}</span></label></div>
 </div>
+<p class="muted">${cfg.xraySocksPort ? (fa ? "برای تغییر پیوند سرویس Xray از CLI استفاده کنید." : "Use the CLI to rotate a systemd-managed Reality link.") :
+    cfg.upstreamReality ? (fa ? "پیوند Reality ذخیره شده است؛ برای حفظ آن فیلد را خالی بگذارید." : "Reality link saved; leave the input blank to keep it.") :
+      (fa ? "برای Reality باید XRAY_BIN را در فایل .env تنظیم کنید." : "Reality needs an operator-verified XRAY_BIN set in .env.")}</p>
 <p class="muted" style="margin:6px 0 4px">${fa ? "آی‌پی ثابت UPSTREAM_IP بر روش DNS اولویت دارد. بررسی گواهی TLS همیشه فعال است." : "A pinned UPSTREAM_IP takes precedence over DNS mode. TLS certificate verification stays on."}</p>
 ${hiddenDoh ? `<p class="muted" style="margin:4px 0">${fa ? "آدرس DoH حاوی پارامتر خصوصی است؛ برای حفظ آن فیلد را خالی بگذارید." : "The DoH URL has private query parameters. Leave that field blank to keep it."} <label class="chk-inline"><input type="checkbox" name="clear_upstream_doh" value="1"><span>${fa ? "حذف آدرس DoH" : "Remove DoH endpoint"}</span></label></p>` : ""}`;
 }
@@ -977,8 +1044,8 @@ function renderDpiReport(report, csrf) {
   return `<div class="gcard ${winner ? "gcard-ok" : "gcard-warn"}">
   <div class="gsec">${bi("Auto-DPI Strategy Benchmark", "آزمون روش‌های ضد DPI")}</div>
   <p class="muted">${bi("Live probe:", "بررسی زنده:")} ${escapeHtml(report.protocol)}</p>
-  <div class="tscroll"><table><thead><tr><th>${bi("Strategy", "روش")}</th><th>${bi("Status", "وضعیت")}</th><th>${bi("Latency (ms)", "تاخیر (میلی‌ثانیه)")}</th></tr></thead>
-  <tbody>${report.strategies.map((row) => `<tr><td>${bi(escapeHtml(row.labelEn), escapeHtml(row.labelFa))}</td><td class="${row.ok ? "ok" : "bad"}">${row.ok ? bi("OK", "موفق") : bi("FAIL", "ناموفق")} <code>${escapeHtml(row.status)}</code></td><td>${row.ms}</td></tr>`).join("")}</tbody></table></div>
+   <div class="tscroll"><table><thead><tr><th>${bi("Strategy", "روش")}</th><th>${bi("Status", "وضعیت")}</th><th>PROXY_DO</th><th>${bi("Latency (ms)", "تاخیر (میلی‌ثانیه)")}</th></tr></thead>
+   <tbody>${report.strategies.map((row) => `<tr><td>${bi(escapeHtml(row.labelEn), escapeHtml(row.labelFa))}</td><td class="${row.ok ? "ok" : row.skipped ? "muted" : "bad"}">${row.ok ? bi("OK", "موفق") : row.skipped ? bi("SKIP", "آزمایش نشد") : bi("FAIL", "ناموفق")} <code>${escapeHtml(row.status)}</code></td><td>${row.proxyDo == null ? "?" : row.proxyDo ? bi("Yes", "بله") : bi("No", "خیر")}</td><td>${row.ms}</td></tr>`).join("")}</tbody></table></div>
   ${winner ? `<p>${bi("Recommended:", "پیشنهاد:")} <b>${bi(escapeHtml(winner.labelEn), escapeHtml(winner.labelFa))}</b></p>` : `<p>${bi("No strategy passed. Settings have not changed.", "هیچ روشی موفق نشد. تنظیمات تغییر نکرد.")}</p>`}
   ${report.ticket ? ["en", "fa"].map((lang) => `<form class="${lang}" method="POST" action="?save=1">
   <input type="hidden" name="lang" value="${lang}"><input type="hidden" name="_csrf" value="${csrf}"><input type="hidden" name="dpi_ticket" value="${report.ticket}">
@@ -991,6 +1058,11 @@ function renderPanelHtml(cfg, stats, startedAt, lang, savedState, doctorResult, 
   const fa = lang === "fa";
   const csrf = issuePanelCsrf(cfg);
   const sel = (a, b) => (a === b ? " selected" : "");
+  const route = cfg.relayTransport === "hop" ? hopRoute(cfg) : cfg;
+  const resolution = route.upstreamIp ? "Pinned IP" : { system: "System DNS", custom: "Custom DNS", doh: "DoH", pool: "Clean IP pool" }[route.upstreamDnsMode];
+  const mode = activeOutboundMode(cfg);
+  const wire = mode === "reality" ? "Reality" : mode === "proxy" ? cfg.upstreamProxy.scheme.toUpperCase() : "Direct";
+  const pathLabels = [resolution, wire, ...(cfg.tlsFragmentMode === "off" ? [] : [`TLS: ${cfg.tlsFragmentMode}`]), cfg.relayTransport.toUpperCase()];
 
   let banner = "";
   if (savedState === "ok") {
@@ -1116,12 +1188,10 @@ ${renderAntiDpiFields(formCfg, "fa")}
     <span class="gbadge gbadge-cyan">${bi("Profile: " + escapeHtml(cfg.profile), "پروفایل: " + escapeHtml(cfg.profile))}</span>
     <span class="gbadge">${bi("Upstream: IPv" + escapeHtml(cfg.upstreamFamily === "auto" ? "4/6" : cfg.upstreamFamily), "مسیر کلودفلر: IPv" + escapeHtml(cfg.upstreamFamily === "auto" ? "4/6" : cfg.upstreamFamily))}</span>
     <span class="gbadge">${cfg.tcpBufferKb} KB</span>
-    <span class="gbadge">DNS: ${cfg.upstreamIp ? "pinned" : cfg.upstreamDnsMode}</span>
-    <span class="gbadge">${bi("Legacy TLS", "TLS مسیر قبلی")}: ${cfg.upstreamIsHttps ? cfg.tlsFragmentMode : "off"}</span>
-    <span class="gbadge">${bi("Relay policy", "سیاست رله")}: ${cfg.relayTransport}</span>
     <span class="gbadge">${bi("Active backhaul", "حامل فعال")}: ${stats.activeTransports.join(", ") || bi("none", "هیچ‌کدام")}</span>
     <span class="gbadge">${bi("Native packet engine unavailable", "موتور بستهٔ بومی در دسترس نیست")}</span>
   </div>
+  <div class="muted">${bi("Configured route:", "مسیر تنظیم‌شده:")} <b dir="ltr">${escapeHtml(pathLabels.join(" + "))}</b></div>
   <div class="hero-route">${bi("Relay domain(s):", "دامنه سرور ایران:")} <code>${escapeHtml(cfg.publicDomains.join(", "))}</code> <span aria-hidden="true">&rarr;</span> <code>${escapeHtml(cfg.upstreamUrl.origin)}</code></div>
 </div>
 ${banner}
@@ -1175,6 +1245,7 @@ export function createTunnelServer(config) {
   const openWsSockets = new Set();
   let pendingWs = 0;
   let pendingTranslated = 0;
+  let pendingHopHttp = 0;
 
   const log = (msg) => {
     if (!config.quiet) {
@@ -1207,8 +1278,9 @@ export function createTunnelServer(config) {
   function prepareSettings(updates, forceProfile = false) {
     const values = {
       ...outboundEnv(config),
-      RELAY_TRANSPORT: config.relayTransport,
-      RELAY_HOP_URL: config.relayHopUrl?.href || "",
+      ...relayEnv(config),
+      XRAY_BIN: config.xrayBin,
+      XRAY_SOCKS_PORT: config.xraySocksPort || "",
       TUNNEL_PROFILE: config.profile,
       UPSTREAM_FAMILY: config.upstreamFamily,
       UPSTREAM_IP: config.upstreamIp,
@@ -1226,13 +1298,15 @@ export function createTunnelServer(config) {
     }
     const prof = TUNNEL_PROFILES[profile];
     const tcpBufferKb = tcpBufferOverrideKb || prof.tcpBufferKb;
+    const maxWsConns = config.hasMaxWsOverride ? config.maxWsConns : prof.maxWsConns;
     return {
       ...config, profile, upstreamFamily, upstreamIp, tcpBufferKb, tcpBufferOverrideKb, tcpBufferBytes: tcpBufferKb * 1024,
       ...loadOutboundConfig(values, { upstreamIp, upstreamFamily }),
-      ...loadRelayConfig(values, config.upstreamIsHttps),
+      ...loadRelayConfig(values, config.upstreamIsHttps, upstreamFamily),
       ...(forceProfile || profile !== config.profile ? {
         wsIdleTimeoutMs: prof.wsIdleTimeoutMs, wsKeepAliveMs: prof.wsKeepAliveMs,
-        wsHandshakeTimeoutMs: prof.wsHandshakeTimeoutMs, requestTimeoutMs: prof.requestTimeoutMs, maxWsConns: prof.maxWsConns
+        wsHandshakeTimeoutMs: prof.wsHandshakeTimeoutMs, requestTimeoutMs: prof.requestTimeoutMs, maxWsConns,
+        maxTranslatedWs: Math.min(maxWsConns, config.translatedWsLimit)
       } : {})
     };
   }
@@ -1246,7 +1320,7 @@ export function createTunnelServer(config) {
     if (config.envFile) {
       const normalized = {
         ...outboundEnv(next), TUNNEL_PROFILE: profile, UPSTREAM_FAMILY: upstreamFamily, UPSTREAM_IP: upstreamIp,
-        RELAY_TRANSPORT: next.relayTransport, RELAY_HOP_URL: next.relayHopUrl?.href || "",
+        ...relayEnv(next),
         TCP_BUFFER_KB: tcpBufferOverrideKb || ""
       };
       try {
@@ -1262,7 +1336,7 @@ export function createTunnelServer(config) {
     for (const { job } of scans.values()) if (job.state === "running") job.cancel();
     oldOutbound.retire();
     oldRelay.retire();
-    log(`live tuning updated: profile=${profile} family=${upstreamFamily} dns=${upstreamIp ? "pinned" : next.upstreamDnsMode} relay=${next.relayTransport} proxy=${!!next.upstreamProxy} persisted=${persisted}`);
+    log(`live tuning updated: profile=${profile} family=${upstreamFamily} dns=${upstreamIp ? "pinned" : next.upstreamDnsMode} relay=${next.relayTransport} outbound=${activeOutboundMode(next)} persisted=${persisted}`);
     return persisted;
   }
 
@@ -1349,12 +1423,12 @@ export function createTunnelServer(config) {
       }
       const chunks = [];
       let total = 0;
-      const limit = scannerRequested ? 24576 : 8192;
+      const limit = 24576;
       req.on("data", (c) => {
         total += c.length;
         if (total <= limit) chunks.push(c);
       });
-      req.on("end", () => {
+      req.on("end", async () => {
         if (total > limit) {
           redirect("invalid", lang);
           return;
@@ -1404,18 +1478,30 @@ export function createTunnelServer(config) {
             }
             updates = dpiUpdates(config, latestDpi.winner);
           } else {
-            const fields = ["TUNNEL_PROFILE", "UPSTREAM_FAMILY", "UPSTREAM_IP", "TCP_BUFFER_KB", "RELAY_TRANSPORT", "RELAY_HOP_URL", ...Object.keys(outboundEnv(config))];
+            const fields = ["TUNNEL_PROFILE", "UPSTREAM_FAMILY", "UPSTREAM_IP", "TCP_BUFFER_KB", ...Object.keys(relayEnv(config)), ...Object.keys(outboundEnv(config))];
             for (const key of fields) {
               const field = key.toLowerCase();
               if (form.has(field)) updates[key] = form.get(field);
             }
-            const writeOnly = [["UPSTREAM_PROXY", true], ["UPSTREAM_DOH", !!config.upstreamDoh?.search], ["RELAY_HOP_URL", true]];
+            const writeOnly = [["UPSTREAM_PROXY", true], ["UPSTREAM_DOH", !!config.upstreamDoh?.search], ["RELAY_HOP_URL", true], ["UPSTREAM_REALITY_URL", true]];
             for (const [key, hidden] of writeOnly) {
               if (form.get(`clear_${key.toLowerCase()}`) === "1") {
                 if (updates[key]?.trim()) throw new Error("Conflicting settings.");
                 updates[key] = "";
               } else if (hidden && updates[key] === "") {
                 delete updates[key];
+              }
+            }
+            if (config.xraySocksPort && (Object.hasOwn(updates, "UPSTREAM_REALITY_URL") || Object.hasOwn(updates, "UPSTREAM_REALITY_CLEAN_IP"))) {
+              throw new Error("Rotate managed Reality with the CLI.");
+            }
+            if ((Object.hasOwn(updates, "UPSTREAM_REALITY_URL") && updates.UPSTREAM_REALITY_URL !== config.upstreamRealityUrl) ||
+                (Object.hasOwn(updates, "UPSTREAM_REALITY_CLEAN_IP") && updates.UPSTREAM_REALITY_CLEAN_IP !== config.realityCleanIp) ||
+                (updates.OUTBOUND_MODE && updates.OUTBOUND_MODE !== config.outboundMode)) {
+              const next = prepareSettings(updates);
+              if (activeOutboundMode(next) === "reality") {
+                const generation = outbound;
+                if (!await testRealityConnection(next) || generation !== outbound || res.destroyed) throw new Error("Reality probe failed.");
               }
             }
           }
@@ -1444,7 +1530,7 @@ export function createTunnelServer(config) {
         }
         const scanner = {
           job: run?.job, poll, tab: scannerTab, target: config.upstreamHost, message: parsed.searchParams.get("scan_message"),
-          https: config.upstreamIsHttps, proxyActive: !!config.upstreamProxy, canImport: canImportScan(run), relayTransport: config.relayTransport,
+          https: config.upstreamIsHttps, proxyActive: activeOutboundMode(config) !== "direct", canImport: canImportScan(run), relayTransport: config.relayTransport,
           tabStates: Object.fromEntries([...scans].map(([tab, { job }]) => [tab, job.state])),
           busyTab: activeScanTab(), cloudflareAllowed: canScanCloudflare(config)
         };
@@ -1481,12 +1567,100 @@ export function createTunnelServer(config) {
     return out;
   }
 
+  async function proxyHopHttp(req, res, method, targetPath, isCarrier, headers, host) {
+    const send = (status, body, responseHeaders = {}) => {
+      if (res.destroyed) return;
+      res.writeHead(status, { ...responseHeaders, "Cache-Control": "no-store" });
+      res.end(method === "HEAD" ? undefined : body);
+    };
+    const fields = { host };
+    let op = "public";
+    let body = Buffer.alloc(0);
+    let limit = 0;
+    const query = method === "GET" && targetPath.startsWith("/?") ? new URLSearchParams(targetPath.slice(2)) : null;
+    const cap = query?.get("bridge") || "";
+    if (cap && [...query.keys()].length === 1 && /^[A-Za-z0-9_-]{43}$/.test(cap)) {
+      op = "bridge";
+      fields.capability = cap;
+    } else if (isCarrier && method !== "GET" && method !== "HEAD") {
+      const session = targetPath === config.sessionPath || targetPath === "/api/v1/session";
+      const token = /^Bearer ([A-Za-z0-9_-]{64})$/.exec(headers.authorization || "")?.[1];
+      if (!token) {
+        if (session) {
+          req.resume();
+          return send(404, "Not Found", { "Content-Type": "text/plain; charset=utf-8" });
+        }
+        fields.asset = "/";
+        fields.head = false;
+      } else if (session) {
+        op = method === "DELETE" ? "session-close" : "session";
+        if (op === "session") limit = 9;
+      } else if (targetPath === config.upPath || targetPath === "/api/v1/up") {
+        op = "https-up";
+        fields.seq = String(headers["x-up-seq"] || "");
+        limit = HOP_HTTP_UP_LIMIT;
+      } else {
+        op = "https-down";
+        fields.cursor = String(headers["x-down-cursor"] || "");
+      }
+      if (token) fields.token = token;
+    } else {
+      fields.asset = ["/robots.txt", "/favicon.ico"].includes(targetPath) ? targetPath : "/";
+      fields.head = method === "HEAD";
+    }
+    const stop = new AbortController();
+    const abort = () => stop.abort();
+    res.once("close", abort);
+    pendingHopHttp++;
+    try {
+      if (pendingHopHttp > config.maxTranslatedWs * 2 + 32) {
+        req.resume();
+        return send(503, "Service Unavailable", { Connection: "close" });
+      }
+      if (op !== "bridge" && op !== "public") {
+        if (limit && String(headers["content-type"]).toLowerCase() !== "application/octet-stream") {
+          req.resume();
+          return send(404, "Not Found", { "Content-Type": "text/plain; charset=utf-8" });
+        }
+        if (Number(req.headers["content-length"]) > limit) {
+          req.resume();
+          return send(413, "Payload Too Large", { Connection: "close" });
+        }
+        let size = 0;
+        const chunks = [];
+        for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+          size += chunk.length;
+          if (size > limit) {
+            req.resume();
+            return send(413, "Payload Too Large", { Connection: "close" });
+          }
+          chunks.push(chunk);
+        }
+        body = Buffer.concat(chunks, size);
+      } else {
+        req.resume();
+      }
+      const reply = await relay.hopHttp(op, fields, body, stop.signal, config.requestTimeoutMs);
+      send(reply.status, reply.body, reply.headers);
+    } catch {
+      stats.upstreamErrors++;
+      send(502, "Bad Gateway", { "Content-Type": "text/plain; charset=utf-8" });
+    } finally {
+      res.off("close", abort);
+      pendingHopHttp--;
+    }
+  }
+
   function proxyHttpToUpstream(req, res, overrideMethod, overridePath, isCarrier) {
     stats.totalHttp++;
     const activeDomain = pickActiveDomain(req, config);
     const method = overrideMethod || req.method || "GET";
     const targetPath = overridePath || req.url || "/";
     const headers = buildForwardHeaders(req, activeDomain, isCarrier);
+    if (config.relayTransport === "hop" && config.hopFullProxy) {
+      void proxyHopHttp(req, res, method, targetPath, isCarrier, headers, activeDomain);
+      return;
+    }
 
     if (overrideMethod && (overrideMethod === "GET" || overrideMethod === "HEAD")) {
       delete headers["content-length"];
@@ -1636,6 +1810,8 @@ export function createTunnelServer(config) {
       const providedAuth = String(req.headers["x-tunnelgosha-auth"] || "").trim();
       if ((method === "GET" || method === "HEAD") && providedAuth && safeEqual(providedAuth, config.relayKey)) {
         const activeDomain = pickActiveDomain(req, config);
+        const tlsFragmentMode = config.upstreamIsHttps ? config.tlsFragmentMode : "off";
+        const mode = activeOutboundMode(config);
         const payload = JSON.stringify({
           ok: true,
           service: "tunnelgosha",
@@ -1645,12 +1821,17 @@ export function createTunnelServer(config) {
           profile: config.profile,
           upstreamFamily: config.upstreamFamily,
           dnsMode: config.upstreamIp ? "pinned" : config.upstreamDnsMode,
-          tlsFragmentMode: config.upstreamIsHttps ? config.tlsFragmentMode : "off",
+          tlsFragmentMode,
           relayTransport: config.relayTransport,
           activeTransports: stats.activeTransports,
-          httpRelayTlsMode: "standard",
+          httpRelayTlsMode: tlsFragmentMode,
           nativeDesync: false,
-          proxyActive: !!config.upstreamProxy,
+          desyncEngine: tlsFragmentMode === "off" ? "none" : "node-tls",
+          desyncStrategy: tlsFragmentMode,
+          outboundMode: mode,
+          proxyActive: mode === "proxy",
+          realityDriver: mode === "reality" ? (config.xraySocksPort ? "managed" : config.xrayBin ? "child" : "unconfigured") : "off",
+          maxTranslatedWs: config.maxTranslatedWs,
           tcpBufferKb: config.tcpBufferKb,
           uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
           activeWs: stats.activeWs,
@@ -1697,11 +1878,12 @@ export function createTunnelServer(config) {
   }
 
   async function handleUpgrade(req, clientSocket, head) {
-    const rejectSocket = (statusLine = "HTTP/1.1 404 Not Found") => {
+    const rejectSocket = (status = 404) => {
       stats.wsRejected++;
       try {
         if (!clientSocket.destroyed) {
-          clientSocket.end(`${statusLine}\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found`);
+          const reason = http.STATUS_CODES[status];
+          clientSocket.end(`HTTP/1.1 ${status} ${reason}\r\nContent-Type: text/plain\r\nContent-Length: ${reason.length}\r\nConnection: close\r\n\r\n${reason}`);
         }
       } catch (_) {}
     };
@@ -1714,7 +1896,7 @@ export function createTunnelServer(config) {
     try {
       parsed = new URL(req.url || "/", "http://localhost");
     } catch (_) {
-      rejectSocket("HTTP/1.1 400 Bad Request");
+      rejectSocket(400);
       return;
     }
 
@@ -1723,7 +1905,7 @@ export function createTunnelServer(config) {
       return;
     }
     if (stats.activeWs + pendingWs >= config.maxWsConns) {
-      rejectSocket("HTTP/1.1 503 Service Unavailable");
+      rejectSocket(503);
       return;
     }
 
@@ -1745,10 +1927,11 @@ export function createTunnelServer(config) {
     clientSocket.setNoDelay(true);
     clientSocket.setKeepAlive(true, wsKeepAliveMs);
 
-    if (policy !== "ws") {
+    const translatedFull = translated.size + pendingTranslated >= config.maxTranslatedWs;
+    if (translatedFull && policy !== "ws" && policy !== "auto") return rejectSocket(503);
+    if (policy !== "ws" && !translatedFull) {
       const credentials = parseRelayProtocol(wsProto);
-      if (!credentials || !validateRelayWebSocket(req, wsProto)) return rejectSocket("HTTP/1.1 400 Bad Request");
-      if (translated.size + pendingTranslated >= MAX_TRANSLATED_WS) return rejectSocket("HTTP/1.1 503 Service Unavailable");
+      if (!credentials || !validateRelayWebSocket(req, wsProto)) return rejectSocket(400);
       const cancel = () => dial.abort();
       openWsSockets.add(clientSocket);
       clientSocket.once("close", cancel);
@@ -1795,7 +1978,7 @@ export function createTunnelServer(config) {
       openWsSockets.delete(clientSocket);
       if (bridge) void bridge.close();
       if (clientSocket.destroyed) return;
-      if (policy !== "auto") return rejectSocket("HTTP/1.1 503 Service Unavailable");
+      if (policy !== "auto") return rejectSocket(503);
     }
 
     let upstreamSocket;
@@ -2023,14 +2206,49 @@ if (isMain) {
     process.exit(0);
   }
 
+  if (process.argv.includes("--reality-run")) {
+    if (activeOutboundMode(config) !== "reality") process.exit(0);
+    if (!config.xraySocksPort) {
+      process.stderr.write("[tunnelgosha] Managed Reality requires XRAY_SOCKS_PORT.\n");
+      process.exit(1);
+    }
+    try {
+      const runner = await launchReality(config, true);
+      let stopping = false;
+      const stop = () => { stopping = true; runner.stop(); };
+      process.once("SIGTERM", stop);
+      process.once("SIGINT", stop);
+      await runner.exited;
+      process.exit(stopping ? 0 : 1);
+    } catch {
+      process.stderr.write("[tunnelgosha] Xray did not start. Check its verified executable, endpoint resolution and loopback port.\n");
+      process.exit(1);
+    }
+  }
+
+  if (process.argv.includes("--reality-test")) {
+    const ok = await testRealityConnection(config);
+    process.stdout.write(ok ? "Verified HTTPS over the Reality SOCKS route.\n" : "Reality test failed. Check the Xray executable, loopback listener, and outbound connectivity.\n");
+    process.exit(ok ? 0 : 1);
+  }
+
+  if (process.argv.includes("--reality-status")) {
+    let executable = false;
+    try { fs.accessSync(config.xrayBin, fs.constants.X_OK); executable = true; } catch {}
+    process.stdout.write(`Reality: ${config.upstreamReality ? "configured" : "not configured"}; outbound: ${activeOutboundMode(config)}; ` +
+      `Xray: ${executable ? "executable" : "unavailable"}; driver: ${config.xraySocksPort ? "managed loopback" : "app child"}.\n`);
+    process.exit(0);
+  }
+
   if (process.argv.includes("--auto-dpi")) {
     try {
       const report = await runAutoDpiTest(config);
       process.stdout.write(`\n=== TunnelGosha v${VERSION} Auto-DPI Strategy Benchmark (${report.protocol}) ===\n`);
-      const row = (name, status, ms) => `${name.padEnd(34)}  ${status.padEnd(37)}  ${ms}\n`;
-      process.stdout.write(row("Strategy", "Status", "Latency (ms)"));
+      const row = (name, status, proxyDo, ms) => `${name.padEnd(34)}  ${status.padEnd(50)}  ${proxyDo.padEnd(8)}  ${ms}\n`;
+      process.stdout.write(row("Strategy", "Status", "PROXY_DO", "Latency (ms)"));
       for (const strategy of report.strategies) {
-        process.stdout.write(row(strategy.labelEn, `${strategy.ok ? "OK" : "FAIL"}: ${strategy.status}`, strategy.ms));
+        process.stdout.write(row(strategy.labelEn, `${strategy.ok ? "OK" : strategy.skipped ? "SKIP" : "FAIL"}: ${strategy.status}`,
+          strategy.proxyDo == null ? "unknown" : strategy.proxyDo ? "yes" : "no", strategy.ms));
       }
       if (!report.recommendation) {
         process.stdout.write("\nNo strategy passed. Settings were not changed.\n");
@@ -2049,8 +2267,7 @@ if (isMain) {
   } else if (process.argv.includes("--doctor")) {
     runDoctor(config).then((report) => {
       process.stdout.write(`\n=== TunnelGosha v${VERSION} 5-Stage Doctor (${report.domain}) ===\n`);
-      process.stdout.write(`Configured backhaul: ${report.relayTransport}. Native packet engine: unavailable.\n`);
-      process.stdout.write(`Legacy TLS mode: ${report.legacyTlsMode}. Translated carriers use standard TLS.\n`);
+      process.stdout.write(`Configured backhaul: ${report.relayTransport}. TLS fragmentation: ${report.tlsMode}; certificate verification remains enabled.\n`);
       for (const c of report.checks) {
         const icon = c.ok ? "[OK]  " : "[FAIL]";
         process.stdout.write(`${icon} ${c.labelEn}\n       ${c.detailEn}\n`);
