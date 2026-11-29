@@ -647,7 +647,7 @@ export function createOutbound(cfg, { probePool = false } = {}) {
   const sampler = new AbortController();
   let nextSampleAt = 0;
 
-  async function dial(host, signal) {
+  async function dial(host, signal, alpn = "http/1.1") {
     signal.throwIfAborted();
     const target = upstreamProxy || { host, port: upstreamPort };
     const raw = net.connect({
@@ -666,9 +666,13 @@ export function createOutbound(cfg, { probePool = false } = {}) {
       signal.throwIfAborted();
       const wire = cfg.tlsFragmentMode === "off" ? raw : createAntiDpiSocket(raw, cfg);
       const secure = tls.connect({
-        ...tlsIdentity(upstreamHost), socket: wire, ALPNProtocols: ["http/1.1"], highWaterMark: cfg.tcpBufferBytes
+        ...tlsIdentity(upstreamHost), socket: wire, ALPNProtocols: [alpn], highWaterMark: cfg.tcpBufferBytes
       });
       await awaitSocket(secure, "secureConnect", signal);
+      if (alpn === "h2" && secure.alpnProtocol !== "h2") {
+        secure.destroy();
+        throw new Error("Upstream did not negotiate HTTP/2");
+      }
       return secure;
     } catch (err) {
       raw.destroy();
@@ -692,7 +696,7 @@ export function createOutbound(cfg, { probePool = false } = {}) {
     candidate.availableAt = Date.now() + POOL_COOLDOWN_MS;
   }
 
-  function sampleAlternate(winner) {
+  function sampleAlternate(winner, alpn) {
     const now = Date.now();
     if (!probePool || now < nextSampleAt || sampler.signal.aborted) return;
     const alternate = pool.filter((candidate) => candidate !== winner && candidate.availableAt <= now &&
@@ -703,7 +707,7 @@ export function createOutbound(cfg, { probePool = false } = {}) {
     nextSampleAt = now + POOL_COOLDOWN_MS;
     const started = performance.now();
     const signal = AbortSignal.any([sampler.signal, AbortSignal.timeout(dialBudget(cfg.wsHandshakeTimeoutMs))]);
-    dial(alternate.ip, signal).then((socket) => {
+    dial(alternate.ip, signal, alpn).then((socket) => {
       markHealthy(alternate, started);
       socket.destroy();
     }, (err) => {
@@ -711,7 +715,7 @@ export function createOutbound(cfg, { probePool = false } = {}) {
     });
   }
 
-  async function connect({ signal, timeoutMs = cfg.wsHandshakeTimeoutMs } = {}) {
+  async function connect({ signal, timeoutMs = cfg.wsHandshakeTimeoutMs, alpn = "http/1.1" } = {}) {
     const budget = dialBudget(timeoutMs);
     const deadline = performance.now() + budget;
     const timeout = AbortSignal.timeout(budget);
@@ -739,10 +743,10 @@ export function createOutbound(cfg, { probePool = false } = {}) {
       const attempt = remaining > 1 ? AbortSignal.any([total, AbortSignal.timeout(attemptMs)]) : total;
       if (mode === "pool") candidate.triedAt = Date.now();
       try {
-        const socket = await dial(candidate.ip, attempt);
+        const socket = await dial(candidate.ip, attempt, alpn);
         if (mode === "pool") {
           markHealthy(candidate, started);
-          sampleAlternate(candidate);
+          sampleAlternate(candidate, alpn);
         }
         return socket;
       } catch (err) {

@@ -36,9 +36,9 @@
 
 - 🔎 **面板内置 IP 与 DNS 扫描器：** 在网页面板的 DNS 模式旁点击 **IP Scanner**，即可直接从服务器测试 DNS/DoH 解析器或扫描 Cloudflare IP 段；验证通过的结果可一键填入表单，点击保存后生效。
 - 🛡️ **智能抗 DPI 出口引擎与 Auto-DPI 自动测路：** 自由选择中转服务器连接 **[ProxyGosha](https://github.com/amirmarandidev/ProxyGosha)** 的方式——自定义 DNS/SmartDNS、DNS over HTTPS (DoH)、自动故障转移的纯净 IP 池、TLS 握手分片（严格保留证书校验）或 SOCKS5/HTTP 代理链。运行 **Auto-DPI** 即可先对比再决定是否应用。
-- 🎨 **全新响应式毛玻璃网页面板（`/<PANEL_KEY>`）：** 零 JS、适配手机与电脑，支持英/波双语，实时切换 `video` / `balanced` / `mobile` 性能档位、复制 Telegram 链接和运行 5 阶段诊断，保存时不中断现有连接。
+- 🎨 **全新响应式毛玻璃网页面板（`/<PANEL_KEY>`）：** 无需 JavaScript，适配手机与电脑，提供英语和波斯语设置、`video` / `balanced` / `mobile` 性能档位切换和 5 阶段诊断。
 - ⚡ **与 [ProxyGosha v1.7.0+](https://github.com/amirmarandidev/ProxyGosha) 实时联动：** ProxyGosha 面板顶部状态栏实时显示 TunnelGosha 连通状态（绿色已连接 + 版本与延迟；红色未连接/未配置），并支持一键开关隧道模式。
-- 🚀 **单行一键配对安装（`--pair=`）与交互菜单：** 从 **ProxyGosha → ⚡ Tunnel Mode** 复制一条命令粘贴到 VPS，自动安装 Node.js、Caddy 自动 HTTPS、TCP BBR、交互式 `sudo tunnelgosha` 菜单及私密网页面板。
+- 🚀 **配对安装（`--pair=`）与交互菜单：** 从 **ProxyGosha → ⚡ Tunnel Mode** 私密下载配对命令，在 VPS 上设置 Node.js、Caddy 自动 HTTPS、TCP BBR、`sudo tunnelgosha` 菜单及私密网页面板。
 
 ---
 
@@ -61,7 +61,7 @@ Telegram  ──(HTTPS/WSS :443)──▶  TunnelGosha（您的中转 VPS）  �
 
 ## 准备工作
 
-1. **已部署好的 [ProxyGosha](https://github.com/amirmarandidev/ProxyGosha)（`v1.6.0+`，推荐 `v1.7.0+`）。**
+1. **已部署好的 [ProxyGosha](https://github.com/amirmarandidev/ProxyGosha) Worker。** 私密下载与新传输方式需要两项目相互兼容的源码构建。
 2. **一台能连通 Cloudflare 的中转 VPS（Ubuntu / Debian 或 Docker）。**
 3. **绑定到该 VPS IP 的域名（必需）：** 官方 Telegram WEB 代理不接受裸 IP，要求 `443` 端口具备有效 HTTPS 证书——添加 **`A` 记录**并保持 **仅 DNS（灰色云朵）**，同时放行 `80` 和 `443` 端口供 Caddy 自动签发 SSL 证书。
 
@@ -69,30 +69,42 @@ Telegram  ──(HTTPS/WSS :443)──▶  TunnelGosha（您的中转 VPS）  �
 
 ## 部署教程 — 简单三步
 
-### 第 1 步 — 从 ProxyGosha 复制一键命令
+### 第 1 步 — 从 ProxyGosha 导出配对设置
 1. 打开 **[ProxyGosha](https://github.com/amirmarandidev/ProxyGosha)** 管理面板（`https://your-cf-domain.com/<ADMIN_KEY>`）。
 2. 点击顶部的 **⚡ Tunnel Mode**。
-3. 复制**单行一键安装命令（`--pair=...`）**。
+3. 下载**配对命令（`--pair=...`）**或 **TunnelGosha `.env`**。请保护这些文件，不要将内容写入日志。
 
 ### 第 2 步 — 在中转 VPS 上运行
 
-**方式一：一行自动安装（最快 — Ubuntu / Debian）**
+**方式一：在 Ubuntu 或 Debian 的 TunnelGosha 源码目录运行下载的配对命令：**
 ```bash
-curl -fsSL https://raw.githubusercontent.com/amirmarandidev/TunnelGosha/main/install.sh | sudo bash -s -- --pair=<YOUR_PAIR_TOKEN>
+sudo bash install.sh --pair=<YOUR_PAIR_TOKEN>
 ```
 
 **方式二：Docker Compose**
 ```bash
 git clone https://github.com/amirmarandidev/TunnelGosha.git
 cd TunnelGosha && cp .env.example .env
-# 将 ProxyGosha -> Tunnel Mode 中的 .env 内容粘贴进去
+# 使用从 ProxyGosha 私密下载的 .env 设置
 docker compose up -d --build
 ```
 
 ### 第 3 步 — 轻松管理与连接
-- **网页面板管理：** 运行 `sudo tunnelgosha link` 获取私密面板地址（`https://ir.yourdomain.ir/<PANEL_KEY>`），随时切换档位、使用 **IP Scanner**、**Auto-DPI** 或 5 阶段诊断。
+- **网页面板管理：** 私密面板（`https://ir.yourdomain.ir/<PANEL_KEY>`）用于设置和诊断，不显示含密钥的 Telegram 链接。配置 `PROXY_SECRET` 后，在私密终端运行 `node server.mjs --print-link` 导出链接。`sudo tunnelgosha link` 也可能同时显示面板地址和 Telegram 链接；请勿将这些输出写入日志。
 - **SSH 菜单：** 运行 `sudo tunnelgosha` 打开数字编号菜单，无需死记 Linux 命令。
-- **ProxyGosha 实时监控：** 在 **ProxyGosha → ⚡ Tunnel Mode** 中填入 `RELAY_DOMAIN`，顶部状态栏即自动亮起**绿色（已连接）**。
+- **ProxyGosha 实时监控：** 设置 `RELAY_DOMAIN` 后，经认证的健康检查成功时状态栏才会显示绿色，并可显示 TunnelGosha 上报的活跃传输方式。
+
+---
+
+## 中转传输与本地模式
+
+- `RELAY_TRANSPORT=ws` 是默认值，直接将 WebSocket 转发给 Worker。`auto` 会在接受客户端 WebSocket 前按 `h2-mux`、`http-relay`、`ws` 的顺序尝试。活跃通道的 H2 请求失败时可通过 H1 重试到同一个 Durable Object；显式选择的传输方式失败时不会切换。
+- `h2-mux` 在经 ALPN 协商为 `h2` 的池化 TLS 连接上串行发送上行请求，并对下行使用长轮询；`http-relay` 则通过 HTTPS/1.1 完成同样的工作，不依赖 Worker 的双工请求。这两种方式及 `hop` 都需要将 SQLite Durable Object `PROXY_DO` 绑定到现有 `ProxySessionDO` 类。`SETTINGS_KV` 仅用于保存 Worker 面板设置，可不绑定。转换需要 Worker 默认的 WebSocket 桥接页面；`CARRIER=https` 客户端已使用 HTTP，不会被转换。
+- 转换后的 WebSocket 各自维护上行确认与下行游标。只有 Durable Object 与到 Telegram 数据中心的 TCP 连接都仍然存活时，短时网络中断后才能继续；不会恢复已丢失的状态。
+- `hop` 必须显式选择。`RELAY_HOP_URL` 是固定的 HTTPS POST 端点，应将二进制请求体原样转发给您自己的 Worker 的 `/_tg_relay/v1/envelope`，并原样返回状态、响应体和 `Content-Type`；不得重定向、动态选择目标或与中转端共享 `RELAY_KEY`。AES-GCM 保护请求元数据和正文，并将认证响应与对应请求绑定。初始化仍需经 TLS 直连 ProxyGosha；启用 `RELAY_IP` 时请同时放行 TunnelGosha 和中转端的实际出口 IP。
+- 在无 JavaScript 且有 CSRF 防护的 TunnelGosha 面板选择传输方式。`RELAY_HOP_URL` 为只写，URL 中不得包含登录凭据，查询字符串须保密。活跃通道沿用原路由配置。Worker 独立的认证 JSON 探测只公布支持的方式，不代表 H2 可用。请使用两项目相互兼容的完整源码；端到端测试使用 Node 回环环境，没有经过 Cloudflare 边缘。**Auto-DPI** 与 **IP Scanner** 不会自动更改设置，需手动保存或应用。[技术参考](llms-full.txt)
+
+**本地模式：** 在 Windows、Linux 或 macOS 上设置 `MITM_MODE=local` 或使用 `--local-mitm`。使用 `LISTEN_HOST=127.0.0.1`、`LISTEN_PORT=443`（可省略，配置后默认使用 `443`），并选择一个与 Worker 主机名不同的自有 `PUBLIC_DOMAIN`，仅在 `hosts` 中把该确切域名映射到 `127.0.0.1`，不用通配符。`node server.mjs --local-mitm --ca-init` 需使用 OpenSSL 显式初始化；`node server.mjs --local-mitm --ca-print` 只输出公开 CA 证书。信任需在应用或系统中手动添加；不会自动修改代理或信任设置，入站 CA 也不用作上游 TLS 信任。
 
 ---
 
@@ -103,7 +115,7 @@ docker compose up -d --build
 | `PUBLIC_DOMAIN` | 是 | — | 指向中转 VPS 的域名（`A` 记录，灰云仅 DNS）。 |
 | `UPSTREAM_URL` | 是 | — | 您的 **[ProxyGosha](https://github.com/amirmarandidev/ProxyGosha)** Worker HTTPS 地址。 |
 | `RELAY_KEY` | 是 | — | 与 ProxyGosha 一致的共享访问密钥。 |
-| `PROXY_SECRET` | 否 | — | 来自 ProxyGosha 的 Telegram 密钥（用于生成链接与完整诊断）。 |
+| `PROXY_SECRET` | 否 | — | 来自 ProxyGosha 的 Telegram 密钥（用于私密 `--print-link` 导出与完整诊断）。 |
 | `PANEL_KEY` | 否 | *(自动)* | 网页面板私密路径密钥 `/<PANEL_KEY>`。 |
 | `TUNNEL_PROFILE` | 否 | `balanced` | `video`、`balanced` 或 `mobile`。 |
 | `UPSTREAM_FAMILY` | 否 | `4` | `4`（仅 IPv4）、`6` 或 `auto`。 |

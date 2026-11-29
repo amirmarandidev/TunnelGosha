@@ -229,7 +229,7 @@ function runTests() {
       ...["127.0.0.1", "100.64.0.1", "::ffff:127.0.0.1", "fd00::1", "2001:db8::1", "1.1.1.1:443"].map((scan_ips) => ({ scan_ips }))
     ]) assert.throws(() => parseCleanScanOptions(new URLSearchParams({ ...CLEAN_START, ...fields })), undefined, JSON.stringify(fields));
 
-    const target = (UPSTREAM_URL) => loadConfig({ ...DEFAULT_ENV, UPSTREAM_URL, ALLOW_INSECURE_UPSTREAM: "true" });
+    const target = (UPSTREAM_URL) => loadConfig({ ...DEFAULT_ENV, UPSTREAM_URL }, { allowHttpInTests: true });
     assert.equal(canScanCloudflare(target("https://pg.workers.dev:8443")), true);
     for (const url of ["https://localhost", "https://pg.internal", "https://1.1.1.1", "https://[2606:4700::1]", "http://pg.workers.dev"]) {
       assert.equal(canScanCloudflare(target(url)), false, url);

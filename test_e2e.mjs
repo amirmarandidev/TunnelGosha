@@ -3,8 +3,8 @@
  * TunnelGosha <-> ProxyGosha Live End-to-End Integration Test Suite
  *
  * Spins up:
- *   1) A real local HTTP/HTTPS + RFC 6455 WebSocket host executing ProxyGosha (worker.js v1.6.0)
- *      with a real AES-256-CTR Obfuscated2 Mock Telegram DC + mock PROXY_DO + mock SETTINGS_KV
+ *   1) A local HTTP/1.1, TLS HTTP/2 and RFC 6455 WebSocket host executing ProxyGosha (worker.js)
+ *      in a Node shim, with an AES-256-CTR Obfuscated2 mock DC and mock Worker bindings
  *   2) A real TunnelGosha server (./server.mjs) proxying HTTP, HTTPS long-poll & WebSockets
  *   3) A real TCP/WebSocket Telegram WEB Proxy client verifying every protocol stage live.
  */
@@ -15,13 +15,15 @@ import crypto from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
+import http2 from "node:http2";
 import https from "node:https";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import tls from "node:tls";
 import { fileURLToPath } from "node:url";
-import { createTunnelServer, loadConfig, parseDotEnv } from "./server.mjs";
+import { createTunnelServer, decodePairingToken, loadConfig as loadProductionConfig, parseDotEnv, runDoctor } from "./server.mjs";
 import { assertSplitClientHello, listenLocal, startMockDns, startMockProxy, startWireTap } from "./test/loopback.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -33,6 +35,11 @@ const WORKER_PATH = [
   path.resolve(__dirname, "..", "proxygosha", "worker.js")
 ].find((p) => p && fs.existsSync(p)) || path.resolve(__dirname, "..", "proxygosha", "worker.js");
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+function loadConfig(env) {
+  return loadProductionConfig(env, { allowHttpInTests: env.ALLOW_INSECURE_UPSTREAM === "true" });
+}
+const RELAY_PREFIX = "/_tg_relay/v1";
 
 // ---- AES-256-CTR & Obfuscated2 helpers ----
 function add128(iv, blocks) {
@@ -198,7 +205,7 @@ class WsFrameParser {
 }
 
 // ---- Load ProxyGosha worker.js inside a local Cloudflare Workers runtime harness ----
-function createMockDcSocket() {
+function createMockDcSocket(observeWrite) {
   let recvBuf = new Uint8Array(0);
   let dcReadKey = null, dcReadIv = null, dcWriteKey = null, dcWriteIv = null;
   let readPos = 64, writePos = 0;
@@ -228,6 +235,7 @@ function createMockDcSocket() {
         recvBuf = new Uint8Array(0);
         const plain = await aesCtrAt(dcReadKey, dcReadIv, readPos, chunkIn);
         readPos += chunkIn.length;
+        observeWrite?.(Buffer.from(plain));
         const encBack = await aesCtrAt(dcWriteKey, dcWriteIv, writePos, plain);
         writePos += plain.length;
         if (!closed) readController.enqueue(encBack);
@@ -291,7 +299,7 @@ class MockWebSocketPair {
   }
 }
 
-async function loadWorkerModule() {
+async function loadWorkerModule(observeDcWrite) {
   let src = fs.readFileSync(WORKER_PATH, "utf8");
   src = src.replace(/import\s*\{\s*connect\s*\}\s*from\s*["']cloudflare:sockets["'];?/, "");
   src = src.replace(/export\s+class\s+ProxySessionDO/, "class ProxySessionDO");
@@ -311,32 +319,48 @@ async function loadWorkerModule() {
       }
     }
   };
-  return fn(() => createMockDcSocket(), MockWebSocketPair, crypto.webcrypto);
+  return fn(() => createMockDcSocket(observeDcWrite), MockWebSocketPair, crypto.webcrypto);
 }
 
 // ---- Start Local HTTP + Real RFC 6455 WebSocket Server hosting ProxyGosha ----
-async function startLocalProxyGoshaHost(workerMod, getEnv, getCfConnectingIp, { tls, observe } = {}) {
+async function startLocalProxyGoshaHost(workerMod, getEnv, getCfConnectingIp, { tls, h2 = false, observe, interrupt } = {}) {
   const workerSockets = new Set();
   const pendingUpgrades = new Set();
+  const connections = new WeakMap();
+  let nextConnection = 0;
   function capture(req, upgrade) {
-    observe?.({
-      host: req.headers.host,
+    if (!observe && !interrupt) return;
+    const connection = req.stream?.session ?? req.socket;
+    if (!connections.has(connection)) connections.set(connection, ++nextConnection);
+    const trace = {
+      method: req.method,
+      path: req.url,
+      headers: req.headers,
+      host: req.headers.host ?? req.headers[":authority"],
       servername: req.socket.servername,
+      httpVersion: req.httpVersion,
+      alpn: req.socket.alpnProtocol,
+      connection: connections.get(connection),
+      streamId: req.stream?.id,
       proxyAuthorization: req.headers["proxy-authorization"],
       upgrade
-    });
+    };
+    observe?.(trace);
+    return trace;
   }
 
   const handler = async (req, res) => {
     try {
-      capture(req, false);
+      const trace = capture(req, false);
       const chunks = [];
       for await (const c of req) chunks.push(c);
       const body = chunks.length ? Buffer.concat(chunks) : undefined;
+      if (trace) trace.body = body;
       const headers = new Headers();
       for (const [k, v] of Object.entries(req.headers)) {
-        if (v !== undefined) headers.set(k, Array.isArray(v) ? v.join(", ") : v);
+        if (v !== undefined && !k.startsWith(":")) headers.set(k, Array.isArray(v) ? v.join(", ") : v);
       }
+      if (!headers.has("host") && req.headers[":authority"]) headers.set("host", req.headers[":authority"]);
       const cfIp = getCfConnectingIp();
       if (cfIp) headers.set("cf-connecting-ip", cfIp);
 
@@ -348,15 +372,24 @@ async function startLocalProxyGoshaHost(workerMod, getEnv, getCfConnectingIp, { 
       const webRes = await workerMod.default.fetch(webReq, getEnv(), { waitUntil() {} });
       const resHeaders = {};
       webRes.headers.forEach((v, k) => { resHeaders[k] = v; });
-      res.writeHead(webRes.status, resHeaders);
       const buf = Buffer.from(await webRes.arrayBuffer());
-      res.end(buf);
+      if (trace) {
+        trace.reply = { status: webRes.status, headers: resHeaders, body: buf };
+        if (await interrupt?.(trace)) {
+          trace.interrupted = true;
+          // The Worker has completed the request, but no response bytes reach the client.
+          req.socket.destroy();
+          return;
+        }
+      }
+      if (!res.destroyed) res.writeHead(webRes.status, resHeaders).end(buf);
     } catch (err) {
-      res.writeHead(500);
-      res.end(String(err));
+      if (!res.destroyed) res.writeHead(500).end(String(err));
     }
   };
-  const server = tls ? https.createServer(tls, handler) : http.createServer(handler);
+  const server = h2 ? http2.createSecureServer({ ...tls, allowHTTP1: true }, handler)
+    : tls ? https.createServer(tls, handler) : http.createServer(handler);
+  if (h2) server.on("session", (session) => session.on("error", () => {}));
 
   async function handleUpgrade(req, socket, head) {
     socket.on("error", () => {});
@@ -440,10 +473,11 @@ async function startLocalProxyGoshaHost(workerMod, getEnv, getCfConnectingIp, { 
   };
 }
 
-// ---- Real RFC 6455 WebSocket Test Client over TCP ----
-function openRealWsClient(port, wsPath, protocol, hostHeader) {
+// ---- Real RFC 6455 WebSocket Test Client over TCP or TLS ----
+function openRealWsClient(port, wsPath, protocol, hostHeader, tlsOptions) {
   return new Promise((resolve, reject) => {
-    const sock = net.connect({ host: "127.0.0.1", port });
+    const options = { host: "127.0.0.1", port, ...tlsOptions };
+    const sock = tlsOptions ? tls.connect(options) : net.connect(options);
     const wsKey = crypto.randomBytes(16).toString("base64");
     const expectedAccept = crypto.createHash("sha1").update(wsKey + WS_GUID).digest("base64");
     let handshakeBuf = Buffer.alloc(0);
@@ -463,8 +497,9 @@ function openRealWsClient(port, wsPath, protocol, hostHeader) {
     sock.once("close", () => {
       clearTimeout(handshakeTimer);
       if (!opened) reject(new Error("WebSocket closed before 101"));
+      while (waiters.length) waiters.shift()();
     });
-    sock.once("connect", () => {
+    sock.once(tlsOptions ? "secureConnect" : "connect", () => {
       sock.write([
         `GET ${wsPath} HTTP/1.1`,
         `Host: ${hostHeader}`,
@@ -494,6 +529,12 @@ function openRealWsClient(port, wsPath, protocol, hostHeader) {
           reject(new Error("Sec-WebSocket-Accept mismatch"));
           return;
         }
+        const selectedProtocol = /^Sec-WebSocket-Protocol:\s*([^\r\n]+)$/im.exec(hdr)?.[1].trim();
+        if (selectedProtocol !== protocol) {
+          sock.destroy();
+          reject(new Error("Sec-WebSocket-Protocol mismatch"));
+          return;
+        }
         opened = true;
         clearTimeout(handshakeTimer);
         if (rest.length) parser.push(rest);
@@ -501,10 +542,17 @@ function openRealWsClient(port, wsPath, protocol, hostHeader) {
           sendBinary: (u8) => sock.write(encodeWsFrame(0x2, u8, true)),
           nextBinary: async (timeoutMs = 3000) => {
             if (receivedFrames.length) return receivedFrames.shift();
+            if (sock.destroyed) throw new Error("WebSocket closed before next binary frame");
             await new Promise((res, rej) => {
-              const t = setTimeout(() => rej(new Error("ws frame timeout")), timeoutMs);
-              waiters.push(() => { clearTimeout(t); res(); });
+              const wake = () => { clearTimeout(t); res(); };
+              const t = setTimeout(() => {
+                const index = waiters.indexOf(wake);
+                if (index !== -1) waiters.splice(index, 1);
+                rej(new Error("ws frame timeout"));
+              }, timeoutMs);
+              waiters.push(wake);
             });
+            if (!receivedFrames.length) throw new Error("WebSocket closed before next binary frame");
             return receivedFrames.shift();
           },
           close: () => {
@@ -520,9 +568,10 @@ function openRealWsClient(port, wsPath, protocol, hostHeader) {
   });
 }
 
-function httpReq(port, method, reqPath, headers = {}, body = null) {
+function httpReq(port, method, reqPath, headers = {}, body = null, tlsOptions) {
   return new Promise((resolve, reject) => {
-    const req = http.request({ host: "127.0.0.1", port, method, path: reqPath, headers, agent: false }, (res) => {
+    const transport = tlsOptions ? https : http;
+    const req = transport.request({ host: "127.0.0.1", port, method, path: reqPath, headers, agent: false, ...tlsOptions }, (res) => {
       const chunks = [];
       res.on("data", (c) => chunks.push(c));
       res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
@@ -1022,8 +1071,455 @@ async function runAntiDpiCases(workerMod, getEnv, getCfIp, plainUpstream, domain
   }
 }
 
+async function waitForRelay(check, description) {
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    const result = await check();
+    if (result) return result;
+    await delay(10);
+  }
+  assert.fail(description);
+}
+
+async function readRelayEcho(ws, id, length) {
+  let echoed = Buffer.alloc(0);
+  const deadline = Date.now() + 6000;
+  while (echoed.length < length) {
+    const remaining = deadline - Date.now();
+    assert.ok(remaining > 0, "Expected a complete relay echo");
+    for (const frame of parseFrames(await ws.nextBinary(remaining))) {
+      if (frame.id !== id) continue;
+      assert.notEqual(frame.type, 0x03, "The DC stream closed before completing its echo");
+      if (frame.type === 0x02) echoed = Buffer.concat([echoed, frame.payload]);
+    }
+  }
+  assert.equal(echoed.length, length, "Unexpected duplicate or extra bytes in the relay echo");
+  return echoed;
+}
+
+async function runRelayTransportCases(workerMod, env, getCfIp, domain, dcWrites, doInstances) {
+  const resources = [];
+  const loopback = "127.0.0.1";
+  const upstreamName = "pg.test";
+  const relayKey = env.RELAY_KEY;
+  const secret = Buffer.from(env.SECRET, "hex");
+  const muxSecret = sha256(concat(Buffer.from("proxygosha-profile-secret-v1\n"), secret, Buffer.from("\nmobile-mux"))).subarray(0, 16);
+  const sensitive = [relayKey, env.SECRET, env.ADMIN_KEY];
+  const certificates = {
+    cert: fs.readFileSync(path.join(TLS_FIXTURES, "loopback-cert.pem")),
+    key: fs.readFileSync(path.join(TLS_FIXTURES, "loopback-key.pem"))
+  };
+  const workerAuth = { "X-TunnelGosha-Auth": relayKey, "X-TunnelGosha-Host": domain };
+
+  async function upstream({ workerEnv = env, ...options } = {}) {
+    const requests = [];
+    const host = await startLocalProxyGoshaHost(workerMod, () => workerEnv, getCfIp, {
+      tls: certificates, ...options, observe: (request) => requests.push(request)
+    });
+    resources.push(host.close);
+    return { ...host, requests };
+  }
+
+  function tunnelEnv(host, overrides) {
+    return {
+      PUBLIC_DOMAIN: domain, RELAY_KEY: relayKey, LISTEN_HOST: loopback, LISTEN_PORT: "0", QUIET: "true",
+      UPSTREAM_URL: `https://${upstreamName}:${host.port}`, UPSTREAM_IP: loopback, ...overrides
+    };
+  }
+
+  async function startTunnel(host, overrides, clientTls) {
+    const tunnel = createTunnelServer(loadConfig(tunnelEnv(host, overrides)));
+    tunnel.server.listen(0, loopback);
+    resources.push(tunnel.shutdown);
+    await once(tunnel.server, "listening");
+    const port = tunnel.server.address().port;
+    return {
+      port,
+      request: (method, reqPath, headers, body) => httpReq(port, method, reqPath, { Host: domain, ...headers }, body, clientTls),
+      async open(token, lane) {
+        const protocol = lane ? `tproxy-lane-v1.${token}.${lane}` : `tproxy-v1.${token}`;
+        const ws = await openRealWsClient(port, "/api/v1/ws", protocol, domain, clientTls);
+        resources.push(ws.close);
+        return ws;
+      }
+    };
+  }
+
+  function workerRequest(host, method, reqPath, headers, body) {
+    return httpReq(host.port, method, reqPath, headers, body, { servername: upstreamName, rejectUnauthorized: true });
+  }
+
+  async function session(tunnel, mux = false) {
+    const proxySecret = mux ? muxSecret : secret;
+    const cap = b64u(hmacSha256(proxySecret, Buffer.from(`tdesktop-web-proxy-bridge-v1\n${domain}`)));
+    const bridge = await tunnel.request("GET", `/?bridge=${cap}`);
+    assert.equal(bridge.status, 200, "Bridge bootstrap must stay on the normal client route");
+    const bootstrap = /bootstrap="([^"]+)"/.exec(bridge.body.toString())?.[1];
+    assert.ok(bootstrap, "Expected a bridge bootstrap token");
+    const res = await tunnel.request("POST", "/api/v1/session", {
+      "Content-Type": "application/octet-stream", Authorization: `Bearer ${bootstrap}`
+    }, Buffer.from([0x10, 0, 0, 0, 0, 0, 0, 1, 1]));
+    assert.equal(res.status, 200);
+    assert.equal(res.headers["x-carrier-mode"], mux ? "websocket" : "websocket-lanes");
+    const token = res.headers["x-session-token"];
+    assert.ok(token?.length > 20);
+    return { token, secrets: [cap, bootstrap, token] };
+  }
+
+  async function checkHealth(tunnel, policy, transports, secrets = []) {
+    const reply = await tunnel.request("GET", "/_tg_relay_ping", { "X-TunnelGosha-Auth": relayKey });
+    assert.equal(reply.status, 200);
+    assert.equal(reply.headers["cache-control"], "no-store");
+    const body = reply.body.toString();
+    const health = JSON.parse(body);
+    assert.equal(health.relayTransport, policy);
+    assert.deepEqual(health.activeTransports, transports);
+    assertNoSecrets(body, [...sensitive, ...secrets], "Tunnel relay health");
+  }
+
+  async function expectEcho(ws, message, id = 1, proxySecret = secret) {
+    const plain = Buffer.concat([Buffer.from(message), Buffer.from([0, 255, 128])]);
+    const obf = await buildClientObf2(proxySecret, 2, plain);
+    const batch = Buffer.from(concat(makeFrame(0x01, id), makeFrame(0x02, id, obf.wire)));
+    ws.sendBinary(batch);
+    const echo = await readRelayEcho(ws, id, plain.length);
+    assert.ok(Buffer.from(await obf.decryptReply(echo)).equals(plain), "Decrypted DC echo must match byte-for-byte");
+    return { batch, echo, wire: Buffer.from(obf.wire) };
+  }
+
+  const requestsFor = (host, op) => host.requests.filter(({ path: route }) => route === `${RELAY_PREFIX}/${op}`);
+  const channelOf = ({ headers }) => headers["x-relay-channel"];
+  const rejectedUpgrade = /WebSocket closed before 101|ECONNRESET|Expected 101, got: HTTP\/1\.1 [45]\d\d/;
+
+  try {
+    // ---- E2E 19: Standard HTTP/2 multiplexing with real mux and lane upgrades ----
+    const h2Upstream = await upstream({ h2: true });
+    const discovery = await workerRequest(h2Upstream, "GET", "/_tg_relay_ping", workerAuth);
+    assert.equal(discovery.status, 200);
+    assert.match(discovery.headers["content-type"] || "", /^application\/json\b/, "Expected authenticated Worker discovery, not a decoy");
+    const discoveryBody = discovery.body.toString();
+    const capabilities = JSON.parse(discoveryBody);
+    assert.equal(capabilities.relayProtocol, 1);
+    assert.deepEqual([...capabilities.transports].sort(), ["h2-mux", "hop", "http-relay", "ws"]);
+    assertNoSecrets(discoveryBody, sensitive, "Worker discovery");
+    assert.throws(() => loadProductionConfig(tunnelEnv(h2Upstream, {
+      ALLOW_INSECURE_UPSTREAM: "true", UPSTREAM_URL: `http://${loopback}:${h2Upstream.port}`
+    })), /UPSTREAM_URL must use https/);
+    for (const auth of [{}, { ...workerAuth, "X-TunnelGosha-Auth": "wrong-relay-key-for-test" }]) {
+      const denied = await workerRequest(h2Upstream, "GET", "/_tg_relay_ping", auth);
+      assert.ok(!String(denied.headers["content-type"]).includes("application/json"), "Unauthenticated health must not advertise capabilities");
+      assertNoSecrets(denied.body.toString(), sensitive, "Unauthenticated Worker ping");
+    }
+    const h2Tunnel = await startTunnel(h2Upstream, { RELAY_TRANSPORT: "h2-mux" });
+    const doctor = await runDoctor(loadConfig(tunnelEnv(h2Upstream, {
+      RELAY_TRANSPORT: "h2-mux", PROXY_SECRET: "dd" + Buffer.from(secret).toString("hex")
+    })), { skipExternalTrace: true });
+    assert.equal(doctor.checks.find(({ id }) => id === "stage4")?.detailEn.includes("ACK and cursor verified"), true);
+    const firstH2Request = h2Upstream.requests.length;
+    const laneSession = await session(h2Tunnel);
+    const muxSession = await session(h2Tunnel, true);
+    const h2Secrets = [...laneSession.secrets, ...muxSession.secrets];
+    const [lane, mux] = await Promise.all([h2Tunnel.open(laneSession.token, 3), h2Tunnel.open(muxSession.token, 0)]);
+    const pendingPolls = await waitForRelay(() => {
+      const pending = h2Upstream.requests.slice(firstH2Request).filter(({ path: route, reply }) => route === `${RELAY_PREFIX}/down` && !reply);
+      return new Set(pending.map(channelOf)).size === 2 && pending;
+    }, "Two H2 channels must have overlapping down polls before uploading");
+    await Promise.all([expectEcho(lane, "h2-lane-binary", 3), expectEcho(mux, "h2-mux-binary", 7, muxSecret)]);
+    await checkHealth(h2Tunnel, "h2-mux", ["h2-mux"], h2Secrets);
+    const multiplexed = [...pendingPolls, ...h2Upstream.requests.slice(firstH2Request).filter(({ path: route }) => route === `${RELAY_PREFIX}/up`)];
+    assert.ok(multiplexed.length >= 4);
+    assert.ok(multiplexed.every(({ alpn, servername, streamId }) => alpn === "h2" && servername === upstreamName && streamId > 0));
+    assert.equal(new Set(multiplexed.map(({ connection }) => connection)).size, 1, "Live relay requests must share one H2 TLS connection");
+    assert.equal(new Set(multiplexed.map(({ streamId }) => streamId)).size, multiplexed.length, "Each request needs a distinct HTTP/2 stream");
+    const finishedSessions = (method) => h2Upstream.requests.slice(firstH2Request)
+      .filter(({ path: route, method: verb }) => route === `${RELAY_PREFIX}/session` && verb === method);
+    const opens = finishedSessions("POST");
+    assert.deepEqual(opens.map(({ headers }) => headers["x-relay-lane"]).sort(), ["0", "3"]);
+    assert.ok(opens.every(({ reply }) => reply?.status === 204));
+    assert.ok(!h2Upstream.requests.some(({ upgrade }) => upgrade), "Translated clients must not upgrade at the Worker");
+    lane.close();
+    mux.close();
+    await waitForRelay(() => finishedSessions("DELETE").filter(({ reply }) => reply?.status === 204).length === 2,
+      "Closing both WebSockets must release their Worker relay sessions");
+    console.log("PASS E2E 19: Authenticated relay discovery and live mux/lane echoes share one verified HTTP/2 TLS connection without an upstream upgrade");
+
+    // ---- E2E 20: HTTP/1.1 retries of processed requests whose responses were lost ----
+    let lostAck = false;
+    let lostDownload = false;
+    const h1Upstream = await upstream({ interrupt: ({ path: route, reply }) => {
+      if (!lostAck && route === `${RELAY_PREFIX}/up` && reply.status === 204) return (lostAck = true);
+      if (!lostDownload && route === `${RELAY_PREFIX}/down` && reply.status === 200 &&
+          parseFrames(reply.body).some(({ type }) => type === 0x02)) return (lostDownload = true);
+      return false;
+    } });
+    const h1Tunnel = await startTunnel(h1Upstream, { RELAY_TRANSPORT: "http-relay" });
+    const h1Session = await session(h1Tunnel);
+    const knownDos = new Set(doInstances.keys());
+    const httpLane = await h1Tunnel.open(h1Session.token, 1);
+    const first = Buffer.from("first ordered bytes\x00\xff", "latin1");
+    const second = Buffer.from("next ordered bytes\x80\x00", "latin1");
+    const plaintext = Buffer.concat([first, second]);
+    const obf = await buildClientObf2(secret, 2, plaintext);
+    const firstBatch = Buffer.from(concat(makeFrame(0x01, 1), makeFrame(0x02, 1, obf.wire.subarray(0, 64 + first.length))));
+    const secondBatch = Buffer.from(makeFrame(0x02, 1, obf.wire.subarray(64 + first.length)));
+    const dcStart = dcWrites.length;
+    httpLane.sendBinary(firstBatch);
+    const firstEcho = await readRelayEcho(httpLane, 1, first.length);
+    httpLane.sendBinary(secondBatch);
+    const secondEcho = await readRelayEcho(httpLane, 1, second.length);
+    assert.ok(Buffer.from(await obf.decryptReply(concat(firstEcho, secondEcho))).equals(plaintext));
+    assert.ok(Buffer.concat(dcWrites.slice(dcStart)).equals(plaintext), "The DC must receive each plaintext byte exactly once");
+    const uploads = await waitForRelay(() => {
+      const requests = requestsFor(h1Upstream, "up");
+      return requests.length >= 3 && requests.every(({ reply }) => reply) && requests;
+    }, "Both upload sequences must be acknowledged");
+    assert.deepEqual(uploads.map(({ headers }) => headers["x-up-seq"]), ["1", "1", "2"]);
+    assert.ok(uploads.every(({ reply }) => reply.status === 204));
+    assert.deepEqual(uploads.map(({ reply }) => reply.headers["x-up-ack"]), ["1", "1", "2"]);
+    assert.ok(uploads.every(({ httpVersion }) => httpVersion === "1.1"));
+    assert.ok(uploads[0].interrupted && !uploads[1].interrupted);
+    assert.notEqual(uploads[0].connection, uploads[1].connection, "Lost ACK must be retried on a new TLS connection");
+    assert.ok(uploads[0].body.equals(firstBatch) && uploads[1].body.equals(firstBatch) && uploads[2].body.equals(secondBatch));
+    const downloads = requestsFor(h1Upstream, "down");
+    const lost = downloads.findIndex(({ interrupted }) => interrupted);
+    assert.ok(lost >= 0, "The test must interrupt an actual down response carrying data");
+    const [dropped, replay, next] = downloads.slice(lost, lost + 3);
+    const cursor = dropped.headers["x-down-cursor"];
+    const nextCursor = String(Number(cursor) + 1);
+    assert.equal(replay?.headers["x-down-cursor"], cursor);
+    assert.equal(next?.headers["x-down-cursor"], nextCursor);
+    assert.equal(dropped.reply.headers["x-down-cursor"], nextCursor);
+    assert.equal(replay.reply.headers["x-down-cursor"], nextCursor);
+    assert.notEqual(dropped.connection, replay.connection);
+    assert.ok(dropped.reply.body.equals(replay.reply.body), "Lost down response must replay byte-for-byte");
+    await checkHealth(h1Tunnel, "http-relay", ["http-relay"], h1Session.secrets);
+    assert.ok(!h1Upstream.requests.some(({ upgrade }) => upgrade));
+
+    const openedIds = [...doInstances.keys()].filter((id) => !knownDos.has(id));
+    assert.equal(openedIds.length, 1, "Retries must reuse the original DO");
+    const retryHeaders = {
+      ...workerAuth, "Content-Type": "application/octet-stream", Authorization: `Bearer ${h1Session.token}`,
+      "X-Relay-Channel": channelOf(uploads[0]), "X-Relay-Lane": "1", "X-Up-Seq": "2"
+    };
+    for (const invalidAuth of [{ "X-TunnelGosha-Auth": "wrong-relay-key-for-test" }, { Authorization: "Bearer invalid-test-session" }]) {
+      const rejected = await workerRequest(h1Upstream, "POST", `${RELAY_PREFIX}/up`, { ...retryHeaders, ...invalidAuth }, secondBatch);
+      assert.equal(rejected.status, 404, "A translated upload requires both the relay key and the bearer token");
+    }
+    const internalRoute = await h1Tunnel.request("POST", `${RELAY_PREFIX}/session`);
+    assert.match(internalRoute.body.toString(), /LUXVEIL/, "The backhaul routes must not be exposed by the public Tunnel listener");
+    doInstances.get(openedIds[0]).session.dispose();
+    doInstances.delete(openedIds[0]); // Keep durable storage while dropping only in-memory relay state.
+    assert.equal((await workerRequest(h1Upstream, "POST", `${RELAY_PREFIX}/session`, retryHeaders)).status, 404,
+      "A restarted DO must not reopen the same channel with new sequence state");
+    assert.equal((await workerRequest(h1Upstream, "POST", `${RELAY_PREFIX}/up`, retryHeaders, secondBatch)).status, 404);
+    assert.equal((await workerRequest(h1Upstream, "POST", `${RELAY_PREFIX}/down`, { ...retryHeaders, "X-Down-Cursor": cursor })).status, 404);
+    httpLane.close();
+    assert.ok(Buffer.concat(dcWrites.slice(dcStart)).equals(plaintext), "A retry cannot deliver data after DO eviction");
+    console.log("PASS E2E 20: Lost HTTP/1.1 ACK and down response retry exactly once per sequence/cursor, without duplicate DC bytes or replay after eviction");
+
+    // ---- E2E 21: Fallbacks without HTTP/2 or a DO, and strict verified TLS ----
+    let lostH2Ack = false;
+    const switching = await upstream({ h2: true, interrupt: ({ path: route, alpn, reply }) => {
+      if (!lostH2Ack && alpn === "h2" && route === `${RELAY_PREFIX}/up` && reply.status === 204) return (lostH2Ack = true);
+      return false;
+    } });
+    const switchingTunnel = await startTunnel(switching, { RELAY_TRANSPORT: "auto" });
+    const switchingLane = await switchingTunnel.open((await session(switchingTunnel)).token, 1);
+    await checkHealth(switchingTunnel, "auto", ["h2-mux"]);
+    await expectEcho(switchingLane, "auto switched transport with the same live DO");
+    const retried = await waitForRelay(() => {
+      const uploads = requestsFor(switching, "up");
+      return uploads.length === 2 && uploads.every(({ reply }) => reply?.status === 204) && uploads;
+    }, "An interrupted H2 upload must retry over HTTP/1.1");
+    assert.equal(retried[1].httpVersion, "1.1");
+    assert.equal(channelOf(retried[0]), channelOf(retried[1]));
+    assert.ok(retried[0].body.equals(retried[1].body));
+    await waitForRelay(async () => {
+      const response = await switchingTunnel.request("GET", "/_tg_relay_ping", { "X-TunnelGosha-Auth": relayKey });
+      return JSON.parse(response.body.toString()).activeTransports.includes("http-relay");
+    }, "Relay health must reflect successful failover");
+    switchingLane.close();
+
+    const beforeFallback = h1Upstream.requests.length;
+    const h1Auto = await startTunnel(h1Upstream, { RELAY_TRANSPORT: "auto" });
+    const h1Fallback = await h1Auto.open((await session(h1Auto)).token, 1);
+    await expectEcho(h1Fallback, "auto h1 fallback bytes");
+    await checkHealth(h1Auto, "auto", ["http-relay"]);
+    h1Fallback.close();
+    const h1Requests = h1Upstream.requests.slice(beforeFallback);
+    assert.ok(h1Requests.some(({ path: route, httpVersion, reply }) => route === `${RELAY_PREFIX}/up` && httpVersion === "1.1" && reply?.status === 204));
+    assert.ok(!h1Requests.some(({ upgrade }) => upgrade));
+
+    const stateless = await upstream({ h2: true, workerEnv: { ...env, PROXY_DO: undefined } });
+    const noDoPing = await workerRequest(stateless, "GET", "/_tg_relay_ping", workerAuth);
+    assert.equal(noDoPing.status, 200);
+    assert.deepEqual(JSON.parse(noDoPing.body.toString()).transports, ["ws"]);
+    const wsAuto = await startTunnel(stateless, { RELAY_TRANSPORT: "auto" });
+    const wsFallback = await wsAuto.open((await session(wsAuto)).token, 1);
+    await expectEcho(wsFallback, "auto websocket fallback bytes");
+    await checkHealth(wsAuto, "auto", ["ws"]);
+    wsFallback.close();
+    assert.ok(stateless.requests.some(({ upgrade, path: route }) => upgrade && route === "/api/v1/ws"));
+    const explicit = await startTunnel(stateless, { RELAY_TRANSPORT: "http-relay" });
+    const explicitSession = await session(explicit);
+    const noUpgrade = stateless.requests.length;
+    await assert.rejects(explicit.open(explicitSession.token, 1), rejectedUpgrade);
+    assert.ok(!stateless.requests.slice(noUpgrade).some(({ upgrade }) => upgrade), "Explicit relay modes must not silently fall back to WebSocket");
+    const wsDefault = await startTunnel(stateless);
+    const defaultLane = await wsDefault.open((await session(wsDefault)).token, 1);
+    await expectEcho(defaultLane, "default websocket relay bytes");
+    await checkHealth(wsDefault, "ws", ["ws"]);
+    defaultLane.close();
+
+    const untrusted = await upstream({ h2: true, tls: { ...certificates, cert: fs.readFileSync(path.join(TLS_FIXTURES, "loopback-untrusted.pem")) } });
+    for (const [badHost, name] of [[h2Upstream, "wrong-name.test"], [untrusted, upstreamName]]) {
+      const before = badHost.requests.length;
+      const invalid = await startTunnel(badHost, { RELAY_TRANSPORT: "h2-mux", UPSTREAM_URL: `https://${name}:${badHost.port}` });
+      assert.equal((await invalid.request("GET", `/?bridge=${laneSession.secrets[0]}`)).status, 502);
+      await assert.rejects(invalid.open(laneSession.token, 3), rejectedUpgrade);
+      assert.equal(badHost.requests.length, before, "Invalid TLS identity must fail before any Worker HTTP or WS request");
+    }
+    console.log("PASS E2E 21: Auto falls back to HTTP/1.1 or WSS as available; explicit HTTP fails without a DO and invalid upstream TLS never reaches the Worker");
+
+    // ---- E2E 22: Fixed HTTPS hop forwards only the sealed request/reply bytes ----
+    const hopWorker = await upstream();
+    const hopRequests = [];
+    const hopPath = "/fixed-relay?test=private-hop-endpoint-marker";
+    const hop = await listenLocal(https.createServer(certificates, async (req, res) => {
+      try {
+        const chunks = [];
+        for await (const chunk of req) chunks.push(chunk);
+        const body = Buffer.concat(chunks);
+        hopRequests.push({ method: req.method, path: req.url, headers: req.headers, body });
+        if (req.method !== "POST" || req.url !== hopPath) return res.writeHead(404).end();
+        const reply = await workerRequest(hopWorker, "POST", `${RELAY_PREFIX}/envelope`, {
+          "Content-Type": "application/octet-stream", "Content-Length": body.length
+        }, body);
+        if (!res.destroyed) res.writeHead(reply.status, {
+          "Content-Type": reply.headers["content-type"], "Content-Length": reply.body.length
+        }).end(reply.body);
+      } catch {
+        if (!res.destroyed) res.writeHead(502).end();
+      }
+    }));
+    resources.push(hop.close);
+    const hopUrl = `https://localhost:${hop.port}${hopPath}`;
+    const panelKey = "PrivateRelayTransportPanelForE2ETest";
+    const hopMessage = "private hop binary payload marker";
+    const hopSecrets = [...sensitive, hopMessage, "private-hop-endpoint-marker", panelKey];
+    const logs = await captureLogs(async () => {
+      const hopTunnel = await startTunnel(hopWorker, { RELAY_TRANSPORT: "hop", RELAY_HOP_URL: hopUrl, PANEL_KEY: panelKey, PROXY_SECRET: `dd${env.SECRET}`, QUIET: "false" });
+      const hopSession = await session(hopTunnel);
+      hopSecrets.push(...hopSession.secrets);
+      assert.equal(hopRequests.length, 0, "Bridge page and session bootstrap must bypass the hop");
+      assert.equal(hopWorker.requests.filter(({ path: route }) => route.startsWith("/?bridge=") || route === "/api/v1/session").length, 2);
+      const ws = await hopTunnel.open(hopSession.token, 1);
+      const { batch, echo, wire } = await expectEcho(ws, hopMessage);
+      await checkHealth(hopTunnel, "hop", ["hop"], hopSecrets);
+      const envelopes = requestsFor(hopWorker, "envelope").filter(({ reply }) => reply?.status === 200);
+      assert.ok(envelopes.length >= 3, "Open, upload and downlink must transit the hop");
+      assert.ok(!hopWorker.requests.some(({ upgrade }) => upgrade));
+      const tampered = Buffer.from(envelopes[0].body);
+      tampered[tampered.length - 1] ^= 1;
+      assert.equal((await workerRequest(hopWorker, "POST", `${RELAY_PREFIX}/envelope`, {
+        "Content-Type": "application/octet-stream"
+      }, tampered)).status, 404, "Modified authenticated envelopes must fail closed");
+      for (const forwarded of envelopes) {
+        assert.ok(hopRequests.some(({ body }) => body.equals(forwarded.body)), "Hop must forward the opaque body unchanged");
+        for (const bytes of [forwarded.body, forwarded.reply?.body].filter(Boolean)) {
+          assertNoSecrets(bytes.toString("latin1"), [...hopSecrets, domain], "Hop envelope");
+          assert.ok(!bytes.includes(batch) && !bytes.includes(wire) && !bytes.includes(echo), "The hop must not see raw relay payload bytes");
+        }
+      }
+      for (const request of hopRequests) {
+        assert.equal(request.method, "POST");
+        assert.equal(request.path, hopPath);
+        assert.equal(request.headers["content-type"], "application/octet-stream");
+        const names = Object.keys(request.headers);
+        assert.ok(!names.some((name) => /^(authorization$|cookie$|x-(?:tunnelgosha|relay|up|down)-)/.test(name)));
+        assertNoSecrets(JSON.stringify(request.headers), [...hopSecrets, domain], "Hop request headers");
+      }
+      const panel = await hopTunnel.request("GET", `/${panelKey}`);
+      assert.equal(panel.status, 200);
+      assert.equal(panel.headers["cache-control"], "no-store");
+      assert.match(panel.headers["content-security-policy"], /default-src 'none'.*form-action 'self'.*frame-ancestors 'none'/);
+      assert.match(panel.body.toString(), /name="relay_transport"/);
+      assertNoSecrets(panel.body.toString(), hopSecrets, "Tunnel relay panel");
+      const denied = await hopTunnel.request("POST", `/${panelKey}?save=1`, {
+        "Content-Type": "application/x-www-form-urlencoded"
+      }, "_csrf=invalid&relay_transport=ws");
+      assert.equal(denied.status, 303);
+      assert.match(denied.headers.location, /saved=csrf/);
+      await checkHealth(hopTunnel, "hop", ["hop"], hopSecrets);
+
+      const csrf = /name="_csrf" value="([^"]+)"/.exec(panel.body.toString())?.[1];
+      assert.ok(csrf);
+      const saved = await hopTunnel.request("POST", `/${panelKey}?save=1`, {}, new URLSearchParams({
+        _csrf: csrf, relay_transport: "http-relay", relay_hop_url: ""
+      }).toString());
+      assert.equal(saved.status, 303);
+      assert.match(saved.headers.location, /saved=ok_mem/);
+      const ping = Buffer.from([19, 54, 3]);
+      ws.sendBinary(makeFrame(0x05, 0, ping));
+      const pong = await waitForRelay(async () => parseFrames(await ws.nextBinary()).find(({ type }) => type === 0x06),
+        "A translated WebSocket must still work after its old route is retired");
+      assert.ok(Buffer.from(pong.payload).equals(ping));
+      await checkHealth(hopTunnel, "http-relay", ["hop"], hopSecrets);
+      ws.close();
+    });
+    assertNoSecrets(logs, hopSecrets, "Tunnel relay logs");
+    console.log("PASS E2E 22: Fixed HTTPS hop forwards only opaque bodies, bootstrap stays direct, and hop settings stay private behind CSP and CSRF protections");
+
+    // ---- E2E 23: Opt-in local TLS with a per-test CA and exact hostname ----
+    const opensslEnv = { ...process.env };
+    const gitOpenSsl = "C:\\Program Files\\Git\\usr\\bin\\openssl.exe";
+    if (process.platform === "win32" && fs.existsSync(gitOpenSsl)) {
+      const pathKey = Object.keys(opensslEnv).find((name) => /^path$/i.test(name)) ?? "Path";
+      opensslEnv[pathKey] = `${path.dirname(gitOpenSsl)}${path.delimiter}${opensslEnv[pathKey] ?? ""}`;
+    }
+    try {
+      execFileSync("openssl", ["version"], { env: opensslEnv, stdio: "ignore", timeout: 5000 });
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+      console.log("SKIP E2E 23: OpenSSL not installed for isolated local CA initialization");
+      return;
+    }
+    const tmpCa = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "tg-e2e-local-ca-"));
+    resources.push(() => fs.rmSync(tmpCa, { recursive: true, force: true }));
+    const caDir = path.join(tmpCa, "ca");
+    const localEnv = { MITM_MODE: "local", LOCAL_CA_DIR: caDir, RELAY_TRANSPORT: "http-relay" };
+    for (const override of [{ PUBLIC_DOMAIN: `${domain},other.test` }, { LISTEN_HOST: "0.0.0.0" }]) {
+      assert.throws(() => loadConfig(tunnelEnv(h1Upstream, { ...localEnv, ...override })), /requires.*127\.0\.0\.1.*one exact PUBLIC_DOMAIN/);
+    }
+    assert.throws(() => createTunnelServer(loadConfig(tunnelEnv(h1Upstream, localEnv))), /not been initialized/);
+    assert.ok(!fs.existsSync(caDir), "Creating the local TLS server must not implicitly create a CA");
+    const cliEnv = { ...opensslEnv, ...tunnelEnv(h1Upstream, localEnv) };
+    const caCommand = (action) => execFileSync(process.execPath,
+      [path.join(__dirname, "server.mjs"), "--local-mitm", action], { env: cliEnv, encoding: "utf8", timeout: 45000 });
+    assert.match(caCommand("--ca-init"), /No trust settings changed/);
+    const ca = caCommand("--ca-print");
+    assert.match(ca, /^-----BEGIN CERTIFICATE-----/);
+    assert.doesNotMatch(ca, /PRIVATE KEY/);
+    const localTls = { ca, servername: domain, rejectUnauthorized: true };
+    const local = await startTunnel(h1Upstream, localEnv, localTls);
+    await assert.rejects(httpReq(local.port, "GET", "/", { Host: domain }, null, { ...localTls, ca: undefined }),
+      { code: /UNABLE_TO_VERIFY_LEAF_SIGNATURE|SELF_SIGNED_CERT_IN_CHAIN|UNABLE_TO_GET_ISSUER_CERT_LOCALLY/ });
+    await assert.rejects(httpReq(local.port, "GET", "/", { Host: "other.test" }, null, { ...localTls, servername: "other.test" }),
+      { code: /^ERR_(?:SSL|TLS)_|^ECONNRESET$/ });
+    assert.equal((await httpReq(local.port, "GET", "/", { Host: "other.test" }, null, localTls)).status, 421);
+    const localWs = await local.open((await session(local)).token, 1);
+    await expectEcho(localWs, "local CA trusted WSS bytes");
+    await checkHealth(local, "http-relay", ["http-relay"]);
+    localWs.close();
+    console.log("PASS E2E 23: Explicit local CA initialization, loopback and hostname scope, untrusted TLS rejection, and trusted WSS Obfuscated2 echo");
+  } finally {
+    for (const close of resources.reverse()) await close();
+  }
+}
+
 async function runTests() {
-  const workerMod = await loadWorkerModule();
+  const dcWrites = [];
+  const workerMod = await loadWorkerModule((bytes) => dcWrites.push(bytes));
   const SECRET_HEX = "0123456789abcdef0123456789abcdef";
   const SECRET_BYTES = new Uint8Array(Buffer.from(SECRET_HEX, "hex"));
   const ADMIN_KEY = "supersecretadminkey2026";
@@ -1034,11 +1530,22 @@ async function runTests() {
 
   // Mock PROXY_DO namespace
   const doInstances = new Map();
+  const doStorage = new Map();
   let currentEnv;
   const mockDo = {
     idFromName: (name) => name,
     get: (id) => {
-      if (!doInstances.has(id)) doInstances.set(id, new workerMod.ProxySessionDO({ storage: { setAlarm: async () => {}, deleteAlarm: async () => {} } }, currentEnv));
+      if (!doInstances.has(id)) {
+        if (!doStorage.has(id)) doStorage.set(id, new Map());
+        const data = doStorage.get(id);
+        const storage = {
+          get: async (key) => structuredClone(data.get(key)),
+          put: async (key, value) => { data.set(key, structuredClone(value)); },
+          delete: async (key) => data.delete(key),
+          setAlarm: async () => {}, deleteAlarm: async () => {}
+        };
+        doInstances.set(id, new workerMod.ProxySessionDO({ storage, blockConcurrencyWhile: (run) => run() }, currentEnv));
+      }
       return doInstances.get(id);
     }
   };
@@ -1495,8 +2002,7 @@ async function runTests() {
         assert.ok(String(rPanel.headers["content-security-policy"]).includes("default-src 'none'"));
         const html = rPanel.body.toString();
         assert.ok(html.includes("TunnelGosha Control Panel") && html.includes("پنل مدیریت TunnelGosha"));
-        assert.ok(html.includes(`tg://webproxy?server=${IRAN_DOMAIN}&amp;secret=dd${SECRET_HEX}`));
-        assert.ok(!html.includes(RELAY_KEY), "Web Panel HTML must never leak RELAY_KEY");
+        assertNoSecrets(html, [SECRET_HEX, RELAY_KEY, panelKey], "Web panel HTML");
         const csrf = html.match(/name="_csrf" value="([^"]+)"/)?.[1];
         assert.ok(csrf && csrf.length > 20, "CSRF token must be present");
 
@@ -1537,6 +2043,54 @@ async function runTests() {
     }
 
     await runAntiDpiCases(workerMod, () => currentEnv, () => simulatedCfIp, pgHost, IRAN_DOMAIN, RELAY_KEY, SECRET_HEX);
+    currentEnv = { ...currentEnv, SETTINGS_KV: undefined };
+    await runRelayTransportCases(workerMod, currentEnv, () => simulatedCfIp, IRAN_DOMAIN, dcWrites, doInstances);
+    assert.equal(kvStore.size, 0, "Relay traffic must not need or write Worker SETTINGS_KV");
+
+    // ---- E2E 24: Worker panel redaction, nonce CSP, and deliberate private exports ----
+    const adminOrigin = "https://pg.test";
+    const adminUrl = `${adminOrigin}/${ADMIN_KEY}`;
+    const workerPanel = (suffix = "", init) => workerMod.default.fetch(new Request(adminUrl + suffix, init), currentEnv);
+    const admin = await workerPanel();
+    assert.equal(admin.status, 200);
+    const html = await admin.text();
+    const csp = admin.headers.get("Content-Security-Policy");
+    const nonce = /script-src\s+'nonce-([^']+)'/.exec(csp || "")?.[1];
+    assert.ok(nonce && html.includes(`nonce="${nonce}"`));
+    assert.match(csp, /frame-ancestors 'none'/);
+    assertNoSecrets(html, [ADMIN_KEY, RELAY_KEY, SECRET_HEX, IRAN_IP], "ProxyGosha admin HTML");
+    const status = await workerPanel("?view=status");
+    assert.equal(status.status, 200);
+    assertNoSecrets(await status.text(), [ADMIN_KEY, RELAY_KEY, SECRET_HEX, IRAN_IP], "ProxyGosha status HTML");
+    const setCookie = admin.headers.get("Set-Cookie") || "";
+    const cookie = setCookie.split(";", 1)[0];
+    assert.match(cookie, /^__Host-pg-panel=/);
+    for (const attr of ["Secure", "HttpOnly", "SameSite=Strict", "Path=/"]) assert.ok(setCookie.includes(attr));
+    const download = (format, headers) => workerPanel("?action=export", {
+      method: "POST", headers, body: new URLSearchParams({ format })
+    });
+    for (const headers of [
+      { Origin: adminOrigin }, { Origin: "https://other.test", Cookie: cookie },
+      { Origin: adminOrigin, Cookie: cookie, "X-TunnelGosha-Auth": RELAY_KEY, "X-TunnelGosha-Host": IRAN_DOMAIN }
+    ]) {
+      const denied = await download("env", headers);
+      assert.equal(denied.headers.get("Content-Disposition"), null);
+      assertNoSecrets(await denied.text(), [ADMIN_KEY, RELAY_KEY, SECRET_HEX, IRAN_IP], "Denied ProxyGosha export");
+    }
+    const cookieProof = { Origin: adminOrigin, Cookie: cookie };
+    const exports = await Promise.all(["env", "pair", "links"].map((format) => download(format, cookieProof)));
+    for (const result of exports) {
+      assert.equal(result.status, 200);
+      assert.match(result.headers.get("Content-Type"), /^text\/plain\b/);
+      assert.match(result.headers.get("Content-Disposition"), /^attachment\b/);
+      assert.equal(result.headers.get("Cache-Control"), "no-store");
+    }
+    const [envText, pairText, linksText] = await Promise.all(exports.map((response) => response.text()));
+    assert.ok(envText.includes(`RELAY_KEY=${RELAY_KEY}`));
+    const pair = decodePairingToken(/--pair=([A-Za-z0-9_-]+)/.exec(pairText)?.[1]);
+    assert.equal(pair.RELAY_KEY === RELAY_KEY, true);
+    assert.ok(linksText.includes("tg://webproxy?server="));
+    console.log("PASS E2E 24: Worker panel nonce CSP and secret redaction, CSRF-protected explicit exports, and no relay access to exports");
   } finally {
     await tg.shutdown();
     await badTg.shutdown();
@@ -1544,7 +2098,7 @@ async function runTests() {
     for (const instance of doInstances.values()) instance.session?.dispose();
   }
   assert.equal(workerMod.STATS.sessionsActive, 0, "All live Worker sessions must close at teardown");
-  console.log("\nALL DONE: 18/18 TunnelGosha <-> ProxyGosha live end-to-end tests passed.");
+  console.log("\nALL DONE: TunnelGosha <-> ProxyGosha loopback end-to-end suite passed.");
 }
 
 async function runWithTestCa() {

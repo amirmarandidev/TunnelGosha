@@ -366,7 +366,7 @@ function cidrFamily(cidr) {
   return Number(match[2]) <= (family === 4 ? 32 : 128) ? family : 0;
 }
 
-const CLEAN_EVIDENCE = { https: "HTTPS", websocket: "WebSocket" };
+const CLEAN_EVIDENCE = { https: "HTTPS", websocket: "WebSocket", "h2-mux": "h2-mux", "http-relay": "http-relay", bootstrap: "HTTPS" };
 // Resolver labels are public catalog names or generic labels for configured/manual entries.
 const PUBLIC_PROVIDERS = new Set([
   "Cloudflare", "Google Public DNS", "Quad9", "AdGuard DNS", "OpenDNS", "CleanBrowsing", "Control D", "DNS.SB",
@@ -374,7 +374,7 @@ const PUBLIC_PROVIDERS = new Set([
 ]);
 
 export function renderScannerPanel({ lang, csrf, job, target, message, https, proxyActive, canImport, poll = true,
-  tab, tabStates, busyTab, cloudflareAllowed = false }) {
+  tab, tabStates, busyTab, cloudflareAllowed = false, relayTransport = "ws" }) {
   const locale = lang === "fa" ? "fa" : "en";
   const fa = locale === "fa";
   const t = COPY[locale];
@@ -533,7 +533,7 @@ export function renderScannerPanel({ lang, csrf, job, target, message, https, pr
           ${clean ? `<small>${family(isIP(row.address))}${cidrFamily(row.prefix) === isIP(row.address) ? ` / <bdi dir="ltr">${escapeHtml(row.prefix)}</bdi>` : ""}</small>`
             : provider !== kind ? `<small>${kind}</small>` : ""}</th>
         <td>${badge(status)}</td>
-        <td>${clean ? status === "verified" ? CLEAN_EVIDENCE[row.verification] : "&ndash;" : `<small>${t.answers}: <bdi dir="ltr">${families(row.families)}</bdi></small>
+        <td>${clean ? status === "verified" ? (row.verification === "bootstrap" ? (fa ? "فقط آغاز نشست" : "Bootstrap only") : CLEAN_EVIDENCE[row.verification]) : "&ndash;" : `<small>${t.answers}: <bdi dir="ltr">${families(row.families)}</bdi></small>
           <small>${t.verified}: <bdi dir="ltr">${families(row.verifiedFamilies)}</bdi></small>`}</td>
         <td class="scan-number" dir="ltr">${latency(row.ms)}</td>
         ${showImport ? `<td>${selectable(row) ? `<button type="submit" name="scan_pick" value="${escapeHtml(`${clean ? "pool" : row.kind}:${row.id}`)}"
@@ -592,7 +592,8 @@ export function renderScannerPanel({ lang, csrf, job, target, message, https, pr
       </div>
       <div class="scan-body" tabindex="0" role="region" aria-label="${t.content}">
         <div class="scan-intro">
-          <div><h3>${view.title}</h3><p class="scan-hint">${view.intro}</p></div>
+          <div><h3>${view.title}</h3><p class="scan-hint">${view.intro}</p>
+            <p class="scan-hint">${fa ? "سیاست رله در آزمون:" : "Relay policy under test:"} <code dir="ltr">${escapeHtml(relayTransport)}</code></p></div>
           <div class="scan-target" id="scan-target"><span>${t.target}</span>${host ? `<code dir="ltr">${escapeHtml(host)}</code>` : `<span>${t.unknownHost}</span>`}</div>
         </div>
         ${Object.hasOwn(t.messages, message) ? `<div class="scan-note scan-warning" role="alert">${t.messages[message]}</div>` : ""}

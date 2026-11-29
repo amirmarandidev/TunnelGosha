@@ -29,6 +29,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createOutbound, DNS_MODES, loadOutboundConfig, TLS_FRAGMENT_MODES } from "./outbound.mjs";
+import { createRelayCarrier, loadRelayConfig, MAX_RELAY_MESSAGE, parseRelayProtocol, RELAY_TRANSPORTS } from "./relay.mjs";
+import { acceptRelayWebSocket, validateRelayWebSocket } from "./relay-websocket.mjs";
+import { initLocalCa, readLocalCa, readLocalTls } from "./local-ca.mjs";
 import { canScanCloudflare, parseCleanScanOptions, parseScanOptions, scanSelection, startCleanIpScan, startIpScan } from "./scanner.mjs";
 import { renderScannerPanel, SCANNER_CSS } from "./scanner-panel.mjs";
 
@@ -36,6 +39,9 @@ export const VERSION = "1.2.0";
 const MAX_BODY_BYTES = 16 * 1024 * 1024 + 65536; // Matches ProxyGosha REQUEST_LIMIT + headroom
 const MAX_WS_HEADER_BYTES = 16384;
 const RELAY_PING_PATH = "/_tg_relay_ping";
+const MAX_TRANSLATED_WS = 64;
+const FORWARD_PUBLIC_HEADERS = ["accept", "accept-language", "user-agent", "if-none-match", "if-modified-since"];
+const FORWARD_CARRIER_HEADERS = ["authorization", "content-type", "content-length", "x-up-seq", "x-down-cursor"];
 
 export const TUNNEL_PROFILES = {
   video: {
@@ -296,10 +302,8 @@ export function decodePairingToken(rawToken) {
 /**
  * Resolves and validates TunnelGosha runtime configuration.
  */
-export function loadConfig(envInput = process.env) {
+export function loadConfig(envInput = process.env, { allowHttpInTests = false } = {}) {
   const merged = { ...envInput };
-  const allowInsecureUpstream = String(merged.ALLOW_INSECURE_UPSTREAM || "").toLowerCase() === "true"
-    || String(merged.ALLOW_INSECURE_UPSTREAM || "") === "1";
 
   const rawDomains = String(merged.PUBLIC_DOMAIN || "").split(/[,\s]+/).map((s) => s.trim()).filter(Boolean);
   const publicDomains = [];
@@ -326,7 +330,7 @@ export function loadConfig(envInput = process.env) {
   } catch (_) {
     throw new Error("Invalid UPSTREAM_URL. Include https:// (e.g. https://cf.yourdomain.com).");
   }
-  if (upstreamUrl.protocol !== "https:" && !(allowInsecureUpstream && upstreamUrl.protocol === "http:")) {
+  if (upstreamUrl.protocol !== "https:" && !(allowHttpInTests && upstreamUrl.protocol === "http:")) {
     throw new Error("UPSTREAM_URL must use https:// (TLS is required between TunnelGosha and ProxyGosha).");
   }
   if (upstreamUrl.username || upstreamUrl.password) throw new Error("UPSTREAM_URL must not contain credentials.");
@@ -376,7 +380,15 @@ export function loadConfig(envInput = process.env) {
   }
 
   const listenHost = String(merged.LISTEN_HOST || "127.0.0.1").trim() || "127.0.0.1";
-  const listenPort = parseInt(String(merged.LISTEN_PORT || "8080"), 10);
+  const mitmMode = String(merged.MITM_MODE || "vps").trim().toLowerCase();
+  if (!["vps", "local"].includes(mitmMode)) throw new Error("MITM_MODE must be vps or local.");
+  const localMode = mitmMode === "local";
+  if (localMode && (listenHost !== "127.0.0.1" || rawDomains.length !== 1 ||
+      rawDomains[0].toLowerCase() !== publicDomains[0] || upstreamUrl.protocol !== "https:" ||
+      upstreamUrl.hostname.replace(/\.$/, "") === publicDomains[0])) {
+    throw new Error("Local mode requires 127.0.0.1, one exact PUBLIC_DOMAIN, and a distinct HTTPS UPSTREAM_URL.");
+  }
+  const listenPort = parseInt(String(merged.LISTEN_PORT || (localMode ? "443" : "8080")), 10);
   if (!Number.isInteger(listenPort) || listenPort < 0 || listenPort > 65535) {
     throw new Error("LISTEN_PORT must be an integer between 0 and 65535.");
   }
@@ -386,6 +398,7 @@ export function loadConfig(envInput = process.env) {
   if ((tlsCert && !tlsKey) || (!tlsCert && tlsKey)) {
     throw new Error("Both TLS_CERT and TLS_KEY must be provided together to enable direct native HTTPS mode.");
   }
+  if (localMode && (tlsCert || tlsKey)) throw new Error("Local mode uses the explicitly initialized local certificate, not TLS_CERT or TLS_KEY.");
 
   const requestTimeoutMs = Math.max(5000, parseInt(String(merged.REQUEST_TIMEOUT_MS || profile.requestTimeoutMs), 10) || profile.requestTimeoutMs);
   const wsIdleTimeoutMs = Math.max(15000, parseInt(String(merged.WS_IDLE_TIMEOUT_MS || profile.wsIdleTimeoutMs), 10) || profile.wsIdleTimeoutMs);
@@ -404,6 +417,7 @@ export function loadConfig(envInput = process.env) {
     upstreamIp,
     upstreamFamily,
     ...loadOutboundConfig(merged, { upstreamIp, upstreamFamily }),
+    ...loadRelayConfig(merged, upstreamUrl.protocol === "https:"),
     profile: profile.id,
     tcpBufferKb,
     tcpBufferOverrideKb: rawBufKb ? tcpBufferKb : 0,
@@ -414,6 +428,8 @@ export function loadConfig(envInput = process.env) {
     relayKey,
     listenHost,
     listenPort,
+    mitmMode,
+    localCaDir: String(merged.LOCAL_CA_DIR || "").trim() || undefined,
     tlsCert,
     tlsKey,
     sessionPath: normalizePath(merged.SESSION_PATH, "/api/v1/session"),
@@ -614,18 +630,35 @@ async function probeStages(cfg, outbound, { signal, stopAtHttps = false } = {}) 
   };
   checks.push(s3);
   if (!s3.ok) return checks;
-  if (stopAtHttps && s3.carrier === "https") {
+  const releaseHttps = async () => {
     // Release the temporary HTTPS session so a range scan does not leave live sessions behind.
     await probeHttp(cfg, outbound, {
       path: cfg.sessionPath, method: "DELETE", headers: { Authorization: `Bearer ${sessionToken}` },
       signal: AbortSignal.timeout(1500)
     }).catch(() => {});
+  };
+  if (stopAtHttps && (cfg.relayTransport === "hop" || (s3.carrier === "https" && cfg.relayTransport === "ws"))) {
+    if (s3.carrier === "https") await releaseHttps();
     return checks;
   }
 
   started = Date.now();
-  const s4 = await probeUpstreamWs(cfg, outbound, sessionToken, s3.carrier, signal);
-  checks.push({ ...s4, ms: Date.now() - started });
+  let mode;
+  if (cfg.relayTransport !== "ws") {
+    const relay = createRelayCarrier(cfg);
+    try {
+      mode = await relay.probe(cfg.relayTransport, cfg.publicDomains[0], { token: sessionToken, lane: 0 }, signal);
+    } finally {
+      relay.destroy();
+      if (s3.carrier === "https") await releaseHttps();
+    }
+  }
+  if (mode || !["ws", "auto"].includes(cfg.relayTransport)) {
+    checks.push({ ok: !!mode, testedTransport: mode || cfg.relayTransport, ms: Date.now() - started });
+  } else {
+    const s4 = await probeUpstreamWs(cfg, outbound, sessionToken, s3.carrier, signal);
+    checks.push({ ...s4, testedTransport: "ws", ms: Date.now() - started });
+  }
   return checks;
 }
 
@@ -648,7 +681,8 @@ async function verifyScanIp(cfg, address, signal, requireHttpsReply = false) {
     }
     const stages = await probeStages(route, outbound, { signal, stopAtHttps: true });
     if (!stages.every(({ ok }) => ok)) return null;
-    if (stages.length === 3) return "websocket";
+    if (stages.length === 3) return stages[2].testedTransport === "ws" ? "websocket" : stages[2].testedTransport;
+    if (stages.length === 2 && route.relayTransport === "hop") return "bootstrap";
     return stages[1]?.carrier === "https" ? "https" : null;
   } finally {
     outbound.destroy();
@@ -674,7 +708,7 @@ function outboundEnv(cfg) {
 }
 
 function dpiStrategies(cfg) {
-  const direct = { ...cfg, upstreamIp: "", upstreamDnsMode: "system", upstreamProxy: null, tlsFragmentMode: "off" };
+  const direct = { ...cfg, relayTransport: "ws", upstreamIp: "", upstreamDnsMode: "system", upstreamProxy: null, tlsFragmentMode: "off" };
   const strategies = [];
   const add = (id, labelEn, labelFa, tuning, baseline = direct) => strategies.push({ id, labelEn, labelFa, route: { ...baseline, ...tuning } });
   add("direct4", "Direct IPv4", "اتصال مستقیم IPv4", { upstreamFamily: "4" });
@@ -693,7 +727,16 @@ function dpiStrategies(cfg) {
     add("pool", "Clean IP pool", "مجموعه آی‌پی تمیز", { upstreamDnsMode: "pool" });
   }
   if (cfg.upstreamIp) add("pinned", "Pinned upstream IP", "آی‌پی ثابت بالادست", { upstreamIp: cfg.upstreamIp });
-  if (cfg.upstreamProxy) add("proxy", "Configured outbound proxy", "پروکسی خروجی فعلی", {}, cfg);
+  if (cfg.upstreamProxy) add("proxy", "Configured outbound proxy", "پروکسی خروجی فعلی", { relayTransport: "ws" }, cfg);
+  if (cfg.upstreamIsHttps && cfg.proxySecret) {
+    const pool = cfg.upstreamIps.some((ip) => cfg.upstreamFamily === "auto" || net.isIP(ip) === Number(cfg.upstreamFamily));
+    add("h2-mux", pool ? "HTTP/2 + IP pool" : "HTTP/2 + system DNS", pool ? "HTTP/2 با مجموعهٔ آی‌پی" : "HTTP/2 با DNS سیستم",
+      { relayTransport: "h2-mux", upstreamDnsMode: pool ? "pool" : "system" });
+    add("http-relay", cfg.upstreamDoh ? "HTTP/1.1 relay + DoH" : "HTTP/1.1 relay + system DNS",
+      cfg.upstreamDoh ? "رلهٔ HTTP/1.1 با DoH" : "رلهٔ HTTP/1.1 با DNS سیستم",
+      { relayTransport: "http-relay", upstreamDnsMode: cfg.upstreamDoh ? "doh" : "system" });
+    if (cfg.relayHopUrl) add("hop", "Encrypted HTTPS hop", "واسط رمزنگاری‌شدهٔ HTTPS", { relayTransport: "hop" }, cfg);
+  }
   return strategies;
 }
 
@@ -703,6 +746,7 @@ function dpiUpdates(cfg, id) {
   const settings = outboundEnv(route);
   return {
     UPSTREAM_FAMILY: route.upstreamFamily, UPSTREAM_IP: route.upstreamIp, UPSTREAM_DNS_MODE: route.upstreamDnsMode,
+    RELAY_TRANSPORT: route.relayTransport,
     UPSTREAM_PROXY: settings.UPSTREAM_PROXY, TLS_FRAGMENT_MODE: settings.TLS_FRAGMENT_MODE,
     TLS_FRAGMENT_LEN: settings.TLS_FRAGMENT_LEN, TLS_FRAGMENT_DELAY_MS: settings.TLS_FRAGMENT_DELAY_MS,
     ...(route.upstreamDnsMode === "custom" ? { UPSTREAM_DNS: settings.UPSTREAM_DNS } : {}),
@@ -727,7 +771,7 @@ export async function runAutoDpiTest(cfg) {
         const stages = await probeStages(route, outbound);
         const last = stages.at(-1);
         ok = stages.length === 3 && last.ok;
-        status = ok ? `${cfg.upstreamIsHttps ? "WSS" : "WS"} 101` :
+        status = ok ? (last.testedTransport === "ws" ? `${cfg.upstreamIsHttps ? "WSS" : "WS"} 101` : `${last.testedTransport} ACK / cursor`) :
           `Stage ${stages.length + 1} failed${last.status ? ` (HTTP ${last.status})` : ""}`;
       } else {
         const socket = await outbound.connect();
@@ -743,11 +787,11 @@ export async function runAutoDpiTest(cfg) {
     return { id, labelEn, labelFa, ok, status, ms: Math.round(performance.now() - started) };
   }));
   const recommendation = strategies.filter(({ ok }) => ok).sort((a, b) => a.ms - b.ms)[0] ?? null;
-  return { protocol: cfg.proxySecret ? "Bridge / Session / WebSocket" : protocol, strategies, recommendation };
+  return { protocol: cfg.proxySecret ? "Bridge / Session / Relay" : protocol, strategies, recommendation };
 }
 
 export async function runDoctor(cfg, opts = {}) {
-  const skipExternalTrace = !!opts.skipExternalTrace;
+  const skipExternalTrace = !!opts.skipExternalTrace || cfg.mitmMode === "local";
   const domain = cfg.publicDomains[0];
   const checks = [];
 
@@ -764,45 +808,55 @@ export async function runDoctor(cfg, opts = {}) {
       labelEn: `DNS (${domain})`,
       labelFa: `DNS دامنه (${domain})`,
       detailEn: orangeCloud
-        ? `Resolves to Cloudflare IP (${dnsIps.join(", ")})! Switch DNS to gray cloud (DNS-only).`
-        : `Resolves to ${dnsIps.join(", ")} (direct / gray cloud OK)`,
+        ? "Resolves to Cloudflare. Switch DNS to gray cloud (DNS-only)."
+        : "Resolves outside the detected Cloudflare ranges.",
       detailFa: orangeCloud
-        ? `به آی‌پی کلودفلر (${dnsIps.join("، ")}) اشاره دارد! حتماً ابر کلودفلر را خاکستری (DNS-only) کنید.`
-        : `متصل به ${dnsIps.join("، ")} (مستقیم / ابر خاکستری سالم)`
+        ? "به کلودفلر اشاره دارد. ابر را خاکستری (DNS-only) کنید."
+        : "نشانی خارج از محدوده‌های شناسایی‌شدهٔ کلودفلر است."
     });
-  } catch (err) {
+  } catch {
     checks.push({
       id: "dns",
       ok: false,
       labelEn: `DNS (${domain})`,
       labelFa: `DNS دامنه (${domain})`,
-      detailEn: `DNS lookup failed (${err.code || err.message})`,
-      detailFa: `خطای DNS (${err.code || err.message})`
+      detailEn: "DNS lookup failed.",
+      detailFa: "جستجوی DNS ناموفق بود."
     });
   }
 
   // 2. Outbound IPs toward Cloudflare (helps prevent RELAY_IP IPv4/IPv6 mismatch!)
-  let outV4 = "";
-  let outV6 = "";
   if (!skipExternalTrace) {
-    [outV4, outV6] = await Promise.all([fetchTraceIp(4), fetchTraceIp(6)]);
+    const [outV4, outV6] = await Promise.all([fetchTraceIp(4), fetchTraceIp(6)]);
     checks.push({
       id: "egress_ip",
       ok: !!(outV4 || outV6),
       labelEn: "Outbound IP toward Cloudflare",
       labelFa: "آی‌پی خروجی سمت کلودفلر (برای RELAY_IP)",
-      detailEn: `IPv4: ${outV4 || "none"} | IPv6: ${outV6 || "none"} (active mode: ${cfg.upstreamFamily})`,
-      detailFa: `IPv4: ${outV4 || "ندارد"} | IPv6: ${outV6 || "ندارد"} (حالت فعال: ${cfg.upstreamFamily})`
+      detailEn: `IPv4: ${outV4 ? "reachable" : "unavailable"} | IPv6: ${outV6 ? "reachable" : "unavailable"}`,
+      detailFa: `IPv4: ${outV4 ? "در دسترس" : "ناموجود"} | IPv6: ${outV6 ? "در دسترس" : "ناموجود"}`
     });
   }
 
   // 3. Stage 2 -> Stage 3 -> Stage 4 live protocol test against upstream ProxyGosha
   if (!cfg.proxySecret) {
+    if (cfg.relayTransport !== "ws") {
+      const relay = createRelayCarrier(cfg);
+      const modes = cfg.relayTransport === "auto" ? ["h2-mux", "http-relay"] : [cfg.relayTransport];
+      const advertised = (await Promise.all(modes.map(async (mode) => await relay.capabilities(mode, domain) ? mode : null))).filter(Boolean);
+      relay.destroy();
+      checks.push({
+        id: "relay-capabilities", ok: advertised.length > 0,
+        labelEn: "Relay capability check", labelFa: "بررسی قابلیت رله",
+        detailEn: advertised.length ? `Advertised: ${advertised.join(", ")}; no session tested.` : "No supported HTTP carrier reported.",
+        detailFa: advertised.length ? `قابلیت‌ها: ${advertised.join("، ")}؛ نشستی آزمایش نشد.` : "حامل HTTP پشتیبانی‌شده‌ای گزارش نشد."
+      });
+    }
     checks.push({
       id: "bridge",
       ok: false,
-      labelEn: "Live Bridge / Session / WSS Test",
-      labelFa: "تست زنده Bridge / Session / WebSocket",
+      labelEn: "Live Bridge / Session / Relay Test",
+      labelFa: "تست زندهٔ صفحهٔ اتصال، نشست و رله",
       detailEn: "Set PROXY_SECRET in .env to run full end-to-end Stage 2–4 verification.",
       detailFa: "برای اجرای تست کامل مراحل ۲ تا ۴، مقدار PROXY_SECRET را در فایل .env تنظیم کنید."
     });
@@ -839,13 +893,14 @@ export async function runDoctor(cfg, opts = {}) {
       });
 
       if (s4) {
+        const ws = s4.testedTransport === "ws";
         checks.push({
           id: "stage4",
           ok: s4.ok,
-          labelEn: "Stage 4: WebSocket Upgrade (101)",
-          labelFa: "مرحله ۴: اتصال WebSocket (کد 101)",
-          detailEn: s4.ok ? `OK (${s4.ms} ms, 101 Switching Protocols)` : `FAIL (${s4.status ? `HTTP ${s4.status}` : "rejected or unavailable"})`,
-          detailFa: s4.ok ? `موفق (${s4.ms} میلی‌ثانیه، 101 Switching Protocols)` : `ناموفق (${s4.status ? `HTTP ${s4.status}` : "رد شد"})`
+          labelEn: ws ? "Stage 4: WebSocket Upgrade (101)" : `Stage 4: Relay (${s4.testedTransport})`,
+          labelFa: ws ? "مرحله ۴: اتصال WebSocket (کد 101)" : `مرحله ۴: رله (${s4.testedTransport})`,
+          detailEn: s4.ok ? `OK (${s4.ms} ms, ${ws ? "101 Switching Protocols" : "ACK and cursor verified"})` : `FAIL (${s4.status ? `HTTP ${s4.status}` : "rejected or unavailable"})`,
+          detailFa: s4.ok ? `موفق (${s4.ms} میلی‌ثانیه، ${ws ? "101 Switching Protocols" : "تأیید شمارهٔ ارسال و دریافت"})` : `ناموفق (${s4.status ? `HTTP ${s4.status}` : "رد شد"})`
         });
       }
     }
@@ -854,8 +909,8 @@ export async function runDoctor(cfg, opts = {}) {
   return {
     ok: checks.every((c) => c.ok),
     domain,
-    outV4,
-    outV6,
+    relayTransport: cfg.relayTransport,
+    legacyTlsMode: cfg.upstreamIsHttps ? cfg.tlsFragmentMode : "off",
     checks
   };
 }
@@ -869,7 +924,7 @@ function bi(en, fa) {
 
 function renderAntiDpiFields(cfg, lang) {
   const fa = lang === "fa";
-  const values = outboundEnv(cfg);
+  const values = { ...outboundEnv(cfg), RELAY_TRANSPORT: cfg.relayTransport };
   const field = (key, title, control) => {
     const name = key.toLowerCase();
     const id = `p-${name}-${lang}`;
@@ -885,7 +940,18 @@ function renderAntiDpiFields(cfg, lang) {
   const text = (key, title, placeholder, limit, value = values[key]) => field(key, title, (id, name) =>
     `<input type="text" spellcheck="false" id="${id}" name="${name}" value="${escapeHtml(value)}" placeholder="${placeholder}" maxlength="${limit}" dir="ltr">`);
   const hiddenDoh = !!cfg.upstreamDoh?.search;
-  return `<div class="gsec gsec-sub">${fa ? "تنظیمات ضد DPI و DNS" : "Anti-DPI &amp; DNS Settings"}</div>
+  const transportLabels = fa ? ["وب‌سوکت", "خودکار", "چندجریانی HTTP/2", "رلهٔ HTTP/1.1", "واسط رمزنگاری‌شده"]
+    : ["WebSocket", "Auto", "HTTP/2 multiplexing", "HTTP/1.1 relay", "Encrypted hop"];
+  return `<div class="gsec gsec-sub">${fa ? "حامل بالادست" : "Upstream Transport"}</div>
+<div class="fgrid">
+  ${select("RELAY_TRANSPORT", fa ? "روش اتصال رله" : "Relay transport", RELAY_TRANSPORTS, transportLabels)}
+  ${field("RELAY_HOP_URL", fa ? "نشانی HTTPS واسط" : "HTTPS hop endpoint", (id, name) =>
+    `<input type="password" id="${id}" name="${name}" autocomplete="new-password" maxlength="2048" dir="ltr" placeholder="https://relay.example/path">`)}
+  <div class="ffield ffield-chk"><label class="chk-inline"><input type="checkbox" name="clear_relay_hop_url" value="1"><span>${fa ? "حذف واسط HTTPS" : "Remove HTTPS hop"}</span></label></div>
+</div>
+<p class="muted">${cfg.relayHopUrl ? (fa ? "واسط تنظیم شده است؛ برای حفظ آن فیلد را خالی بگذارید." : "Hop configured; leave the field blank to keep it.") : (fa ? "واسط تنظیم نشده است." : "No hop configured.")}
+  ${fa ? "حامل‌های HTTP به PROXY_DO نیاز دارند و از TLS عادی استفاده می‌کنند." : "HTTP carriers require PROXY_DO and use standard verified TLS."}</p>
+<div class="gsec gsec-sub">${fa ? "تنظیمات ضد DPI و DNS" : "Anti-DPI &amp; DNS Settings"}</div>
 <div class="fgrid">
   ${select("TLS_FRAGMENT_MODE", fa ? "تقسیم ClientHello" : "ClientHello fragmentation", TLS_FRAGMENT_MODES,
     fa ? ["خاموش", "نوشتن قطعه‌ای TCP", "تقسیم رکورد TLS", "هر دو"] : ["Off", "TCP writes", "TLS records", "Both"])}
@@ -953,18 +1019,10 @@ function renderPanelHtml(cfg, stats, startedAt, lang, savedState, doctorResult, 
     + `<a class="navbtn en" href="/" target="_blank" rel="noopener">&#127760; Decoy Site</a>`
     + `<a class="navbtn fa" href="/" target="_blank" rel="noopener">&#127760; سایت پوششی</a>`;
 
-  const linksCard = doctorResult || dpiResult || scanner || savedState === "scan_import" ? "" : cfg.proxySecret
-    ? `<div class="gcard"><div class="gsec">${bi("Ready Iran Tunnel Telegram Links", "لینک‌های آماده تلگرام (مسیر سرور ایران)")} <span class="gbadge gbadge-ok">${bi("1-Click Select", "انتخاب با یک کلیک")}</span></div>`
-      + cfg.publicDomains.map((dom) => {
-        const link = `tg://webproxy?server=${encodeURIComponent(dom)}&secret=${cfg.proxySecret}`;
-        return `<div class="link-item"><div class="muted" style="margin-bottom:6px"><code>${escapeHtml(dom)}</code></div>
-<a class="btn en" href="${escapeHtml(link)}">Connect in Telegram via ${escapeHtml(dom)}</a>
-<a class="btn fa" href="${escapeHtml(link)}">اتصال در تلگرام از طریق ${escapeHtml(dom)}</a>
-<textarea class="one" readonly>${escapeHtml(link)}</textarea></div>`;
-      }).join("") + `</div>`
-    : `<div class="gcard"><div class="gsec">${bi("Telegram Links", "لینک‌های تلگرام")}</div><p class="muted" style="margin:0">${bi(
-      "Set <code>PROXY_SECRET</code> in <code>.env</code> (copied from ProxyGosha Tunnel Mode) to display 1-click Telegram links here.",
-      "برای نمایش دکمه اتصال یک‌کلیکه تلگرام، مقدار <code>PROXY_SECRET</code> را از Tunnel Mode پروکسی‌گشا در فایل <code>.env</code> قرار دهید."
+  const linksCard = doctorResult || dpiResult || scanner || savedState === "scan_import" ? "" :
+    `<div class="gcard"><div class="gsec">${bi("Telegram Links", "لینک‌های تلگرام")}</div><p class="muted" style="margin:0">${bi(
+      "The panel does not display secrets. Use the operator CLI to export your Telegram link privately.",
+      "پنل سکرت‌ها را نمایش نمی‌دهد. برای دریافت خصوصی لینک تلگرام از خط فرمان استفاده کنید."
     )}</p></div>`;
 
   const formEn = `<form class="en" method="POST" action="?save=1">
@@ -1059,7 +1117,10 @@ ${renderAntiDpiFields(formCfg, "fa")}
     <span class="gbadge">${bi("Upstream: IPv" + escapeHtml(cfg.upstreamFamily === "auto" ? "4/6" : cfg.upstreamFamily), "مسیر کلودفلر: IPv" + escapeHtml(cfg.upstreamFamily === "auto" ? "4/6" : cfg.upstreamFamily))}</span>
     <span class="gbadge">${cfg.tcpBufferKb} KB</span>
     <span class="gbadge">DNS: ${cfg.upstreamIp ? "pinned" : cfg.upstreamDnsMode}</span>
-    <span class="gbadge">TLS: ${cfg.upstreamIsHttps ? cfg.tlsFragmentMode : "off"}</span>
+    <span class="gbadge">${bi("Legacy TLS", "TLS مسیر قبلی")}: ${cfg.upstreamIsHttps ? cfg.tlsFragmentMode : "off"}</span>
+    <span class="gbadge">${bi("Relay policy", "سیاست رله")}: ${cfg.relayTransport}</span>
+    <span class="gbadge">${bi("Active backhaul", "حامل فعال")}: ${stats.activeTransports.join(", ") || bi("none", "هیچ‌کدام")}</span>
+    <span class="gbadge">${bi("Native packet engine unavailable", "موتور بستهٔ بومی در دسترس نیست")}</span>
   </div>
   <div class="hero-route">${bi("Relay domain(s):", "دامنه سرور ایران:")} <code>${escapeHtml(cfg.publicDomains.join(", "))}</code> <span aria-hidden="true">&rarr;</span> <code>${escapeHtml(cfg.upstreamUrl.origin)}</code></div>
 </div>
@@ -1098,15 +1159,22 @@ ${linksCard}
  */
 export function createTunnelServer(config) {
   const startedAt = Date.now();
+  const translated = new Set();
   const stats = {
     activeWs: 0,
     totalHttp: 0,
     totalWs: 0,
     wsRejected: 0,
-    upstreamErrors: 0
+    upstreamErrors: 0,
+    get activeTransports() {
+      const active = new Set([...translated].map((bridge) => bridge.mode));
+      if (stats.activeWs > translated.size) active.add("ws");
+      return [...active].sort();
+    }
   };
   const openWsSockets = new Set();
   let pendingWs = 0;
+  let pendingTranslated = 0;
 
   const log = (msg) => {
     if (!config.quiet) {
@@ -1115,6 +1183,13 @@ export function createTunnelServer(config) {
   };
 
   let outbound = createOutbound({ ...config }, { probePool: true });
+  const relayGenerations = new Set();
+  function newRelay(route) {
+    const instance = createRelayCarrier({ ...route }, () => relayGenerations.delete(instance));
+    relayGenerations.add(instance);
+    return instance;
+  }
+  let relay = newRelay(config);
   let dpiRun;
   let latestDpi;
   const scans = new Map();
@@ -1132,6 +1207,8 @@ export function createTunnelServer(config) {
   function prepareSettings(updates, forceProfile = false) {
     const values = {
       ...outboundEnv(config),
+      RELAY_TRANSPORT: config.relayTransport,
+      RELAY_HOP_URL: config.relayHopUrl?.href || "",
       TUNNEL_PROFILE: config.profile,
       UPSTREAM_FAMILY: config.upstreamFamily,
       UPSTREAM_IP: config.upstreamIp,
@@ -1152,6 +1229,7 @@ export function createTunnelServer(config) {
     return {
       ...config, profile, upstreamFamily, upstreamIp, tcpBufferKb, tcpBufferOverrideKb, tcpBufferBytes: tcpBufferKb * 1024,
       ...loadOutboundConfig(values, { upstreamIp, upstreamFamily }),
+      ...loadRelayConfig(values, config.upstreamIsHttps),
       ...(forceProfile || profile !== config.profile ? {
         wsIdleTimeoutMs: prof.wsIdleTimeoutMs, wsKeepAliveMs: prof.wsKeepAliveMs,
         wsHandshakeTimeoutMs: prof.wsHandshakeTimeoutMs, requestTimeoutMs: prof.requestTimeoutMs, maxWsConns: prof.maxWsConns
@@ -1168,6 +1246,7 @@ export function createTunnelServer(config) {
     if (config.envFile) {
       const normalized = {
         ...outboundEnv(next), TUNNEL_PROFILE: profile, UPSTREAM_FAMILY: upstreamFamily, UPSTREAM_IP: upstreamIp,
+        RELAY_TRANSPORT: next.relayTransport, RELAY_HOP_URL: next.relayHopUrl?.href || "",
         TCP_BUFFER_KB: tcpBufferOverrideKb || ""
       };
       try {
@@ -1175,12 +1254,15 @@ export function createTunnelServer(config) {
       } catch (_) {}
     }
     const oldOutbound = outbound;
+    const oldRelay = relay;
     Object.assign(config, next);
     outbound = replacement;
+    relay = newRelay(next);
     latestDpi = null;
     for (const { job } of scans.values()) if (job.state === "running") job.cancel();
     oldOutbound.retire();
-    log(`live tuning updated: profile=${profile} family=${upstreamFamily} dns=${upstreamIp ? "pinned" : next.upstreamDnsMode} tls=${next.tlsFragmentMode} proxy=${!!next.upstreamProxy} persisted=${persisted}`);
+    oldRelay.retire();
+    log(`live tuning updated: profile=${profile} family=${upstreamFamily} dns=${upstreamIp ? "pinned" : next.upstreamDnsMode} relay=${next.relayTransport} proxy=${!!next.upstreamProxy} persisted=${persisted}`);
     return persisted;
   }
 
@@ -1322,12 +1404,12 @@ export function createTunnelServer(config) {
             }
             updates = dpiUpdates(config, latestDpi.winner);
           } else {
-            const fields = ["TUNNEL_PROFILE", "UPSTREAM_FAMILY", "UPSTREAM_IP", "TCP_BUFFER_KB", ...Object.keys(outboundEnv(config))];
+            const fields = ["TUNNEL_PROFILE", "UPSTREAM_FAMILY", "UPSTREAM_IP", "TCP_BUFFER_KB", "RELAY_TRANSPORT", "RELAY_HOP_URL", ...Object.keys(outboundEnv(config))];
             for (const key of fields) {
               const field = key.toLowerCase();
               if (form.has(field)) updates[key] = form.get(field);
             }
-            const writeOnly = [["UPSTREAM_PROXY", true], ["UPSTREAM_DOH", !!config.upstreamDoh?.search]];
+            const writeOnly = [["UPSTREAM_PROXY", true], ["UPSTREAM_DOH", !!config.upstreamDoh?.search], ["RELAY_HOP_URL", true]];
             for (const [key, hidden] of writeOnly) {
               if (form.get(`clear_${key.toLowerCase()}`) === "1") {
                 if (updates[key]?.trim()) throw new Error("Conflicting settings.");
@@ -1362,7 +1444,7 @@ export function createTunnelServer(config) {
         }
         const scanner = {
           job: run?.job, poll, tab: scannerTab, target: config.upstreamHost, message: parsed.searchParams.get("scan_message"),
-          https: config.upstreamIsHttps, proxyActive: !!config.upstreamProxy, canImport: canImportScan(run),
+          https: config.upstreamIsHttps, proxyActive: !!config.upstreamProxy, canImport: canImportScan(run), relayTransport: config.relayTransport,
           tabStates: Object.fromEntries([...scans].map(([tab, { job }]) => [tab, job.state])),
           busyTab: activeScanTab(), cloudflareAllowed: canScanCloudflare(config)
         };
@@ -1388,12 +1470,9 @@ export function createTunnelServer(config) {
     const connHeader = String(req.headers.connection || "").toLowerCase();
     const extraHop = new Set(connHeader.split(",").map((s) => s.trim()).filter(Boolean));
 
-    for (const [k, v] of Object.entries(req.headers)) {
-      const lower = k.toLowerCase();
-      if (HOP_BY_HOP_HEADERS.has(lower) || extraHop.has(lower)) continue;
-      if (lower.startsWith("x-tunnelgosha-") || lower.startsWith("cf-") || lower === "x-forwarded-for" || lower === "x-real-ip") continue;
-      if (isCarrier && lower === "cookie") continue;
-      if (v !== undefined) out[lower] = v;
+    const names = isCarrier ? [...FORWARD_PUBLIC_HEADERS, ...FORWARD_CARRIER_HEADERS] : FORWARD_PUBLIC_HEADERS;
+    for (const name of names) {
+      if (!extraHop.has(name) && req.headers[name] !== undefined) out[name] = req.headers[name];
     }
 
     out.host = config.upstreamHostHeader;
@@ -1515,7 +1594,19 @@ export function createTunnelServer(config) {
     });
   }
 
+  function localAllowed(req) {
+    if (config.mitmMode !== "local") return true;
+    const name = config.publicDomains[0];
+    const host = /^([^:]+)(?::\d{1,5})?$/.exec(req.headers.host || "")?.[1];
+    return req.headersDistinct?.host?.length === 1 && host?.toLowerCase() === name && req.socket.servername?.toLowerCase() === name;
+  }
+
   function handleHttpRequest(req, res) {
+    if (!localAllowed(req)) {
+      res.writeHead(421, { "Cache-Control": "no-store" });
+      res.end();
+      return;
+    }
     let parsed;
     try {
       parsed = new URL(req.url || "/", "http://localhost");
@@ -1555,6 +1646,10 @@ export function createTunnelServer(config) {
           upstreamFamily: config.upstreamFamily,
           dnsMode: config.upstreamIp ? "pinned" : config.upstreamDnsMode,
           tlsFragmentMode: config.upstreamIsHttps ? config.tlsFragmentMode : "off",
+          relayTransport: config.relayTransport,
+          activeTransports: stats.activeTransports,
+          httpRelayTlsMode: "standard",
+          nativeDesync: false,
           proxyActive: !!config.upstreamProxy,
           tcpBufferKb: config.tcpBufferKb,
           uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
@@ -1583,7 +1678,7 @@ export function createTunnelServer(config) {
         res.end("Not Found");
         return;
       }
-      proxyHttpToUpstream(req, res, null, null, true);
+      proxyHttpToUpstream(req, res, null, pathname, true);
       return;
     }
 
@@ -1592,10 +1687,16 @@ export function createTunnelServer(config) {
       return;
     }
 
-    proxyHttpToUpstream(req, res, null, null, false);
+    // Forward only public paths and the bridge query; never upstream admin URLs or caller-supplied relay routes.
+    if (pathname === "/" && [...parsed.searchParams.keys()].every((key) => key === "bridge")) {
+      proxyHttpToUpstream(req, res, method, "/" + parsed.search, false);
+    } else {
+      const publicAsset = pathname === "/robots.txt" || pathname === "/favicon.ico";
+      proxyHttpToUpstream(req, res, method, publicAsset ? pathname : "/", false);
+    }
   }
 
-  function handleUpgrade(req, clientSocket, head) {
+  async function handleUpgrade(req, clientSocket, head) {
     const rejectSocket = (statusLine = "HTTP/1.1 404 Not Found") => {
       stats.wsRejected++;
       try {
@@ -1603,7 +1704,6 @@ export function createTunnelServer(config) {
           clientSocket.end(`${statusLine}\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found`);
         }
       } catch (_) {}
-      try { clientSocket.destroy(); } catch (_) {}
     };
 
     clientSocket.on("error", () => {
@@ -1618,7 +1718,7 @@ export function createTunnelServer(config) {
       return;
     }
 
-    if (!wsPaths.has(parsed.pathname)) {
+    if (!wsPaths.has(parsed.pathname) || !localAllowed(req)) {
       rejectSocket();
       return;
     }
@@ -1639,10 +1739,64 @@ export function createTunnelServer(config) {
 
     const activeDomain = pickActiveDomain(req, config);
     const { wsHandshakeTimeoutMs, wsIdleTimeoutMs, wsKeepAliveMs } = config;
+    const policy = config.relayTransport;
     const dial = new AbortController();
     clientSocket.pause();
     clientSocket.setNoDelay(true);
     clientSocket.setKeepAlive(true, wsKeepAliveMs);
+
+    if (policy !== "ws") {
+      const credentials = parseRelayProtocol(wsProto);
+      if (!credentials || !validateRelayWebSocket(req, wsProto)) return rejectSocket("HTTP/1.1 400 Bad Request");
+      if (translated.size + pendingTranslated >= MAX_TRANSLATED_WS) return rejectSocket("HTTP/1.1 503 Service Unavailable");
+      const cancel = () => dial.abort();
+      openWsSockets.add(clientSocket);
+      clientSocket.once("close", cancel);
+      pendingWs++;
+      pendingTranslated++;
+      let bridge;
+      try {
+        const deadline = AbortSignal.any([dial.signal, AbortSignal.timeout(wsHandshakeTimeoutMs)]);
+        bridge = await relay.open({ ...credentials, host: activeDomain }, deadline);
+      } catch {
+        if (!clientSocket.destroyed) stats.upstreamErrors++;
+      } finally {
+        pendingWs--;
+        pendingTranslated--;
+        clientSocket.off("close", cancel);
+      }
+      if (bridge && !clientSocket.destroyed) {
+        translated.add(bridge);
+        stats.activeWs++;
+        stats.totalWs++;
+        const websocket = acceptRelayWebSocket(req, clientSocket, head, wsProto, {
+          idleMs: wsIdleTimeoutMs,
+          maxMessageBytes: MAX_RELAY_MESSAGE,
+          onMessage: (message) => bridge.send(message),
+          onClose: () => {
+            translated.delete(bridge);
+            stats.activeWs--;
+            return bridge.close();
+          }
+        });
+        clientSocket.once("close", () => openWsSockets.delete(clientSocket));
+        (async () => {
+          try {
+            while (!websocket.closed) await bridge.poll((message) => websocket.send(message));
+          } catch {
+            if (!websocket.closed) {
+              stats.upstreamErrors++;
+              websocket.close(1012);
+            }
+          }
+        })();
+        return;
+      }
+      openWsSockets.delete(clientSocket);
+      if (bridge) void bridge.close();
+      if (clientSocket.destroyed) return;
+      if (policy !== "auto") return rejectSocket("HTTP/1.1 503 Service Unavailable");
+    }
 
     let upstreamSocket;
     let cleaned = false;
@@ -1757,7 +1911,18 @@ export function createTunnelServer(config) {
   }
 
   let server;
-  if (config.tlsCert && config.tlsKey) {
+  if (config.mitmMode === "local") {
+    const name = config.publicDomains[0];
+    const minVersion = "TLSv1.2";
+    const context = tls.createSecureContext({ ...readLocalTls(name, config.localCaDir), minVersion });
+    server = https.createServer({
+      minVersion,
+      SNICallback(servername, done) {
+        if (servername.toLowerCase() === name) done(null, context);
+        else done(new Error("Unexpected TLS hostname"));
+      }
+    }, handleHttpRequest);
+  } else if (config.tlsCert && config.tlsKey) {
     server = https.createServer(
       {
         cert: fs.readFileSync(config.tlsCert),
@@ -1772,7 +1937,7 @@ export function createTunnelServer(config) {
 
   server.keepAliveTimeout = 65000;
   server.headersTimeout = 70000;
-  server.on("upgrade", handleUpgrade);
+  server.on("upgrade", (req, socket, head) => { void handleUpgrade(req, socket, head).catch(() => socket.destroy()); });
 
   const shutdown = () => new Promise((resolve) => {
     const jobs = [...scans.values()].map(({ job }) => job);
@@ -1781,6 +1946,7 @@ export function createTunnelServer(config) {
       try { sock.destroy(); } catch (_) {}
     }
     openWsSockets.clear();
+    for (const generation of relayGenerations) generation.destroy();
     outbound.destroy();
     if (typeof server.closeIdleConnections === "function") server.closeIdleConnections();
     if (typeof server.closeAllConnections === "function") server.closeAllConnections();
@@ -1814,15 +1980,42 @@ if (isMain) {
 
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
   const envFile = process.env.ENV_FILE || path.join(__dirname, ".env");
-  const fileVars = parseDotEnv(envFile);
-  const mergedEnv = { ...fileVars, ...process.env, ENV_FILE: envFile };
-
+  let mergedEnv;
+  try {
+    mergedEnv = { ...parseDotEnv(envFile), ...process.env, ENV_FILE: envFile };
+    if (process.argv.includes("--local-mitm")) mergedEnv.MITM_MODE = "local";
+  } catch {
+    process.stderr.write("[tunnelgosha] Cannot read the configured environment file.\n");
+    process.exit(1);
+  }
   let config;
   try {
     config = loadConfig(mergedEnv);
   } catch (err) {
     process.stderr.write(`[tunnelgosha] Configuration error: ${err.message}\n`);
     process.exit(1);
+  }
+
+  const caInit = process.argv.includes("--ca-init");
+  const caPrint = process.argv.includes("--ca-print");
+  if (caInit || caPrint) {
+    if (config.mitmMode !== "local" || (caInit && caPrint)) {
+      process.stderr.write("[tunnelgosha] Select local mode and exactly one CA action.\n");
+      process.exit(1);
+    }
+    try {
+      const domain = config.publicDomains[0];
+      if (caInit) {
+        initLocalCa(domain, config.localCaDir);
+        process.stdout.write("[tunnelgosha] Local TLS certificate initialized. No trust settings changed.\n");
+      } else {
+        process.stdout.write(readLocalCa(domain, config.localCaDir));
+      }
+      process.exit(0);
+    } catch (err) {
+      process.stderr.write(`[tunnelgosha] ${err.message}\n`);
+      process.exit(1);
+    }
   }
 
   if (process.argv.includes("--check")) {
@@ -1856,13 +2049,11 @@ if (isMain) {
   } else if (process.argv.includes("--doctor")) {
     runDoctor(config).then((report) => {
       process.stdout.write(`\n=== TunnelGosha v${VERSION} 5-Stage Doctor (${report.domain}) ===\n`);
+      process.stdout.write(`Configured backhaul: ${report.relayTransport}. Native packet engine: unavailable.\n`);
+      process.stdout.write(`Legacy TLS mode: ${report.legacyTlsMode}. Translated carriers use standard TLS.\n`);
       for (const c of report.checks) {
         const icon = c.ok ? "[OK]  " : "[FAIL]";
         process.stdout.write(`${icon} ${c.labelEn}\n       ${c.detailEn}\n`);
-      }
-      if (report.outV4 || report.outV6) {
-        const ips = [report.outV4, report.outV6].filter(Boolean).join(", ");
-        process.stdout.write(`\nTip for ProxyGosha RELAY_IP pinning: ${ips}\n`);
       }
       process.stdout.write(`\nOverall: ${report.ok ? "ALL CHECKS PASSED" : "ATTENTION NEEDED"}\n`);
       process.stdout.write("Compare outbound routes with --auto-dpi (read-only unless --apply is specified).\n");
@@ -1881,18 +2072,27 @@ if (isMain) {
     }
     process.exit(0);
   } else {
-    const instance = createTunnelServer(config);
+    let instance;
+    try {
+      instance = createTunnelServer(config);
+    } catch (error) {
+      process.stderr.write(`[tunnelgosha] ${error.code?.startsWith("ERR_TG_LOCAL_CA_") ? error.message : "Cannot initialize listener TLS."}\n`);
+      process.exit(1);
+    }
     const { server, shutdown, log } = instance;
+    server.once("error", () => {
+      process.stderr.write("[tunnelgosha] Cannot bind the configured listener.\n");
+      process.exit(1);
+    });
 
     server.listen(config.listenPort, config.listenHost, () => {
       const addr = server.address();
-      const proto = config.tlsCert ? "https" : "http";
-      log(`v${VERSION} listening on ${proto}://${addr.address}:${addr.port} (profile=${config.profile}, family=IPv${config.upstreamFamily}, buf=${config.tcpBufferKb}KB)`);
-      log(`public domain(s): ${config.publicDomains.join(", ")} -> upstream: ${config.upstreamUrl.origin}${config.upstreamIp ? " (pinned upstream IP active)" : ""}`);
+      const proto = config.tlsCert || config.mitmMode === "local" ? "https" : "http";
+      log(`v${VERSION} ${proto.toUpperCase()} listener ready on port ${addr.port} (mode=${config.mitmMode}, profile=${config.profile}, relay=${config.relayTransport})`);
       if (config.panelKey) {
         log("Secret Web Panel enabled at /<PANEL_KEY> (hidden behind decoy for unauthenticated requests).");
       }
-      if (!config.tlsCert) {
+      if (proto === "http") {
         log("HTTP mode active — place Caddy or Nginx with valid HTTPS TLS on :443 in front of this listener.");
       }
     });

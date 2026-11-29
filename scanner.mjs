@@ -499,7 +499,7 @@ export function startCleanIpScan(cfg, options, verifyIp, { loadRanges } = {}) {
         let verification = null;
         try {
           const result = await abortable(verifyIp(row.address, signal), signal);
-          if (result === "https" || result === "websocket") verification = result;
+          if (["https", "websocket", "h2-mux", "http-relay", "bootstrap"].includes(result)) verification = result;
         } catch (_) {}
         if (signal.aborted) return;
         const ok = verification !== null;

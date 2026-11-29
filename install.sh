@@ -49,7 +49,7 @@ if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]:-}" ]]; then
 fi
 
 install -d -m 755 "${APP_DIR}" /etc/tunnelgosha
-RELAY_MODULES=(server.mjs outbound.mjs scanner.mjs scanner-panel.mjs)
+RELAY_MODULES=(server.mjs outbound.mjs relay.mjs relay-websocket.mjs local-ca.mjs scanner.mjs scanner-panel.mjs)
 
 if [[ -n "${SCRIPT_DIR}" && -f "${SCRIPT_DIR}/server.mjs" ]]; then
   for module in "${RELAY_MODULES[@]}"; do
@@ -489,12 +489,11 @@ systemctl restart caddy
 echo ""
 echo "[*] Running local TunnelGosha health check..."
 HEALTH_OK=0
-HEALTH_BODY=""
 for _ in $(seq 1 16); do
   if ! systemctl is-active --quiet tunnelgosha; then
     break
   fi
-  if HEALTH_BODY="$(printf 'X-TunnelGosha-Auth: %s\n' "${RELAY_KEY}" | curl -fsS -H @- http://127.0.0.1:8080/_tg_relay_ping 2>/dev/null)"; then
+  if printf 'X-TunnelGosha-Auth: %s\n' "${RELAY_KEY}" | curl -fsS -o /dev/null -H @- http://127.0.0.1:8080/_tg_relay_ping 2>/dev/null; then
     HEALTH_OK=1
     break
   fi
@@ -502,20 +501,14 @@ for _ in $(seq 1 16); do
 done
 
 if [[ "${HEALTH_OK}" -eq 1 ]]; then
-  echo "[ok] ${HEALTH_BODY}"
+  echo "[ok] Authenticated relay health check passed."
   echo ""
   echo "================================================"
   echo "  TunnelGosha v1.2.0 is UP and running!"
   echo "================================================"
   echo "Run 'sudo tunnelgosha link' to display your private Telegram and Web Panel links."
   echo ""
-  V4_OUT="$(curl -4 -sS --max-time 4 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | awk -F= '/^ip=/{print $2}' || true)"
-  V6_OUT="$(curl -6 -sS --max-time 4 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | awk -F= '/^ip=/{print $2}' || true)"
-  if [[ -n "${V4_OUT}" || -n "${V6_OUT}" ]]; then
-    echo "Server Outbound IPs (for optional RELAY_IP pinning in ProxyGosha):"
-    echo "  IPv4: ${V4_OUT:-none}  |  IPv6: ${V6_OUT:-none}  (active UPSTREAM_FAMILY=${UPSTREAM_FAMILY})"
-    echo ""
-  fi
+  echo "For optional RELAY_IP pinning, run 'sudo tunnelgosha ips' in a private terminal."
   echo "Tip: Type  tunnelgosha  anytime in SSH to open the interactive control menu & 5-Stage Doctor!"
 else
   echo ""

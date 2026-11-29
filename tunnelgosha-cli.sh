@@ -491,6 +491,12 @@ if [[ $# -gt 0 ]]; then
     link|links) show_links_and_panel; exit 0 ;;
     panel) show_links_and_panel; exit 0 ;;
     doctor) ENV_FILE="${ENV_PATH}" "${NODE_BIN}" "${SERVER_JS}" --doctor; exit $? ;;
+    ca)
+      case "${2:-}" in
+        init|print) ENV_FILE="${ENV_PATH}" "${NODE_BIN}" "${SERVER_JS}" --local-mitm "--ca-${2}"; exit $? ;;
+        *) echo "Usage: tunnelgosha ca init | print"; exit 1 ;;
+      esac
+      ;;
     auto-dpi) shift; auto_dpi "$@"; exit $? ;;
     dns) require_root dns; change_dns; exit $? ;;
     fragment) require_root fragment; change_fragmentation; exit $? ;;
@@ -504,7 +510,7 @@ if [[ $# -gt 0 ]]; then
     logs) journalctl -u tunnelgosha -n 40 --no-pager; exit 0 ;;
     status) systemctl status tunnelgosha caddy --no-pager; exit 0 ;;
     *)
-      echo "Usage: tunnelgosha [link|panel|doctor|ips|profile|family|bbr|restart|logs|status]"
+      echo "Usage: tunnelgosha [link|panel|doctor|ca|ips|profile|family|bbr|restart|logs|status]"
       echo "Outbound settings: tunnelgosha dns | fragment | proxy | auto-dpi [--apply] | byedpi [install|remove|status]"
       exit 1
       ;;
