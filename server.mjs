@@ -34,7 +34,7 @@ import { createRelayCarrier, HOP_HTTP_UP_LIMIT, hopRoute, loadRelayConfig, MAX_R
 import { acceptRelayWebSocket, validateRelayWebSocket } from "./relay-websocket.mjs";
 import { initLocalCa, readLocalCa, readLocalTls } from "./local-ca.mjs";
 import { canScanCloudflare, parseCleanScanOptions, parseScanOptions, scanSelection, startCleanIpScan, startIpScan } from "./scanner.mjs";
-import { renderScannerPanel, SCANNER_CSS } from "./scanner-panel.mjs";
+import { renderScannerPanel, SCANNER_CSS, scannerParams } from "./scanner-panel.mjs";
 
 export const VERSION = "1.2.0";
 const MAX_BODY_BYTES = 16 * 1024 * 1024 + 65536; // Matches ProxyGosha REQUEST_LIMIT + headroom
@@ -978,64 +978,155 @@ function bi(en, fa) {
   return `<span class="en">${en}</span><span class="fa">${fa}</span>`;
 }
 
-function renderAntiDpiFields(cfg, lang) {
+const PANEL_WORKSPACE_CSS = `
+.panel-shell{max-width:1200px;margin-inline:auto}
+.panel-mast{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.65rem;margin-block-end:1.1rem;padding:.65rem .2rem}
+.panel-brand{display:flex;align-items:center;gap:.65rem;font-weight:800;letter-spacing:.01em}
+.panel-brand-mark{display:grid;place-items:center;inline-size:2.25rem;block-size:2.25rem;border-radius:12px;color:#eee9ff;background:#261f50;border:1px solid #6b5da7;font-size:.76rem}
+.panel-workspace{display:grid;grid-template-columns:13.4rem minmax(0,1fr);align-items:start;gap:clamp(.85rem,2.5vw,1.65rem)}
+.panel-rail{position:sticky;inset-block-start:.75rem;z-index:3;min-inline-size:0;margin:0;padding:.75rem;max-block-size:calc(100dvh - 1.5rem);overflow:auto;background:linear-gradient(145deg,rgba(31,34,67,.93),rgba(11,21,42,.95))}
+.panel-rail nav{display:grid;gap:.25rem;min-inline-size:0}
+.panel-rail-title{margin:.2rem .5rem .42rem;color:#bdb1ee;font-size:.75rem;font-weight:750}
+.panel-rail hr{border:0;border-block-start:1px solid rgba(148,163,184,.22);margin:.65rem .3rem}
+.panel-page-link{display:flex;align-items:center;gap:.55rem;min-block-size:43px;padding:.35rem .55rem;border:1px solid transparent;border-radius:10px;color:#dce6fc;font-size:.86rem;font-weight:650;text-decoration:none;line-height:1.4}
+.panel-page-link bdi{display:grid;place-items:center;min-inline-size:1.55rem;block-size:1.55rem;color:#cbbaff;border-radius:7px;background:rgba(167,139,250,.12);font-size:.68rem;font-weight:750}
+.panel-page-link:hover,.panel-page-link[aria-current=page]{color:#fff;border-color:rgba(196,181,253,.42);background:linear-gradient(125deg,rgba(139,92,246,.23),rgba(56,189,248,.12));text-decoration:none}
+.panel-view{max-width:none;inline-size:100%;min-inline-size:0;margin:0}
+.panel-page{margin:0;padding:clamp(1rem,3vw,1.65rem);border-radius:22px;background:radial-gradient(ellipse at 0 0,rgba(139,92,246,.16),transparent 60%),rgba(13,23,44,.92)}
+.panel-page>header{margin-block-end:1rem;padding-block-end:.78rem;border-block-end:1px solid rgba(148,163,184,.22)}
+.panel-page>header p{margin:.26rem 0 0}
+.panel-page h1{margin:.15rem 0;font-size:clamp(1.4rem,3vw,2rem);line-height:1.3}
+.panel-page-kicker{color:#cec2ff;font-size:.76rem;font-weight:750}
+.panel-page .fgrid,.panel-page .ffield{min-inline-size:0}
+.panel-page .fgrid textarea{inline-size:100%;resize:vertical;padding:.58rem .7rem;border:1px solid rgba(148,163,184,.3);border-radius:10px;background:#10192f;color:#e6eefb;font:inherit;font-family:ui-monospace,Consolas,monospace}
+.panel-page :is(input,select,textarea):disabled{opacity:.55;cursor:not-allowed}
+.panel-choices{display:flex;flex-wrap:wrap;gap:.45rem;margin:.45rem 0 .9rem}
+.panel-choices .navbtn{min-block-size:44px;text-align:center}
+.panel-choices .navbtn[aria-current=true]{border-color:#9986e9;color:#f6f0ff;background:rgba(139,92,246,.27)}
+.panel-feedback{margin:0 0 1rem}
+.panel-page-actions{display:flex;flex-wrap:wrap;align-items:center;gap:.6rem;margin-block-start:.8rem}
+.panel-page-actions .btn{margin:0;min-block-size:44px}
+.panel-page-actions .navbtn,.panel-language .navbtn{min-block-size:44px}
+.panel-mobile-menu{display:none}
+.panel-shell:dir(rtl){font-family:Tahoma,system-ui,sans-serif}
+@media(max-width:45rem){.panel-workspace{grid-template-columns:minmax(0,1fr);gap:.8rem}.panel-rail .panel-desktop-menu{display:none}.panel-mobile-menu{display:block}.panel-mobile-menu summary{padding:.32rem .25rem;min-block-size:38px;cursor:pointer;font-weight:750}.panel-mobile-menu[open] summary{margin-block-end:.5rem}.panel-mobile-menu .panel-links{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.35rem}.panel-mobile-menu .panel-rail-title{margin:.35rem .4rem}.panel-rail{inset-block-start:.35rem;max-block-size:80svh}.panel-page .fgrid{grid-template-columns:minmax(0,1fr)}}
+`;
+
+const PANEL_PAGES = {
+  overview: { name: ["Overview", "نمای کلی"] },
+  network: { name: ["Network", "شبکه"], hint: ["Connection profile, IP version, and buffer.", "پروفایل اتصال، نسخهٔ آی‌پی و اندازهٔ بافر."],
+    fields: ["TUNNEL_PROFILE", "UPSTREAM_FAMILY", "TCP_BUFFER_KB"] },
+  clean: { name: ["Clean IP", "آی‌پی تمیز"], hint: ["Choose one address or keep a list of working addresses.", "یک آی‌پی ثابت انتخاب کنید یا فهرستی از آی‌پی‌های سالم داشته باشید."],
+    fields: ["UPSTREAM_IP", "UPSTREAM_IPS", "UPSTREAM_DNS_MODE", "UPSTREAM_FAMILY"] },
+  dns: { name: ["DNS settings", "تنظیمات DNS"], hint: ["Choose a DNS service or use an encrypted preset.", "سرویس DNS خود را انتخاب کنید یا از گزینه‌های رمزگذاری‌شدهٔ آماده استفاده کنید."],
+    fields: ["UPSTREAM_DNS_MODE", "UPSTREAM_DNS", "UPSTREAM_DOH", "UPSTREAM_DOH_IP", "UPSTREAM_IP", "UPSTREAM_FAMILY"] },
+  fragment: { name: ["TLS fragmentation", "فرگمنت TLS"], hint: ["Control how the first TLS message is split. Certificate verification stays on.", "شیوهٔ تقسیم پیام آغازین TLS را مشخص کنید. بررسی گواهی اتصال روشن می‌ماند."],
+    fields: ["TLS_FRAGMENT_MODE", "TLS_FRAGMENT_LEN", "TLS_FRAGMENT_DELAY_MS"] },
+  relay: { name: ["Relay", "رله"], hint: ["Choose how the relay connects to ProxyGosha.", "روش اتصال رله به ProxyGosha را انتخاب کنید."],
+    fields: ["RELAY_TRANSPORT", "RELAY_HOP_URL", "RELAY_HOP_IP", "RELAY_HOP_IPS", "HOP_FULL_PROXY"] },
+  outbound: { name: ["Outbound connection", "مسیر خروجی"], hint: ["Connect directly, through a proxy, or through Reality.", "اتصال مستقیم، پروکسی یا Reality را مدیریت کنید."],
+    fields: ["OUTBOUND_MODE", "UPSTREAM_PROXY", "UPSTREAM_REALITY_URL", "UPSTREAM_REALITY_CLEAN_IP"] }
+};
+
+const DOH_PRESETS = {
+  cloudflare: { label: "Cloudflare", url: "https://cloudflare-dns.com/dns-query", ip: "1.1.1.1" },
+  google: { label: "Google Public DNS", url: "https://dns.google/dns-query", ip: "8.8.8.8" },
+  adguard: { label: "AdGuard Unfiltered", labelFa: "AdGuard بدون فیلتر", url: "https://unfiltered.adguard-dns.com/dns-query", ip: "" }
+};
+
+function panelParams(section, lang, flags = {}) {
+  const query = new URLSearchParams();
+  if (section !== "overview") query.set("section", section);
+  for (const [key, value] of Object.entries(flags)) query.set(key, value);
+  if (lang === "fa") query.set("lang", "fa");
+  return query;
+}
+
+function fragmentControls(mode) {
+  return { length: mode !== "off", delay: mode === "tcp" || mode === "both" };
+}
+
+function renderSettingsFields(cfg, section, lang, { fragment, preset, cleanIpField }) {
   const fa = lang === "fa";
-  const values = { ...outboundEnv(cfg), ...relayEnv(cfg) };
+  const t = (en, persian) => fa ? persian : en;
+  const values = { ...outboundEnv(cfg), ...relayEnv(cfg), TUNNEL_PROFILE: cfg.profile, UPSTREAM_FAMILY: cfg.upstreamFamily, TCP_BUFFER_KB: cfg.tcpBufferOverrideKb || "" };
+  const href = (flags) => `?${escapeHtml(panelParams(section, lang, flags))}`;
   const field = (key, title, control) => {
     const name = key.toLowerCase();
     const id = `p-${name}-${lang}`;
-    return `<div class="ffield"><label for="${id}">${title} (${key})</label>${control(id, name)}</div>`;
+    return `<div class="ffield"><label for="${id}">${title}</label>${control(id, name)}</div>`;
   };
-  const select = (key, title, modes, labels) => field(key, title, (id, name) => {
-    const selHtml = `<select id="${id}" name="${name}">${modes.map((mode, i) => `<option value="${mode}"${values[key] === mode ? " selected" : ""}>${labels[i]}</option>`).join("")}</select>`;
-    if (key === "UPSTREAM_DNS_MODE") {
-      return `<div class="ffield-inline">${selHtml}<a class="scan-launch" href="?scanner=1${fa ? "&amp;lang=fa" : ""}" aria-haspopup="dialog">IP Scanner</a></div>`;
+  const select = (key, title, choices, labels) => field(key, title, (id, name) =>
+    `<select id="${id}" name="${name}">${choices.map((mode, i) => `<option value="${mode}"${values[key] === mode ? " selected" : ""}>${labels[i]}</option>`).join("")}</select>`);
+  const text = (key, title, placeholder, limit, disabled = false) => field(key, title, (id, name) =>
+    `<input type="text" spellcheck="false" id="${id}" name="${name}" value="${escapeHtml(values[key])}" placeholder="${placeholder}" maxlength="${limit}" dir="ltr"${disabled ? " disabled" : ""}>`);
+  const secret = (key, title, placeholder, limit, disabled = false) => field(key, title, (id, name) =>
+    `<input type="password" id="${id}" name="${name}" placeholder="${placeholder}" autocomplete="new-password" maxlength="${limit}" dir="ltr"${disabled ? " disabled" : ""}>`);
+  const clear = (name, label) => `<div class="ffield ffield-chk"><label class="chk-inline"><input type="checkbox" name="clear_${name}" value="1"><span>${label}</span></label></div>`;
+  const grid = (...fields) => `<div class="fgrid">${fields.join("")}</div>`;
+  const note = (text) => `<p class="muted">${text}</p>`;
+  const privateHint = t("Leave a saved private address blank to keep it.", "برای نگه داشتن نشانی خصوصی ذخیره‌شده، فیلد را خالی بگذارید.");
+
+  switch (section) {
+    case "network":
+      return grid(
+        select("TUNNEL_PROFILE", t("Connection profile", "پروفایل اتصال"), ["video", "balanced", "mobile"],
+          t(["Video and downloads", "Balanced", "Mobile and unstable links"], ["ویدیو و دانلود", "متعادل", "موبایل و اتصال ناپایدار"])),
+        select("UPSTREAM_FAMILY", t("IP version", "نسخهٔ آی‌پی"), ["4", "auto", "6"], t(["IPv4 only", "Automatic", "IPv6 only"], ["فقط IPv4", "خودکار", "فقط IPv6"])),
+        text("TCP_BUFFER_KB", t("Buffer size (KB, optional)", "اندازهٔ بافر (کیلوبایت، اختیاری)"), t("From the profile", "طبق پروفایل"), 4));
+    case "clean":
+      return `${grid(cleanIpField(lang), field("UPSTREAM_IPS", t("Clean IP list (up to 32)", "فهرست آی‌پی تمیز (حداکثر ۳۲)"), (id, name) =>
+        `<textarea id="${id}" name="${name}" rows="3" maxlength="1536" dir="ltr" spellcheck="false" placeholder="104.16.132.229,104.16.133.229">${escapeHtml(values.UPSTREAM_IPS)}</textarea>`))}
+        ${note(t("One address takes priority. Use commas between addresses. “Save and use list” clears the single address and selects the list.", "آی‌پی تکی در اولویت است. نشانی‌ها را با ویرگول جدا کنید. «ذخیره و استفاده از فهرست» آی‌پی تکی را پاک می‌کند و فهرست را فعال می‌کند."))}`;
+    case "dns": {
+      const active = DOH_PRESETS[preset];
+      const hiddenDoh = !active && !!cfg.upstreamDoh?.search;
+      if (active) Object.assign(values, { UPSTREAM_DNS_MODE: "doh", UPSTREAM_DOH: active.url, UPSTREAM_DOH_IP: active.ip });
+      else if (hiddenDoh) values.UPSTREAM_DOH = "";
+      return `<div class="panel-page-kicker">${t("Ready-to-use secure DNS", "گزینه‌های آمادهٔ DNS امن")}</div>
+        <div class="panel-choices">${Object.entries(DOH_PRESETS).map(([key, item]) =>
+          `<a class="navbtn" href="${href({ preset: key })}"${key === preset ? ' aria-current="true"' : ""}>${fa ? item.labelFa || item.label : item.label}</a>`).join("")}</div>
+        ${note(t("Try a preset from the network where TunnelGosha runs. Availability depends on your provider. Selecting a preset does not save it.", "گزینهٔ آماده را از همان شبکه‌ای امتحان کنید که تونل‌گوشا در آن اجرا می‌شود؛ دسترسی به سرویس به شبکه بستگی دارد. انتخاب گزینه به معنی ذخیره نیست."))}
+        ${grid(select("UPSTREAM_DNS_MODE", t("Address selection", "روش انتخاب نشانی"), values.UPSTREAM_DNS_MODE === "pool" ? DNS_MODES : DNS_MODES.filter((mode) => mode !== "pool"),
+          t(["System DNS", "Custom DNS", "Secure DNS (DoH)", "Clean IP list"], ["DNS سیستم", "DNS سفارشی", "DNS امن (DoH)", "فهرست آی‌پی تمیز"])),
+          text("UPSTREAM_DNS", t("Custom DNS addresses (up to 8)", "نشانی‌های DNS سفارشی (حداکثر ۸)"), "178.22.122.100,185.51.200.2", 512),
+          text("UPSTREAM_DOH", t("Secure DNS URL", "نشانی DNS امن"), "https://dns.google/dns-query", 2048),
+          text("UPSTREAM_DOH_IP", t("Secure DNS IP (optional)", "آی‌پی DNS امن (اختیاری)"), "1.1.1.1", 47),
+          hiddenDoh ? clear("upstream_doh", t("Remove saved secure DNS URL", "حذف نشانی ذخیره‌شدهٔ DNS امن")) : "")}
+        ${hiddenDoh ? note(privateHint) : ""}
+        ${cfg.upstreamIp ? note(t("A single Clean IP takes priority over DNS.", "اگر آی‌پی تمیز تکی تنظیم شده باشد، بر DNS اولویت دارد.")) : ""}`;
     }
-    return selHtml;
-  });
-  const text = (key, title, placeholder, limit, value = values[key]) => field(key, title, (id, name) =>
-    `<input type="text" spellcheck="false" id="${id}" name="${name}" value="${escapeHtml(value)}" placeholder="${placeholder}" maxlength="${limit}" dir="ltr">`);
-  const hiddenDoh = !!cfg.upstreamDoh?.search;
-  const transportLabels = fa ? ["وب‌سوکت", "خودکار", "چندجریانی HTTP/2", "رلهٔ HTTP/1.1", "واسط رمزنگاری‌شده"]
-    : ["WebSocket", "Auto", "HTTP/2 multiplexing", "HTTP/1.1 relay", "Encrypted hop"];
-  return `<div class="gsec gsec-sub">${fa ? "حامل بالادست" : "Upstream Transport"}</div>
-<div class="fgrid">
-  ${select("RELAY_TRANSPORT", fa ? "روش اتصال رله" : "Relay transport", RELAY_TRANSPORTS, transportLabels)}
-  ${field("RELAY_HOP_URL", fa ? "نشانی HTTPS واسط" : "HTTPS hop endpoint", (id, name) =>
-    `<input type="password" id="${id}" name="${name}" autocomplete="new-password" maxlength="2048" dir="ltr" placeholder="https://relay.example/path">`)}
-  <div class="ffield ffield-chk"><label class="chk-inline"><input type="checkbox" name="clear_relay_hop_url" value="1"><span>${fa ? "حذف واسط HTTPS" : "Remove HTTPS hop"}</span></label></div>
-  ${select("HOP_FULL_PROXY", fa ? "مسیر آغاز نشست" : "Hop bootstrap", ["true", "false"], fa ? ["از طریق واسط", "مستقیم (سازگاری)"] : ["Via hop", "Direct (legacy compatibility)"])}
-  ${text("RELAY_HOP_IP", fa ? "آی‌پی ثابت واسط" : "Hop IP pin", "", 47)}
-  ${text("RELAY_HOP_IPS", fa ? "فهرست آی‌پی واسط" : "Hop IP pool", "", 1536)}
-</div>
-<p class="muted">${cfg.relayHopUrl ? (fa ? "واسط تنظیم شده است؛ برای حفظ آن فیلد را خالی بگذارید." : "Hop configured; leave the field blank to keep it.") : (fa ? "واسط تنظیم نشده است." : "No hop configured.")}
-  ${fa ? "حامل‌های HTTP به PROXY_DO نیاز دارند؛ وب‌سوکت بدون آن کار می‌کند." : "HTTP carriers require PROXY_DO. WebSocket works without it."}</p>
-<div class="gsec gsec-sub">${fa ? "تنظیمات ضد DPI و DNS" : "Anti-DPI &amp; DNS Settings"}</div>
-<div class="fgrid">
-  ${select("TLS_FRAGMENT_MODE", fa ? "تقسیم ClientHello" : "ClientHello fragmentation", TLS_FRAGMENT_MODES,
-    fa ? ["خاموش", "نوشتن قطعه‌ای TCP", "تقسیم رکورد TLS", "هر دو"] : ["Off", "TCP writes", "TLS records", "Both"])}
-  ${text("TLS_FRAGMENT_LEN", fa ? "اندازه قطعه (بایت)" : "Fragment length (bytes)", "4-12", 7)}
-  ${text("TLS_FRAGMENT_DELAY_MS", fa ? "فاصله ارسال TCP (میلی‌ثانیه)" : "Delay between TCP writes (ms)", "2-8", 7)}
-  ${select("UPSTREAM_DNS_MODE", fa ? "روش DNS بالادست" : "Upstream DNS mode", DNS_MODES,
-    fa ? ["سیستم", "سفارشی / SmartDNS", "DNS روی HTTPS", "مجموعه آی‌پی تمیز"] : ["System", "Custom / SmartDNS", "DNS over HTTPS", "Clean IP pool"])}
-  ${text("UPSTREAM_DNS", fa ? "سرورهای DNS سفارشی" : "Custom DNS servers", "178.22.122.100,185.51.200.2", 512)}
-  ${text("UPSTREAM_DOH", fa ? "آدرس DoH" : "DoH endpoint", "https://dns.google/resolve", 2048, hiddenDoh ? "" : values.UPSTREAM_DOH)}
-  ${text("UPSTREAM_DOH_IP", fa ? "آی‌پی ثابت DoH (اختیاری)" : "DoH endpoint IP (optional)", "1.1.1.1", 47)}
-  ${text("UPSTREAM_IPS", fa ? "فهرست آی‌پی تمیز (حداکثر ۳۲)" : "Clean IP list (up to 32)", "104.16.132.229,104.16.133.229", 1536)}
-  ${select("OUTBOUND_MODE", fa ? "مسیر خروجی" : "Outbound route", OUTBOUND_MODES, fa ? ["خودکار", "مستقیم", "پروکسی", "Reality"] : ["Auto (saved proxy/Reality)", "Direct", "Proxy", "Reality"])}
-  ${field("UPSTREAM_PROXY", fa ? "پروکسی خروجی" : "Outbound proxy", (id, name) =>
-    `<input type="password" id="${id}" name="${name}" placeholder="socks5h://127.0.0.1:1080" autocomplete="new-password" maxlength="2048" dir="ltr">`)}
-  <div class="ffield ffield-chk"><label class="chk-card"><input type="checkbox" name="clear_upstream_proxy" value="1"><span class="chk-copy"><span class="chk-title">${fa ? "حذف پروکسی خروجی" : "Remove outbound proxy"}</span><span class="chk-sub">${cfg.upstreamProxy ? (fa ? "برای حفظ پروکسی فیلد کنار را خالی بگذارید." : "Proxy configured. Leave the field blank to keep it.") : (fa ? "پروکسی تنظیم نشده است." : "No proxy configured.")}</span></span></label></div>
-  ${field("UPSTREAM_REALITY_URL", fa ? "پیوند خصوصی Reality" : "Private Reality link", (id, name) =>
-    `<input type="password" id="${id}" name="${name}" placeholder="vless://..." autocomplete="new-password" maxlength="4096" dir="ltr"${cfg.xraySocksPort ? " disabled" : ""}>`)}
-  ${cfg.xraySocksPort ? "" : text("UPSTREAM_REALITY_CLEAN_IP", fa ? "آی‌پی ثابت سرور Reality" : "Reality server IP pin", "", 47)}
-  <div class="ffield ffield-chk"><label class="chk-inline"><input type="checkbox" name="clear_upstream_reality_url" value="1"${cfg.xraySocksPort ? " disabled" : ""}><span>${fa ? "حذف پیوند Reality" : "Remove Reality link"}</span></label></div>
-</div>
-<p class="muted">${cfg.xraySocksPort ? (fa ? "برای تغییر پیوند سرویس Xray از CLI استفاده کنید." : "Use the CLI to rotate a systemd-managed Reality link.") :
-    cfg.upstreamReality ? (fa ? "پیوند Reality ذخیره شده است؛ برای حفظ آن فیلد را خالی بگذارید." : "Reality link saved; leave the input blank to keep it.") :
-      (fa ? "برای Reality باید XRAY_BIN را در فایل .env تنظیم کنید." : "Reality needs an operator-verified XRAY_BIN set in .env.")}</p>
-<p class="muted" style="margin:6px 0 4px">${fa ? "آی‌پی ثابت UPSTREAM_IP بر روش DNS اولویت دارد. بررسی گواهی TLS همیشه فعال است." : "A pinned UPSTREAM_IP takes precedence over DNS mode. TLS certificate verification stays on."}</p>
-${hiddenDoh ? `<p class="muted" style="margin:4px 0">${fa ? "آدرس DoH حاوی پارامتر خصوصی است؛ برای حفظ آن فیلد را خالی بگذارید." : "The DoH URL has private query parameters. Leave that field blank to keep it."} <label class="chk-inline"><input type="checkbox" name="clear_upstream_doh" value="1"><span>${fa ? "حذف آدرس DoH" : "Remove DoH endpoint"}</span></label></p>` : ""}`;
+    case "fragment": {
+      const mode = fragment || cfg.tlsFragmentMode;
+      const flags = fragmentControls(mode);
+      const labels = t(["Off", "TCP writes", "TLS records", "Both"], ["خاموش", "ارسال قطعه‌ای TCP", "رکوردهای TLS", "هر دو"]);
+      return `<div class="panel-page-kicker">${t("ClientHello fragmentation", "فرگمنت ClientHello")}</div>
+        <div class="panel-choices" role="group" aria-label="${t("Fragmentation mode", "حالت فرگمنت")}">${TLS_FRAGMENT_MODES.map((choice, i) =>
+          `<a class="navbtn" href="${href({ fragment: choice })}"${choice === mode ? ' aria-current="true"' : ""}>${labels[i]}</a>`).join("")}</div>
+        <input type="hidden" name="tls_fragment_mode" value="${mode}">
+        ${grid(text("TLS_FRAGMENT_LEN", t("Fragment length (bytes)", "طول هر قطعه (بایت)"), "4-12", 7, !flags.length),
+          text("TLS_FRAGMENT_DELAY_MS", t("Send delay (ms)", "فاصلهٔ ارسال (میلی‌ثانیه)"), "2-8", 7, !flags.delay))}
+        ${note(flags.length ? t("Send delay is used only with TCP writes. Save to apply the selected mode.", "فاصلهٔ ارسال فقط در حالت ارسال قطعه‌ای TCP کاربرد دارد. برای اعمال حالت انتخاب‌شده، ذخیره کنید.") :
+          t("Length and delay are inactive while fragmentation is off. Their saved values are kept.", "با خاموش بودن فرگمنت، طول و تأخیر غیرفعال‌اند و مقدار ذخیره‌شده‌شان حفظ می‌شود."))}`;
+    }
+    case "relay":
+      return `${grid(select("RELAY_TRANSPORT", t("Relay method", "روش رله"), RELAY_TRANSPORTS,
+        t(["WebSocket", "Automatic", "HTTP/2", "HTTPS relay", "Encrypted hop"], ["وب‌سوکت", "خودکار", "HTTP/2", "رلهٔ HTTPS", "واسط رمزگذاری‌شده"])),
+      secret("RELAY_HOP_URL", t("HTTPS hop address", "نشانی HTTPS واسط"), "https://relay.example/path", 2048),
+      select("HOP_FULL_PROXY", t("Start sessions", "آغاز نشست"), ["true", "false"], t(["Via hop", "Direct for compatibility"], ["از طریق واسط", "مستقیم برای سازگاری"])),
+      text("RELAY_HOP_IP", t("Single hop IP", "آی‌پی ثابت واسط"), "", 47),
+      text("RELAY_HOP_IPS", t("Hop address list", "فهرست آی‌پی واسط"), "", 1536),
+      clear("relay_hop_url", t("Remove saved hop address", "حذف نشانی ذخیره‌شدهٔ واسط")))}
+      ${note(`${cfg.relayHopUrl ? `${privateHint} ` : ""}${t("WebSocket works without a Durable Object; HTTP relay methods require one.", "وب‌سوکت بدون Durable Object کار می‌کند؛ روش‌های HTTP به آن نیاز دارند.")}`)}`;
+    case "outbound":
+      return `${grid(select("OUTBOUND_MODE", t("Connection type", "نوع اتصال"), OUTBOUND_MODES, t(["Automatic", "Direct", "Proxy", "Reality"], ["خودکار", "مستقیم", "پروکسی", "Reality"])),
+        secret("UPSTREAM_PROXY", t("Private proxy address", "نشانی خصوصی پروکسی"), "socks5h://127.0.0.1:1080", 2048),
+        clear("upstream_proxy", t("Remove saved proxy", "حذف پروکسی ذخیره‌شده")),
+        secret("UPSTREAM_REALITY_URL", t("Private Reality link", "پیوند خصوصی Reality"), "vless://...", 4096, !!cfg.xraySocksPort),
+        cfg.xraySocksPort ? "" : text("UPSTREAM_REALITY_CLEAN_IP", t("Reality server IP", "آی‌پی ثابت سرور Reality"), "", 47),
+        cfg.xraySocksPort ? "" : clear("upstream_reality_url", t("Remove saved Reality link", "حذف پیوند ذخیره‌شدهٔ Reality")))}
+        ${note(cfg.xraySocksPort ? t("Use the CLI to change a system-managed Reality link.", "برای تغییر پیوند Reality مدیریت‌شده، از خط فرمان استفاده کنید.") : privateHint)}`;
+  }
 }
 
 function renderDpiReport(report, csrf) {
@@ -1054,114 +1145,93 @@ function renderDpiReport(report, csrf) {
 </div>`;
 }
 
-function renderPanelHtml(cfg, stats, startedAt, lang, savedState, doctorResult, dpiResult, { scanner, formCfg = cfg } = {}) {
+function renderPanelHtml(cfg, stats, startedAt, lang, savedState, doctorResult, dpiResult, {
+  section = "overview", scanner, formCfg = cfg, scanBack, review, fragment, preset
+} = {}) {
   const fa = lang === "fa";
   const csrf = issuePanelCsrf(cfg);
-  const sel = (a, b) => (a === b ? " selected" : "");
-  const route = cfg.relayTransport === "hop" ? hopRoute(cfg) : cfg;
-  const resolution = route.upstreamIp ? "Pinned IP" : { system: "System DNS", custom: "Custom DNS", doh: "DoH", pool: "Clean IP pool" }[route.upstreamDnsMode];
-  const mode = activeOutboundMode(cfg);
-  const wire = mode === "reality" ? "Reality" : mode === "proxy" ? cfg.upstreamProxy.scheme.toUpperCase() : "Direct";
-  const pathLabels = [resolution, wire, ...(cfg.tlsFragmentMode === "off" ? [] : [`TLS: ${cfg.tlsFragmentMode}`]), cfg.relayTransport.toUpperCase()];
+  const t = (en, persian) => fa ? persian : en;
+  const href = (page, flags, locale = lang) => `?${escapeHtml(panelParams(page, locale, flags))}`;
+  const pageHead = `<!doctype html><html lang="${lang}" dir="${fa ? "rtl" : "ltr"}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${t("TunnelGosha Control Panel", "پنل مدیریت TunnelGosha")}</title><style>${PANEL_CSS}${SCANNER_CSS}${PANEL_WORKSPACE_CSS}</style></head>`;
+  if (scanner) return `${pageHead}<body>${renderScannerPanel({ ...scanner, lang, csrf })}</body></html>`;
 
   let banner = "";
   if (savedState === "ok") {
-    banner = `<div class="gcard gcard-ok"><b>${bi("Settings applied live &amp; saved", "تنظیمات به‌صورت زنده اعمال و ذخیره شد")}</b> — ${bi(
+    banner = `<div class="gcard gcard-ok panel-feedback" role="status"><b>${bi("Settings applied live &amp; saved", "تنظیمات به‌صورت زنده اعمال و ذخیره شد")}</b> — ${bi(
       "New profile and upstream parameters are active immediately without disconnecting existing sessions.",
       "پروفایل و تنظیمات جدید همین لحظه بدون قطع نشست‌های فعال اعمال شدند."
     )}</div>`;
   } else if (savedState === "ok_mem") {
-    banner = `<div class="gcard gcard-warn"><b>${bi("Applied live in RAM (env file read-only)", "به‌صورت زنده اعمال شد (فایل .env قابل نوشتن نبود)")}</b> — ${bi(
+    banner = `<div class="gcard gcard-warn panel-feedback" role="status"><b>${bi("Applied live in RAM (env file read-only)", "به‌صورت زنده اعمال شد (فایل .env قابل نوشتن نبود)")}</b> — ${bi(
       "Active immediately until restart. Check /etc/tunnelgosha/.env permissions if you want persistence across restarts.",
       "تا زمان ری‌استارت بعدی فعال است؛ برای ذخیره دائمی دسترسی فایل .env را بررسی کنید."
     )}</div>`;
   } else if (savedState === "csrf" || savedState === "invalid") {
-    banner = `<div class="gcard gcard-warn">${bi(
+    banner = `<div class="gcard gcard-warn panel-feedback" role="status">${bi(
       "Invalid form input or expired CSRF token. Reload and try again.",
       "ورودی نامعتبر یا توکن فرم منقضی شده است. صفحه را رفرش کنید و دوباره امتحان کنید."
     )}</div>`;
   }
 
-  const headerNav = `<a class="navbtn navbtn-pri en" href="?doctor=1">&#129658; Run 5-Stage Doctor</a>`
-    + `<a class="navbtn navbtn-pri fa" href="?doctor=1&amp;lang=fa">&#129658; اجرای عیب‌یاب ۵ مرحله‌ای</a>`
-    + `<a class="navbtn navbtn-pri en" href="?autodpi=1">Run Auto-DPI</a>`
-    + `<a class="navbtn navbtn-pri fa" href="?autodpi=1&amp;lang=fa">آزمون ضد DPI</a>`
-    + `<a class="navbtn en" href="?">&#8635; Refresh</a>`
-    + `<a class="navbtn fa" href="?lang=fa">&#8635; به‌روزرسانی</a>`
-    + `<a class="navbtn en" href="/" target="_blank" rel="noopener">&#127760; Decoy Site</a>`
-    + `<a class="navbtn fa" href="/" target="_blank" rel="noopener">&#127760; سایت پوششی</a>`;
+  const cleanIpField = (locale) => {
+    const persian = locale === "fa";
+    const id = `p-ip-${locale}`;
+    const draft = scanBack && locale === lang;
+    const action = draft ? scanBack : `?${scannerParams({ tab: "clean", lang: locale })}`;
+    return `<div class="ffield clean-ip${draft ? " is-draft" : ""}">
+      <div class="clean-ip-label"><label for="${id}">${persian ? "آی‌پی تمیز" : "Clean IP"}</label>${draft ? `<span>${persian ? "در انتظار ذخیره" : "Unsaved"}</span>` : ""}</div>
+      <div class="clean-ip-row">
+        <input type="text" id="${id}" name="upstream_ip" dir="ltr" spellcheck="false" autocomplete="off" value="${escapeHtml(formCfg.upstreamIp)}"
+          placeholder="${persian ? "خالی بگذارید تا خودکار انتخاب شود" : "Leave blank for automatic selection"}"${draft ? ` autofocus aria-describedby="${id}-note"` : ""}>
+        <a class="scan-launch" href="${escapeHtml(action)}" aria-haspopup="dialog">${draft ? (persian ? "بازگشت به نتایج" : "Back to results") : (persian ? "یافتن آی‌پی" : "Find IP")}</a>
+      </div>
+      ${draft ? `<p id="${id}-note" class="clean-ip-note" role="status">${persian ? "آی‌پی انتخاب شد. تا ذخیره نکنید، اتصال فعلی تغییر نمی‌کند." : "IP selected. Your connection stays unchanged until you save."}</p>
+      <button class="btn clean-ip-save" type="submit">${persian ? "ذخیرهٔ آی‌پی" : "Save Clean IP"}</button>` : ""}
+    </div>`;
+  };
+  if (scanBack) return `${pageHead}<body><main class="clean-ip-preview" dir="${fa ? "rtl" : "ltr"}">
+  <section class="gcard clean-ip-card" aria-labelledby="clean-ip-review-title">
+    <header><p>${fa ? "اسکنر آی‌پی" : "IP Scanner"}</p><h1 id="clean-ip-review-title">${fa ? "بازبینی آی‌پی انتخاب‌شده" : "Review your selection"}</h1></header>
+    <form method="POST" action="${href("clean", { save: "1" })}">
+      <input type="hidden" name="_csrf" value="${escapeHtml(csrf)}"><input type="hidden" name="lang" value="${lang}">
+      ${cleanIpField(lang)}
+    </form>
+  </section>
+</main></body></html>`;
 
-  const linksCard = doctorResult || dpiResult || scanner || savedState === "scan_import" ? "" :
-    `<div class="gcard"><div class="gsec">${bi("Telegram Links", "لینک‌های تلگرام")}</div><p class="muted" style="margin:0">${bi(
-      "The panel does not display secrets. Use the operator CLI to export your Telegram link privately.",
-      "پنل سکرت‌ها را نمایش نمی‌دهد. برای دریافت خصوصی لینک تلگرام از خط فرمان استفاده کنید."
-    )}</p></div>`;
+  const route = cfg.relayTransport === "hop" ? hopRoute(cfg) : cfg;
+  const resolution = route.upstreamIp ? "Pinned IP" : { system: "System DNS", custom: "Custom DNS", doh: "DoH", pool: "Clean IP pool" }[route.upstreamDnsMode];
+  const mode = activeOutboundMode(cfg);
+  const wire = mode === "reality" ? "Reality" : mode === "proxy" ? cfg.upstreamProxy.scheme.toUpperCase() : "Direct";
+  const pathLabels = [resolution, wire, ...(cfg.tlsFragmentMode === "off" ? [] : [`TLS: ${cfg.tlsFragmentMode}`]), cfg.relayTransport.toUpperCase()];
+  const pages = Object.entries(PANEL_PAGES);
+  const pageName = (page) => PANEL_PAGES[page].name[fa ? 1 : 0];
+  const scannerHref = `?${escapeHtml(scannerParams({ tab: section === "clean" ? "clean" : "dns", lang }))}`;
+  const menu = `<div class="panel-rail-title">${t("Workspace", "فضای تنظیمات")}</div>
+    <div class="panel-links">${pages.map(([page], i) => `<a class="panel-page-link" href="${href(page)}"${section === page ? ' aria-current="page"' : ""}>
+      <bdi aria-hidden="true">0${i + 1}</bdi><span>${pageName(page)}</span></a>`).join("")}</div>
+    <hr><div class="panel-rail-title">${t("Tools", "ابزارها")}</div><div class="panel-links">
+      <a class="panel-page-link" href="${scannerHref}" aria-haspopup="dialog">${t("IP Scanner", "اسکنر آی‌پی")}</a>
+      <a class="panel-page-link" href="${href("overview", { doctor: "1" })}">${t("Connection Doctor", "عیب‌یاب اتصال")}</a>
+      <a class="panel-page-link" href="${href("overview", { autodpi: "1" })}">${t("Compare routes", "مقایسهٔ مسیرها")}</a>
+      <a class="panel-page-link" href="/" target="_blank" rel="noopener">${t("Public page", "صفحهٔ عمومی")}</a></div>`;
 
-  const formEn = `<form class="en" method="POST" action="?save=1">
-<input type="hidden" name="_csrf" value="${escapeHtml(csrf)}">
-<input type="hidden" name="lang" value="en">
-<div class="fgrid">
-  <div class="ffield">
-    <label for="p-prof-en">Network / Media Profile (TUNNEL_PROFILE)</label>
-    <select id="p-prof-en" name="tunnel_profile">
-      <option value="video"${sel(formCfg.profile, "video")}>Video &amp; High-Throughput (512 KB buffer, 5m idle)</option>
-      <option value="balanced"${sel(formCfg.profile, "balanced")}>Balanced (256 KB buffer, 3m idle — default)</option>
-      <option value="mobile"${sel(formCfg.profile, "mobile")}>Mobile / Irancell &amp; Lossy Links (64 KB buffer, fast keepalive)</option>
-    </select>
-  </div>
-  <div class="ffield">
-    <label for="p-fam-en">Upstream IP Family (UPSTREAM_FAMILY)</label>
-    <select id="p-fam-en" name="upstream_family">
-      <option value="4"${sel(formCfg.upstreamFamily, "4")}>IPv4 Only (recommended — avoids RELAY_IP IPv6 mismatches)</option>
-      <option value="auto"${sel(formCfg.upstreamFamily, "auto")}>Auto (system IPv4 / IPv6)</option>
-      <option value="6"${sel(formCfg.upstreamFamily, "6")}>IPv6 Only</option>
-    </select>
-  </div>
-  <div class="ffield">
-    <label for="p-ip-en">Pinned Upstream IP (UPSTREAM_IP, optional)</label>
-    <input type="text" id="p-ip-en" name="upstream_ip" value="${escapeHtml(formCfg.upstreamIp)}" placeholder="Leave blank for DNS or an IP pool">
-  </div>
-  <div class="ffield">
-    <label for="p-buf-en">Custom Socket Buffer KB (TCP_BUFFER_KB, optional 16–1024)</label>
-    <input type="text" id="p-buf-en" name="tcp_buffer_kb" value="${formCfg.tcpBufferOverrideKb || ""}" placeholder="Auto from profile (${cfg.tcpBufferKb} KB active)">
-  </div>
-</div>
-${renderAntiDpiFields(formCfg, "en")}
-<button class="btn" type="submit">Apply Live &amp; Save Settings</button>
-</form>`;
-
-  const formFa = `<form class="fa" method="POST" action="?save=1">
-<input type="hidden" name="_csrf" value="${escapeHtml(csrf)}">
-<input type="hidden" name="lang" value="fa">
-<div class="fgrid">
-  <div class="ffield">
-    <label for="p-prof-fa">پروفایل شبکه و دانلود (TUNNEL_PROFILE)</label>
-    <select id="p-prof-fa" name="tunnel_profile">
-      <option value="video"${sel(formCfg.profile, "video")}>دانلود فیلم و ترافیک سنگین (بافر ۵۱۲ کیلوبایت، تایم‌اوت ۵ دقیقه)</option>
-      <option value="balanced"${sel(formCfg.profile, "balanced")}>متعادل (بافر ۲۵۶ کیلوبایت، تایم‌اوت ۳ دقیقه — پیش‌فرض)</option>
-      <option value="mobile"${sel(formCfg.profile, "mobile")}>موبایل، ایرانسل و خطوط با پکت‌لاس (بافر ۶۴ کیلوبایت، KeepAlive سریع)</option>
-    </select>
-  </div>
-  <div class="ffield">
-    <label for="p-fam-fa">خانوادهٔ IP بالادست (UPSTREAM_FAMILY)</label>
-    <select id="p-fam-fa" name="upstream_family">
-      <option value="4"${sel(formCfg.upstreamFamily, "4")}>فقط IPv4 (پیشنهادی — جلوگیری از خطای IPv6 در RELAY_IP)</option>
-      <option value="auto"${sel(formCfg.upstreamFamily, "auto")}>خودکار (IPv4 / IPv6 سیستم)</option>
-      <option value="6"${sel(formCfg.upstreamFamily, "6")}>فقط IPv6</option>
-    </select>
-  </div>
-  <div class="ffield">
-    <label for="p-ip-fa">آی‌پی ثابت بالادست (UPSTREAM_IP، اختیاری)</label>
-    <input type="text" id="p-ip-fa" name="upstream_ip" value="${escapeHtml(formCfg.upstreamIp)}" placeholder="برای استفاده از DNS یا فهرست آی‌پی خالی بگذارید">
-  </div>
-  <div class="ffield">
-    <label for="p-buf-fa">بافر دستی سوکت به کیلوبایت (TCP_BUFFER_KB — اختیاری ۱۶ تا ۱۰۲۴)</label>
-    <input type="text" id="p-buf-fa" name="tcp_buffer_kb" value="${formCfg.tcpBufferOverrideKb || ""}" placeholder="خودکار از پروفایل (فعلی: ${cfg.tcpBufferKb} KB)">
-  </div>
-</div>
-${renderAntiDpiFields(formCfg, "fa")}
-<button class="btn" type="submit">اعمال زنده و ذخیره تنظیمات</button>
-</form>`;
+  const settings = section === "overview" ? "" : `<section class="gcard panel-page" aria-labelledby="panel-title">
+    <header><div class="panel-page-kicker">${t("Connection settings", "تنظیمات اتصال")}</div>
+      <h1 id="panel-title">${pageName(section)}</h1><p class="muted">${PANEL_PAGES[section].hint[fa ? 1 : 0]}</p></header>
+    ${review ? `<p class="muted" role="status">${t("Selected results are ready to review. Saving replaces the active address selection.", "نتیجه‌های انتخابی آمادهٔ بررسی‌اند. ذخیره، روش انتخاب نشانی فعلی را جایگزین می‌کند.")}</p>` : ""}
+    <form method="POST" action="${href(section, { save: "1", ...(fragment ? { fragment } : {}), ...(preset ? { preset } : {}) })}">
+      <input type="hidden" name="_csrf" value="${escapeHtml(csrf)}"><input type="hidden" name="lang" value="${lang}">
+      ${review ? ["UPSTREAM_FAMILY", section === "clean" ? "UPSTREAM_DNS_MODE" : "UPSTREAM_IP"].map((key) =>
+        `<input type="hidden" name="${key.toLowerCase()}" value="${escapeHtml(review.tuning[key])}">`).join("") : ""}
+      ${renderSettingsFields(formCfg, section, lang, { fragment, preset, cleanIpField })}
+      <div class="panel-page-actions">
+        <button class="btn" type="submit">${t("Save settings", "ذخیرهٔ تنظیمات")}</button>
+        ${section === "clean" && !review ? `<button class="navbtn" type="submit" name="activate_pool" value="1">${t("Save and use list", "ذخیره و استفاده از فهرست")}</button>` : ""}
+        ${review || section === "dns" ? `<a class="navbtn" href="${review ? escapeHtml(review.back) : scannerHref}" aria-haspopup="dialog">${review ? t("Back to results", "بازگشت به نتایج") : t("Compare DNS services", "مقایسهٔ سرویس‌های DNS")}</a>` : ""}
+      </div>
+    </form>
+  </section>`;
 
   const doctorCard = doctorResult
     ? `<div class="gcard ${doctorResult.ok ? "gcard-ok" : "gcard-warn"}">
@@ -1177,11 +1247,7 @@ ${renderAntiDpiFields(formCfg, "fa")}
   </table></div></div>`
     : "";
 
-  return `<!doctype html><html lang="${fa ? "fa" : "en"}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${fa ? "پنل مدیریت TunnelGosha" : "TunnelGosha Control Panel"}</title><style>${PANEL_CSS}${SCANNER_CSS}</style></head><body>
-<input type="radio" name="l" id="l-en" hidden${fa ? "" : " checked"}><input type="radio" name="l" id="l-fa" hidden${fa ? " checked" : ""}>
-<div class="shell" id="top"${scanner ? " inert" : ""}><main>
-<header class="topbar"><div class="nav-group">${headerNav}</div><nav class="lang"><label for="l-en">English</label><label for="l-fa">فارسی</label></nav></header>
-<div class="gcard gcard-hero">
+  const overview = section === "overview" ? `<div class="gcard gcard-hero">
   <h1 class="gtitle">${bi("TunnelGosha Control Panel", "پنل مدیریت TunnelGosha (سرور ایران)")}</h1>
   <div style="display:flex;flex-wrap:wrap;gap:6px;margin:6px 0 10px">
     <span class="gbadge gbadge-ok">v${escapeHtml(VERSION)}</span>
@@ -1194,7 +1260,6 @@ ${renderAntiDpiFields(formCfg, "fa")}
   <div class="muted">${bi("Configured route:", "مسیر تنظیم‌شده:")} <b dir="ltr">${escapeHtml(pathLabels.join(" + "))}</b></div>
   <div class="hero-route">${bi("Relay domain(s):", "دامنه سرور ایران:")} <code>${escapeHtml(cfg.publicDomains.join(", "))}</code> <span aria-hidden="true">&rarr;</span> <code>${escapeHtml(cfg.upstreamUrl.origin)}</code></div>
 </div>
-${banner}
 <div class="kpi-grid">
   <div class="kpi"><div class="kpi-lbl">${bi("WebSockets", "اتصال‌های WS")}</div><div class="kpi-val">${stats.activeWs} / ${stats.totalWs}</div><div class="kpi-sub">${bi("active / total", "فعال / کل")}</div></div>
   <div class="kpi"><div class="kpi-lbl">${bi("HTTP Requests", "درخواست‌های HTTP")}</div><div class="kpi-val">${stats.totalHttp}</div><div class="kpi-sub">${bi("errors: " + stats.upstreamErrors, "خطاها: " + stats.upstreamErrors)}</div></div>
@@ -1203,25 +1268,24 @@ ${banner}
 </div>
 ${doctorCard}
 ${renderDpiReport(dpiResult, csrf)}
-${linksCard}
-<div class="gcard" id="dns-settings">
-  <div class="gsec">${bi("Live Performance &amp; Network Tuning", "تنظیمات زنده سرعت، فیلم و شبکه")}</div>
-  ${savedState === "scan_import" ? `<p class="gcard gcard-ok" role="status">${bi(
-    "Verified results were copied into this form only. Review the DNS mode, IP family and pin, then save to activate them.",
-    "نتایج تأییدشده فقط در این فرم قرار گرفتند. روش DNS، خانوادهٔ IP و آی‌پی ثابت را بررسی کنید؛ برای فعال شدن، فرم را ذخیره کنید."
-  )}</p>` : ""}
-  <p class="muted" style="margin:0 0 8px">${bi(
-    "Switch profiles live with zero SSH needed. Use <b>Video</b> for faster media downloads, <b>Mobile</b> for Irancell / lossy links, or pin a clean Cloudflare IP.",
-    "بدون نیاز به SSH پروفایل شبکه را زنده تغییر دهید. برای دانلود سریع‌تر فیلم حالت <b>Video</b>، برای ایرانسل حالت <b>Mobile</b>، یا برای مسیر بهتر آی‌پی تمیز کلودفلر وارد کنید."
-  )}</p>
-  ${scanner ? "" : formEn + "\n" + formFa}
-</div>
-<div class="bottom-nav">
-  <div class="nav-group">${headerNav}</div>
-  <a class="navbtn" href="#top">${bi("&uarr; Back to Top", "&uarr; بازگشت به بالا")}</a>
-</div>
-<footer class="credit">TunnelGosha v${escapeHtml(VERSION)} &middot; Zero-JS Secret Panel &middot; Companion for ProxyGosha</footer>
-</main></div>${scanner ? renderScannerPanel({ ...scanner, lang, csrf }) : ""}</body></html>`;
+${doctorResult || dpiResult ? "" : `<div class="gcard"><div class="gsec">${t("Telegram links", "لینک‌های تلگرام")}</div><p class="muted">${t("Export your Telegram link privately from the CLI.", "لینک تلگرام را به‌صورت خصوصی از خط فرمان دریافت کنید.")}</p></div>`}` : "";
+
+  const languageFlags = fragment ? { fragment } : preset ? { preset } : {};
+  return `${pageHead}<body>
+<input type="radio" name="l" id="l-en" hidden${fa ? "" : " checked"}><input type="radio" name="l" id="l-fa" hidden${fa ? " checked" : ""}>
+<div class="shell panel-shell">
+  <header class="panel-mast"><div class="panel-brand"><span class="panel-brand-mark" aria-hidden="true">TG</span><bdi>TunnelGosha</bdi></div>
+    <nav class="panel-language" aria-label="${t("Language", "زبان")}"><a class="navbtn" href="${href(section, languageFlags, fa ? "en" : "fa")}" lang="${fa ? "en" : "fa"}">${t("فارسی", "English")}</a></nav>
+  </header>
+  <div class="panel-workspace">
+    <aside class="gcard panel-rail">
+      <nav class="panel-desktop-menu" aria-label="${t("Panel sections", "بخش‌های پنل")}">${menu}</nav>
+      <details class="panel-mobile-menu"><summary>${t("Sections", "بخش‌ها")} · ${pageName(section)}</summary>
+        <nav aria-label="${t("Panel sections", "بخش‌های پنل")}">${menu}</nav></details>
+    </aside>
+    <main class="panel-view">${banner}${overview}${settings}<footer class="credit">TunnelGosha v${escapeHtml(VERSION)}</footer></main>
+  </div>
+</div></body></html>`;
 }
 
 /**
@@ -1394,17 +1458,20 @@ export function createTunnelServer(config) {
 
   async function handlePanelRequest(req, res, parsed, route, method) {
     const lang = parsed.searchParams.get("lang") === "fa" ? "fa" : "en";
+    const requestedSection = parsed.searchParams.get("section");
+    const section = Object.hasOwn(PANEL_PAGES, requestedSection) ? requestedSection : "overview";
+    const modeDraft = parsed.searchParams.get("fragment");
+    const fragment = section === "fragment" && TLS_FRAGMENT_MODES.includes(modeDraft) ? modeDraft : undefined;
+    const presetDraft = parsed.searchParams.get("preset");
+    const preset = section === "dns" && Object.hasOwn(DOH_PRESETS, presetDraft) ? presetDraft : undefined;
     const scannerRequested = route === "panel" && parsed.searchParams.get("scanner") === "1";
     const scannerTab = parsed.searchParams.get("tab") === "clean" ? "clean" : "dns";
+    const poll = parsed.searchParams.get("poll") !== "0";
+    const sort = parsed.searchParams.get("sort") === "slow" ? "slow" : "fast";
     const redirect = (saved, redirLang) => {
-      const qs = new URLSearchParams();
-      if (scannerRequested) {
-        qs.set("scanner", "1");
-        if (scannerTab === "clean") qs.set("tab", "clean");
-        if (parsed.searchParams.get("poll") === "0") qs.set("poll", "0");
-      }
-      if (saved) qs.set(scannerRequested ? "scan_message" : "saved", saved);
-      if (redirLang === "fa") qs.set("lang", "fa");
+      const retry = saved === "invalid" || saved === "csrf";
+      const qs = scannerRequested ? scannerParams({ tab: scannerTab, poll, sort, lang: redirLang, message: saved }) :
+        panelParams(section, redirLang, { ...(retry && fragment ? { fragment } : {}), ...(retry && preset ? { preset } : {}), ...(saved ? { saved } : {}) });
       const base = route === "save" ? (parsed.pathname.endsWith("/") ? "../" : "./") : "";
       res.writeHead(303, {
         Location: `${base}?${qs}`,
@@ -1463,31 +1530,41 @@ export function createTunnelServer(config) {
             if (!canImportScan(run)) return redirect("expired", formLang);
             const pick = form.get("scan_pick") || "";
             const kind = pick.split(":", 1)[0];
-            if (scannerTab === "clean" ? kind !== "pool" : !["dns", "doh"].includes(kind)) return redirect("invalid", formLang);
-            const tuning = scanSelection(run.job, pick);
-            if (!tuning) return redirect("invalid", formLang);
+            if (!(scannerTab === "clean" ? ["pin", "pool", "pool-selected"] : ["dns", "doh", "dns-selected"]).includes(kind)) return redirect("invalid", formLang);
+            const tuning = scanSelection(run.job, pick, form.getAll("scan_selected"));
+            if (!tuning) return redirect(kind === "pool-selected" || kind === "dns-selected" ? "selection" : "invalid", formLang);
             const formCfg = prepareSettings(tuning);
-            const html = renderPanelHtml(config, stats, startedAt, formLang, "scan_import", null, null, { formCfg });
+            const back = `?${scannerParams({ tab: scannerTab, poll, sort, lang: formLang })}#${scannerTab === "clean" ? "scan-ips-title" : "scan-resolvers-title"}`;
+            const html = renderPanelHtml(config, stats, startedAt, formLang, "", null, null, {
+              section: scannerTab, formCfg, ...(kind === "pin" ? { scanBack: back } : { review: { tuning, back } })
+            });
             res.writeHead(200, panelHeaders(true));
             return res.end(html);
           }
           let updates = {};
           if (form.has("dpi_ticket")) {
-            if (!latestDpi || latestDpi.expiresAt <= Date.now() || !safeEqual(latestDpi.ticket, form.get("dpi_ticket"))) {
+            if (section !== "overview" || !latestDpi || latestDpi.expiresAt <= Date.now() || !safeEqual(latestDpi.ticket, form.get("dpi_ticket"))) {
               throw new Error("Stale benchmark.");
             }
             updates = dpiUpdates(config, latestDpi.winner);
           } else {
-            const fields = ["TUNNEL_PROFILE", "UPSTREAM_FAMILY", "UPSTREAM_IP", "TCP_BUFFER_KB", ...Object.keys(relayEnv(config)), ...Object.keys(outboundEnv(config))];
+            const fields = requestedSection === null ? ["TUNNEL_PROFILE", "UPSTREAM_FAMILY", "UPSTREAM_IP", "TCP_BUFFER_KB", ...Object.keys(relayEnv(config)), ...Object.keys(outboundEnv(config))] :
+              PANEL_PAGES[section].fields || [];
             for (const key of fields) {
               const field = key.toLowerCase();
               if (form.has(field)) updates[key] = form.get(field);
             }
+            if (section === "clean" && form.get("activate_pool") === "1") {
+              updates.UPSTREAM_DNS_MODE = "pool";
+              updates.UPSTREAM_IP = "";
+            }
             const writeOnly = [["UPSTREAM_PROXY", true], ["UPSTREAM_DOH", !!config.upstreamDoh?.search], ["RELAY_HOP_URL", true], ["UPSTREAM_REALITY_URL", true]];
             for (const [key, hidden] of writeOnly) {
+              if (!fields.includes(key)) continue;
               if (form.get(`clear_${key.toLowerCase()}`) === "1") {
                 if (updates[key]?.trim()) throw new Error("Conflicting settings.");
                 updates[key] = "";
+                if (key === "UPSTREAM_DOH") updates.UPSTREAM_DOH_IP = "";
               } else if (hidden && updates[key] === "") {
                 delete updates[key];
               }
@@ -1505,6 +1582,10 @@ export function createTunnelServer(config) {
               }
             }
           }
+          const flags = fragmentControls((updates.TLS_FRAGMENT_MODE ?? config.tlsFragmentMode).trim().toLowerCase() || "off");
+          if (!flags.length) delete updates.TLS_FRAGMENT_LEN;
+          if (!flags.delay) delete updates.TLS_FRAGMENT_DELAY_MS;
+          if (!Object.keys(updates).length) return redirect("invalid", formLang);
           const persisted = applySettings(updates);
           redirect(persisted ? "ok" : "ok_mem", formLang);
         } catch (_) {
@@ -1523,13 +1604,12 @@ export function createTunnelServer(config) {
       const live = method === "GET";
       const headers = panelHeaders(true);
       if (scannerRequested) {
-        const poll = parsed.searchParams.get("poll") !== "0";
         const run = scans.get(scannerTab);
         if (live && poll && run?.job.state === "running") {
-          headers.Refresh = `3; url=?scanner=1${scannerTab === "clean" ? "&tab=clean" : ""}${lang === "fa" ? "&lang=fa" : ""}`;
+          headers.Refresh = `3; url=?${scannerParams({ tab: scannerTab, sort, lang })}`;
         }
         const scanner = {
-          job: run?.job, poll, tab: scannerTab, target: config.upstreamHost, message: parsed.searchParams.get("scan_message"),
+          job: run?.job, poll, sort, tab: scannerTab, target: config.upstreamHost, message: parsed.searchParams.get("scan_message"),
           https: config.upstreamIsHttps, proxyActive: activeOutboundMode(config) !== "direct", canImport: canImportScan(run), relayTransport: config.relayTransport,
           tabStates: Object.fromEntries([...scans].map(([tab, { job }]) => [tab, job.state])),
           busyTab: activeScanTab(), cloudflareAllowed: canScanCloudflare(config)
@@ -1539,12 +1619,12 @@ export function createTunnelServer(config) {
         return res.end(html);
       }
       const [doctorResult, dpiResult] = await Promise.all([
-        live && parsed.searchParams.get("doctor") === "1" ? runDoctor({ ...config }, { skipExternalTrace: !config.upstreamIsHttps }) : null,
-        live && parsed.searchParams.get("autodpi") === "1" ? benchmarkPanel() : null
+        live && section === "overview" && parsed.searchParams.get("doctor") === "1" ? runDoctor({ ...config }, { skipExternalTrace: !config.upstreamIsHttps }) : null,
+        live && section === "overview" && parsed.searchParams.get("autodpi") === "1" ? benchmarkPanel() : null
       ]);
-      const html = renderPanelHtml(config, stats, startedAt, lang, parsed.searchParams.get("saved") || "", doctorResult, dpiResult);
+      const html = live ? renderPanelHtml(config, stats, startedAt, lang, parsed.searchParams.get("saved") || "", doctorResult, dpiResult, { section, fragment, preset }) : undefined;
       res.writeHead(200, headers);
-      res.end(method === "HEAD" ? undefined : html);
+      res.end(html);
       return;
     }
 

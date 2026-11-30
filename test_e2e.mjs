@@ -914,6 +914,7 @@ async function runAntiDpiCases(workerMod, getEnv, getCfIp, plainUpstream, domain
         UPSTREAM_PROXY: proxyUrl("http", connect),
         PROXY_SECRET: "dd" + secretHex,
         PANEL_KEY: panelKey,
+        TLS_FRAGMENT_DELAY_MS: "3-6",
         QUIET: "false"
       };
       const originalEnv = original + Object.entries(initial).map(([key, value]) => `${key}=${value}\n`).join("");
@@ -935,7 +936,7 @@ async function runAntiDpiCases(workerMod, getEnv, getCfIp, plainUpstream, domain
           assertNoSecrets(decoy.body.toString(), [...credentials, secretHex], "Unauthenticated decoy");
         }
 
-        const panel = await get(`${panelPath}?lang=fa`);
+        const panel = await get(`${panelPath}?section=fragment&lang=fa`);
         assert.equal(panel.status, 200);
         assert.equal(panel.headers["cache-control"], "no-store");
         const csp = panel.headers["content-security-policy"] || "";
@@ -945,19 +946,16 @@ async function runAntiDpiCases(workerMod, getEnv, getCfIp, plainUpstream, domain
         const html = panel.body.toString();
         assert.ok(!/<script\b/i.test(html), "Control panel must remain zero JavaScript");
         assertNoSecrets(html, credentials, "Panel settings HTML");
-        const forms = [...html.matchAll(/<form\b([^>]*)>([\s\S]*?)<\/form>/gi)].filter((match) => match[2].includes('name="tls_fragment_mode"'));
-        assert.equal(forms.length, 2, "Expect one anti-DPI settings form per language");
         for (const lang of ["en", "fa"]) {
-          const form = forms.find((match) => /\bclass="([^"]+)"/.exec(match[1])?.[1].split(/\s+/).includes(lang));
-          assert.ok(form, `Missing ${lang} form`);
-          assert.ok(!/\bclass="([^"]+)"/.exec(form[1])[1].split(/\s+/).includes(lang === "en" ? "fa" : "en"));
-          assert.ok(/\bmethod="post"/i.test(form[1]) && /\baction="\?save=1(?:&amp;[^"]*)?"/.test(form[1]), "Save action must be relative and POST-only");
-          for (const name of ["tls_fragment_mode", "tls_fragment_len", "tls_fragment_delay_ms", "upstream_dns_mode", "upstream_dns", "upstream_doh", "upstream_doh_ip", "upstream_ips", "upstream_proxy"]) {
-            assert.ok(form[2].includes(`name="${name}"`), `Missing ${name} control in ${lang} form`);
-          }
-          for (const option of form[2].matchAll(/<option\b[^>]*>([\s\S]*?)<\/option>/gi)) {
-            assert.ok(!/<[a-z]/i.test(option[1]), "Option labels must be plain text");
-          }
+          const page = lang === "fa" ? html : (await get(`${panelPath}?section=fragment`)).body.toString();
+          assert.match(page, new RegExp(`<html lang="${lang}" dir="${lang === "fa" ? "rtl" : "ltr"}">`));
+          const forms = [...page.matchAll(/<form\b([^>]*)>([\s\S]*?)<\/form>/gi)];
+          assert.equal(forms.length, 1, "Only the active settings section should render a form");
+          const [, attrs, fields] = forms[0];
+          assert.match(attrs, /method="POST" action="\?section=fragment&amp;save=1(?:&amp;lang=fa)?"/);
+          assert.match(fields, /name="tls_fragment_mode" value="off"/);
+          for (const name of ["tls_fragment_len", "tls_fragment_delay_ms"]) assert.match(fields, new RegExp(`name="${name}"[^>]* disabled>`));
+          assert.doesNotMatch(fields, /name="upstream_(?:dns|doh|ips|proxy)/);
         }
         const csrf = /name="_csrf" value="([^"]+)"/.exec(html)?.[1];
         assert.ok(csrf?.length > 20);
@@ -993,7 +991,7 @@ async function runAntiDpiCases(workerMod, getEnv, getCfIp, plainUpstream, domain
           assert.equal(values.UPSTREAM_IPS, loopback);
           assert.equal(values.TLS_FRAGMENT_MODE, "tls-record");
           assert.equal(values.TLS_FRAGMENT_LEN, "8-16");
-          assert.equal(values.TLS_FRAGMENT_DELAY_MS, "1-2");
+          assert.equal(values.TLS_FRAGMENT_DELAY_MS, "3-6", "TLS-record-only mode must preserve the inactive TCP delay");
           assert.ok(values.UPSTREAM_PROXY === initial.UPSTREAM_PROXY, "Blank proxy control must preserve the stored proxy");
 
           const proxyStart = connect.requests.length;
@@ -1018,7 +1016,7 @@ async function runAntiDpiCases(workerMod, getEnv, getCfIp, plainUpstream, domain
             await delay(50);
           }
           assert.match(scanReport, /class="scan-badge is-done"/, "Clean IP scan must complete");
-          assert.match(scanReport, /<td>WebSocket<\/td>/, "Scanner must verify the real ProxyGosha WSS route, not just TCP or DNS");
+          assert.match(scanReport, /class="scan-evidence">WebSocket<\/small>/, "Scanner must verify the real ProxyGosha WSS route, not just TCP or DNS");
           assert.ok(workerMod.STATS.relayWsOpened > beforeScanWs, "Clean IP scan must open a live Worker WebSocket");
           assert.match(scanReport, /name="scan_pick" value="pool"/);
           assertNoSecrets(scanReport, [...credentials, secretHex], "IP Scanner report HTML");
@@ -1500,7 +1498,7 @@ async function runRelayTransportCases(workerMod, env, getCfIp, domain, dcWrites,
       assert.equal((await httpReq(hop.port, "POST", hopPath, {
         "Content-Type": "application/octet-stream"
       }, tampered, { servername: hopName, rejectUnauthorized: true })).status, 404, "Modified authenticated envelopes must fail closed");
-      const panel = await hopTunnel.request("GET", `/${panelKey}`);
+      const panel = await hopTunnel.request("GET", `/${panelKey}?section=relay`);
       assert.equal(panel.status, 200);
       assert.equal(panel.headers["cache-control"], "no-store");
       assertNoSecrets(panel.body.toString(), hopSecrets, "Tunnel relay panel");
@@ -1516,7 +1514,7 @@ async function runRelayTransportCases(workerMod, env, getCfIp, domain, dcWrites,
 
       const csrf = /name="_csrf" value="([^"]+)"/.exec(panel.body.toString())?.[1];
       assert.ok(csrf);
-      const saved = await hopTunnel.request("POST", `/${panelKey}?save=1`, {}, new URLSearchParams({
+      const saved = await hopTunnel.request("POST", `/${panelKey}?section=relay&save=1`, {}, new URLSearchParams({
         _csrf: csrf, relay_transport: "http-relay", relay_hop_url: ""
       }).toString());
       assert.equal(saved.status, 303);
@@ -2171,11 +2169,11 @@ async function runTests() {
         assert.ok(wrongPanel.body.toString().includes("LUXVEIL"), "Wrong panel path must serve decoy");
 
         // Secret path renders bilingual zero-JS Glassmorphism panel
-        const rPanel = await httpReq(pPort, "GET", `/${panelKey}?lang=fa`, { Host: IRAN_DOMAIN });
+        const rPanel = await httpReq(pPort, "GET", `/${panelKey}?section=network&lang=fa`, { Host: IRAN_DOMAIN });
         assert.equal(rPanel.status, 200);
         assert.ok(String(rPanel.headers["content-security-policy"]).includes("default-src 'none'"));
         const html = rPanel.body.toString();
-        assert.ok(html.includes("TunnelGosha Control Panel") && html.includes("پنل مدیریت TunnelGosha"));
+        assert.ok(html.includes("پنل مدیریت TunnelGosha") && html.includes('name="tunnel_profile"'));
         assertNoSecrets(html, [SECRET_HEX, RELAY_KEY, panelKey], "Web panel HTML");
         const csrf = html.match(/name="_csrf" value="([^"]+)"/)?.[1];
         assert.ok(csrf && csrf.length > 20, "CSRF token must be present");

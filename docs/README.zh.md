@@ -34,9 +34,9 @@
 
 ## 主要功能
 
-- 🔎 **面板内置 IP 与 DNS 扫描器：** 在网页面板的 DNS 模式旁点击 **IP Scanner**，即可直接从服务器测试 DNS/DoH 解析器或扫描 Cloudflare IP 段；验证通过的结果可一键填入表单，点击保存后生效。
+- 🔎 **面板内置 IP 与 DNS 扫描器：** 从 **Clean IP**、**DNS settings** 页面或侧边栏打开 **IP Scanner**，直接从服务器测试 DNS/DoH 解析器或扫描 Cloudflare IP 段；支持按延迟排序（最快/最慢）、单个 IP 草稿预览，或批量勾选最多 32 个纯净 IP / 最多 8 个同族兼容 DNS 服务器，仅在点击保存后生效。
 - **独立的出站配置：** 保留默认 WebSocket，可选择直连、普通 SOCKS5/HTTP CONNECT 代理，或通过您自行提供的 Xray 使用 VLESS-Reality。DNS、目标 IP 和 TLS ClientHello 分片可单独配置。**Auto-DPI** 会在应用前测试有限的一组线路。
-- 🎨 **全新响应式毛玻璃网页面板（`/<PANEL_KEY>`）：** 无需 JavaScript，适配手机与电脑，提供英语和波斯语设置、`video` / `balanced` / `mobile` 性能档位切换和 5 阶段诊断。
+- 🎨 **分区式零 JS 响应式毛玻璃网页面板（`/<PANEL_KEY>`）：** 提供英语和波斯语支持，包含 7 个侧边栏分区（`Overview`、`Network`、`Clean IP`、`DNS settings`、`TLS fragmentation`、`Relay`、`Outbound connection`）、分区隔离保存、内置 DoH 预设（`Cloudflare`、`Google`、`AdGuard`）和 5 阶段诊断。
 - ⚡ **与 [ProxyGosha v1.7.0+](https://github.com/amirmarandidev/ProxyGosha) 实时联动：** ProxyGosha 面板顶部状态栏实时显示 TunnelGosha 连通状态（绿色已连接 + 版本与延迟；红色未连接/未配置），并支持一键开关隧道模式。
 - 🚀 **配对安装（`--pair=`）与交互菜单：** 从 **ProxyGosha → ⚡ Tunnel Mode** 私密下载配对命令，在 VPS 上设置 Node.js、Caddy 自动 HTTPS、TCP BBR、`sudo tunnelgosha` 菜单及私密网页面板。
 

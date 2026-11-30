@@ -14,6 +14,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { createSecureContext } from "node:tls";
 import { fileURLToPath } from "node:url";
 import { canScanCloudflare, parseCleanScanOptions, parseScanOptions, scanSelection, startCleanIpScan, startIpScan } from "../scanner.mjs";
+import { renderScannerPanel } from "../scanner-panel.mjs";
 import { createTunnelServer, loadConfig, parseDotEnv } from "../server.mjs";
 import { listenLocal, startMockDns } from "./loopback.mjs";
 
@@ -68,6 +69,8 @@ async function startRelay(t, env) {
 function field(html, name) {
   const input = html.match(new RegExp(`<input\\b[^>]*\\bname="${name}"[^>]*>`))?.[0];
   if (input) return input.match(/\bvalue="([^"]*)"/)?.[1];
+  const text = html.match(new RegExp(`<textarea\\b[^>]*\\bname="${name}"[^>]*>([\\s\\S]*?)<\\/textarea>`))?.[1];
+  if (text !== undefined) return text;
   const select = html.match(new RegExp(`<select\\b[^>]*\\bname="${name}"[^>]*>([\\s\\S]*?)<\\/select>`))?.[1];
   return select?.match(/<option value="([^"]+)" selected>/)?.[1];
 }
@@ -90,7 +93,7 @@ function scanForm(html, action, tab = "dns") {
   const params = new URLSearchParams(query);
   assert.equal(params.get("scanner"), "1");
   assert.equal(params.get("tab"), tab === "clean" ? "clean" : null);
-  assert.ok(!fragment || (action === "import" && fragment === "dns-settings"));
+  assert.equal(fragment, undefined);
   assert.ok(field(form, "_csrf"), `Missing CSRF token in scanner ${action} form`);
   return form;
 }
@@ -180,6 +183,68 @@ async function startWireDoh(t, tls) {
 }
 
 function runTests() {
+  test("Section saves are isolated; TLS mode gates length and delay; DoH presets are drafts", async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "tg-panel-settings-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const file = join(dir, ".env");
+    const env = { UPSTREAM_URL: "https://localhost", TLS_FRAGMENT_MODE: "off", TLS_FRAGMENT_LEN: "5-12", TLS_FRAGMENT_DELAY_MS: "3-8",
+      UPSTREAM_DOH: "https://doh.test/dns-query?key=LocalPrivateDohFixture", UPSTREAM_DOH_IP: IPV4 };
+    const original = Object.entries(env).map(([key, value]) => `${key}=${value}\n`).join("");
+    writeFileSync(file, original);
+    const send = await startRelay(t, { ...env, ENV_FILE: file });
+    const get = async (query) => {
+      const res = await send(`${PANEL}?${query}`);
+      assertPanel(res);
+      return res.html;
+    };
+    const overview = await get("");
+    assert.match(overview, /class="panel-page-link" href="\?section=clean"/);
+    assert.doesNotMatch(overview, /<form\b/);
+    const off = await get("section=fragment&lang=fa");
+    assert.match(off, /href="\?section=fragment&amp;lang=fa" aria-current="page"/);
+    assert.match(off, /name="tls_fragment_len"[^>]* disabled>/);
+    assert.match(off, /name="tls_fragment_delay_ms"[^>]* disabled>/);
+    assert.doesNotMatch(off, /name="(?:upstream_ip|upstream_doh|relay_transport|tunnel_profile)"/);
+    const record = await get("section=fragment&fragment=tls-record");
+    assert.match(record, /name="tls_fragment_delay_ms"[^>]* disabled>/);
+    assert.doesNotMatch(record, /name="tls_fragment_len"[^>]* disabled>/);
+    const both = await get("section=fragment&fragment=both");
+    assert.doesNotMatch(both, /name="tls_fragment_(?:len|delay_ms)"[^>]* disabled>/);
+    assert.equal(readFileSync(file, "utf8"), original);
+
+    const save = (section, html, fields) => send(`${PANEL}?section=${section}&save=1`, { _csrf: field(html, "_csrf"), lang: "fa", ...fields });
+    assertRedirect(await save("fragment", off, { tls_fragment_mode: "off", tls_fragment_len: "bad", tls_fragment_delay_ms: "bad", tunnel_profile: "video" }),
+      "section=fragment&saved=ok&lang=fa");
+    assert.deepEqual(parseDotEnv(file), env);
+    assertRedirect(await save("fragment", record, { tls_fragment_mode: "tls-record", tls_fragment_len: "8-16", tls_fragment_delay_ms: "bad" }),
+      "section=fragment&saved=ok&lang=fa");
+    assert.equal(parseDotEnv(file).TLS_FRAGMENT_LEN, "8-16");
+    assert.equal(parseDotEnv(file).TLS_FRAGMENT_DELAY_MS, "3-8");
+    assertRedirect(await save("fragment", both, { tls_fragment_mode: "both", tls_fragment_len: "8-16", tls_fragment_delay_ms: "bad" }),
+      "section=fragment&saved=invalid&lang=fa");
+
+    const beforePresets = readFileSync(file, "utf8");
+    const dns = await get("section=dns");
+    assert.ok(!dns.includes("LocalPrivateDohFixture"));
+    assert.doesNotMatch(dns, /name="(?:tls_fragment_mode|upstream_ips|relay_transport)"/);
+    for (const [preset, url, ip] of [
+      ["cloudflare", "https://cloudflare-dns.com/dns-query", "1.1.1.1"],
+      ["google", "https://dns.google/dns-query", "8.8.8.8"],
+      ["adguard", "https://unfiltered.adguard-dns.com/dns-query", ""]
+    ]) {
+      const draft = await get(`section=dns&preset=${preset}&lang=fa`);
+      assert.equal(field(draft, "upstream_doh"), url);
+      assert.equal(field(draft, "upstream_doh_ip"), ip);
+      assert.equal(field(draft, "upstream_dns_mode"), "doh");
+      assert.ok(!draft.includes("LocalPrivateDohFixture"));
+    }
+    assert.equal(readFileSync(file, "utf8"), beforePresets);
+    const chosen = await get("section=dns&preset=google");
+    assertRedirect(await save("dns", chosen, { upstream_dns_mode: field(chosen, "upstream_dns_mode"), upstream_doh: field(chosen, "upstream_doh"),
+      upstream_doh_ip: field(chosen, "upstream_doh_ip") }), "section=dns&saved=ok&lang=fa");
+    assert.deepEqual([parseDotEnv(file).UPSTREAM_DOH, parseDotEnv(file).UPSTREAM_DOH_IP], ["https://dns.google/dns-query", "8.8.8.8"]);
+  });
+
   test("DNS scanner normalizes public DNS and pinned HTTPS DoH inputs", () => {
     const result = parseScanOptions(new URLSearchParams({
       scan_family: "auto", scan_catalog: "1", scan_dns: "1.1.1.1:53, [2606:4700:4700::1111]:5353",
@@ -236,6 +301,49 @@ function runTests() {
     }
   });
 
+  test("Clean IP results sort by measured ping, with deterministic ties and missing readings last", () => {
+    const ips = [
+      { id: 3, address: "2606:4700::1111", ok: true, verification: "https", ms: 18 },
+      { id: 1, address: "1.1.1.1", ok: true, verification: "websocket", ms: 48 },
+      { id: 2, address: "1.0.0.1", ok: true, verification: "https", ms: 18 },
+      { id: 4, address: "8.8.8.8", ok: true, verification: "https", ms: null },
+      { id: 5, address: "9.9.9.9", ok: false, ms: 5 }
+    ];
+    const base = { lang: "en", tab: "clean", job: { id: "fixture", state: "done", ips }, canImport: true };
+    const addresses = (html) => [...html.matchAll(/class="scan-ip-row">\s*<th scope="row"><code dir="ltr">([^<]+)<\/code>/g)].map(([, address]) => address);
+    const fast = renderScannerPanel(base);
+    assert.match(fast, /aria-sort="ascending">Ping/);
+    assert.match(fast, /href="\?scanner=1&amp;tab=clean#scan-ips-title" aria-current="true">Fastest first/);
+    assert.deepEqual(addresses(fast), ["1.0.0.1", "2606:4700::1111", "1.1.1.1", "8.8.8.8", "9.9.9.9"]);
+    const slow = renderScannerPanel({ ...base, sort: "slow", poll: false });
+    assert.match(slow, /aria-sort="descending">Ping/);
+    assert.match(slow, /href="\?scanner=1&amp;tab=clean&amp;poll=0&amp;sort=slow#scan-ips-title" aria-current="true">Slowest first/);
+    assert.deepEqual(addresses(slow), ["1.1.1.1", "1.0.0.1", "2606:4700::1111", "8.8.8.8", "9.9.9.9"]);
+    assert.match(slow, /class="scan-best">Best ping<b><bdi dir="ltr">18<\/bdi> ms/);
+    assert.doesNotMatch(resultRow(slow, "9.9.9.9"), /name="scan_pick"/);
+    assert.deepEqual(ips.map(({ id }) => id), [3, 1, 2, 4, 5], "Rendering must not reorder the job's data");
+  });
+
+  test("Multiple scanner choices reject invalid rows and incompatible DNS families", () => {
+    const ips = Array.from({ length: 34 }, (_, i) => ({ id: i + 1, address: `192.0.2.${i + 1}`, ok: i !== 33, ms: 35 - i }));
+    const clean = { state: "done", source: "manual", ips };
+    assert.equal(scanSelection(clean, "pool-selected", ["1", "3"]).UPSTREAM_IPS, "192.0.2.3,192.0.2.1");
+    for (const ids of [[], ["1", "1"], ["1", "34"], ["0"], ["10", "999999"], ips.slice(0, 33).map((row) => String(row.id))]) {
+      assert.equal(scanSelection(clean, "pool-selected", ids), null);
+    }
+    const dns = { state: "done", resolvers: [
+      { id: 1, kind: "dns", status: "verified", endpoint: "1.1.1.1", verifiedFamilies: [4, 6], ms: 30 },
+      { id: 2, kind: "dns", status: "verified", endpoint: "8.8.8.8", verifiedFamilies: [4], ms: 20 },
+      { id: 3, kind: "dns", status: "verified", endpoint: "[2620:fe::fe]:53", verifiedFamilies: [6], ms: 10 },
+      { id: 4, kind: "doh", status: "verified", verifiedFamilies: [4], ms: 5 }
+    ] };
+    assert.deepEqual(scanSelection(dns, "dns-selected", ["1", "2"]), {
+      UPSTREAM_DNS_MODE: "custom", UPSTREAM_IP: "", UPSTREAM_FAMILY: "4", UPSTREAM_DNS: "8.8.8.8,1.1.1.1"
+    });
+    assert.equal(scanSelection(dns, "dns-selected", ["2", "3"]), null);
+    assert.equal(scanSelection(dns, "dns-selected", ["1", "4"]), null);
+  });
+
   test("Clean IP probes exactly four distinct addresses per Cloudflare prefix across IPv4 and IPv6", { timeout: 20000 }, async (t) => {
     const lookup = t.mock.method(dnsLookup, "lookup", async () => []);
     const fetchRanges = t.mock.method(https, "get", () => { throw new Error("Unexpected HTTPS request"); });
@@ -288,7 +396,7 @@ function runTests() {
       assert.equal(row.ok, ok, `${address} must not be verified by ${verification} alone`);
       assert.equal(row.verification, ok ? verification : null);
       if (ok) verified.push(address);
-      else assert.equal(scanSelection(job, `pool:${row.id}`), null);
+      assert.deepEqual(scanSelection(job, `pin:${row.id}`), ok ? { UPSTREAM_IP: address } : null);
     }
     const pool = scanSelection(job, "pool");
     assert.equal(pool?.UPSTREAM_DNS_MODE, "pool");
@@ -370,6 +478,8 @@ function runTests() {
 
     const dns = await startMockDns();
     t.after(dns.close);
+    const backupDns = await startMockDns();
+    t.after(backupDns.close);
     const doh = await startWireDoh(t, tls);
     const dir = mkdtempSync(join(tmpdir(), "tg-scanner-"));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -379,7 +489,7 @@ function runTests() {
     const family = hasIPv6 ? "auto" : "4";
     const env = {
       UPSTREAM_URL: `https://localhost:${v4.port}${probePath}`, UPSTREAM_IP: IPV4, UPSTREAM_FAMILY: "4",
-      UPSTREAM_DNS_MODE: "system", UPSTREAM_DNS: `${IPV4}:${dns.port}`,
+      UPSTREAM_DNS_MODE: "system", UPSTREAM_DNS: `${IPV4}:${dns.port},${IPV4}:${backupDns.port}`,
       UPSTREAM_DOH: doh.url, UPSTREAM_DOH_IP: IPV4, UPSTREAM_IPS: [...failedIps, ...goodIps.slice(1)].join(",")
     };
     const original = Object.entries(env).map(([key, value]) => `${key}=${value}\n`).join("");
@@ -398,8 +508,8 @@ function runTests() {
     assert.equal(decoy.headers.refresh, undefined);
     const main = await send(PANEL);
     assertPanel(main);
-    assert.match(main.html, /name="upstream_dns_mode">[\s\S]*?<\/select>\s*<a\b[^>]*class="scan-launch"[^>]*href="\?scanner=1"[^>]*>IP Scanner<\/a>/);
-    assert.match(main.html, /class="scan-launch"[^>]*href="\?scanner=1&amp;lang=fa"/);
+    assert.match(main.html, /class="panel-page-link" href="\?scanner=1"[^>]*>IP Scanner<\/a>/);
+    assert.match((await send(`${PANEL}?section=clean&lang=fa`)).html, /class="scan-launch"[^>]*href="\?scanner=1&amp;tab=clean&amp;lang=fa"/);
     assert.doesNotMatch(main.html, /id="ip-scanner"/);
 
     const english = await send(DNS_SCANNER);
@@ -413,7 +523,7 @@ function runTests() {
     assertTabs(persian.html, "dns", "fa");
     assert.match(persian.html, /id="ip-scanner"[^>]+lang="fa" dir="rtl"/);
     assert.match(persian.html, /<h2[^>]*>\u0627\u0633\u06a9\u0646\u0631 \u0622\u06cc\u200c\u067e\u06cc<\/h2>/);
-    assert.match(persian.html, /href="\?lang=fa#dns-settings"/);
+    assert.match(persian.html, /href="\?section=dns&amp;lang=fa"/);
     const startForm = scanForm(persian.html, "start");
     assert.equal(field(startForm, "lang"), "fa");
     assert.match(startForm, /name="scan_family">\s*<option value="auto"/);
@@ -482,7 +592,7 @@ function runTests() {
     const finished = await waitForScan(send, DNS_SCANNER, "done");
     assertPanel(finished);
     assert.equal(finished.headers.refresh, undefined);
-    assert.doesNotMatch(finished.html, /id="scan-ips-title"|name="scan_ips"|name="scan_pick" value="pool(?::\d+)?"/);
+    assert.doesNotMatch(finished.html, /id="scan-ips-title"|name="scan_ips"|name="scan_pick" value="(?:pool|pin:\d+)"/);
     assert.ok(!/<bdi>(?:Cloudflare|Google Public DNS)<\/bdi>/.test(finished.html), "A local host must not use public catalog resolvers");
     assert.ok(dns.queries.some(({ name, type }) => name === "localhost" && type === 1));
     assert.ok(dns.queries.some(({ name, type }) => name === "localhost" && type === 28));
@@ -496,6 +606,7 @@ function runTests() {
     assert.match(dohRow, /class="scan-badge is-verified"/);
     assert.ok(dohRow.includes(`>${new URL(doh.url).origin}`));
     assert.ok(!dohRow.includes("/dns-query"));
+    assert.doesNotMatch(dohRow, /name="scan_selected"/);
 
     const dnsImport = scanForm(finished.html, "import");
     const dnsJob = field(dnsImport, "scan_job");
@@ -503,6 +614,9 @@ function runTests() {
     const importPick = (form, pick) => ({
       scan_action: "import", scan_job: field(form, "scan_job"), scan_pick: pick, _csrf: field(form, "_csrf")
     });
+    const picked = (form, pick, ids) => new URLSearchParams([
+      ...Object.entries({ ...importPick(form, pick), lang: "fa" }), ...ids.map((id) => ["scan_selected", id])
+    ]);
     assertRedirect(await scanDns(importPick(dnsImport, "pool")), `${DNS_QUERY}&scan_message=invalid&lang=fa`);
 
     holdClean = true;
@@ -544,7 +658,7 @@ function runTests() {
     const cleanDone = await waitForScan(send, CLEAN_SCANNER, "done");
     assertPanel(cleanDone);
     assert.equal(cleanDone.headers.refresh, undefined);
-    assert.doesNotMatch(cleanDone.html, /id="scan-resolvers-title"|name="scan_pick" value="(?:dns|doh)[:"]|>TLS<\/td>/);
+    assert.doesNotMatch(cleanDone.html, /id="scan-resolvers-title"|name="scan_pick" value="(?:dns|doh)[:"]|class="scan-evidence">TLS</);
     const cleanRequests = requests.slice(beforeClean);
     const expectedMethods = new Map([[IPV4, ["HEAD", "GET"]], [MISDIRECTED_IP, ["HEAD", "GET"]], [FORBIDDEN_IP, ["HEAD"]]]);
     if (hasIPv6) expectedMethods.set(IPV6, ["HEAD"]);
@@ -559,12 +673,14 @@ function runTests() {
     for (const ip of goodIps) {
       const row = resultRow(cleanDone.html, ip);
       assert.match(row, /class="scan-badge is-verified"/);
-      assert.match(row, /<td>HTTPS<\/td>/);
+      assert.match(row, /class="scan-evidence">HTTPS<\/small>/);
+      assert.match(row, /name="scan_pick" value="pin:\d+"[^>]*formaction="\?scanner=1&amp;tab=clean#p-ip-en"/s);
+      assert.match(row, /type="checkbox" name="scan_selected"/);
     }
     for (const ip of failedIps) {
       const row = resultRow(cleanDone.html, ip);
       assert.match(row, /class="scan-badge is-failed"/);
-      assert.doesNotMatch(row, /name="scan_pick"|<td>HTTPS<\/td>/);
+      assert.doesNotMatch(row, /name="scan_(?:pick|selected)"|class="scan-evidence"/);
     }
     const cleanImport = scanForm(cleanDone.html, "import", "clean");
     const cleanJob = field(cleanImport, "scan_job");
@@ -572,16 +688,17 @@ function runTests() {
     assert.equal(field(scanForm((await send(DNS_SCANNER)).html, "import"), "scan_job"), dnsJob);
     assert.equal(field(scanForm((await send(CLEAN_SCANNER)).html, "import", "clean"), "scan_job"), cleanJob);
     assertRedirect(await scanDns(importPick(cleanImport, "doh")), `${DNS_QUERY}&scan_message=expired&lang=fa`);
+    assertRedirect(await scanDns(importPick(dnsImport, "pin:1")), `${DNS_QUERY}&scan_message=invalid&lang=fa`);
     assertRedirect(await scanClean(importPick(dnsImport, "pool")), `${CLEAN_QUERY}&scan_message=expired&lang=fa`);
     assertRedirect(await scanClean({ ...importPick(cleanImport, "pool"), _csrf: "wrong-token" }), `${CLEAN_QUERY}&scan_message=csrf&lang=fa`);
     // The pin is row 1; the next three configured addresses failed TLS, HTTP 421, or HTTP 403.
-    for (const pick of ["doh", "pool:2", "pool:3", "pool:4"]) {
+    for (const pick of ["doh", "pin", "pin:2", "pin:3", "pin:4", "pool:1"]) {
       assertRedirect(await scanClean(importPick(cleanImport, pick)), `${CLEAN_QUERY}&scan_message=invalid&lang=fa`);
     }
 
-    const copy = async (scan, importForm, pick, mode, expectedFamily) => {
+    const copy = async (path, importForm, pick, mode, expectedFamily, selected = []) => {
       assert.ok(importForm.includes(`name="scan_pick" value="${pick}"`), `Missing one-click prefill for ${pick}`);
-      const res = await scan(importPick(importForm, pick));
+      const res = await send(path, picked(importForm, pick, selected));
       assertPanel(res);
       assert.doesNotMatch(res.html, /id="ip-scanner"/);
       assert.equal(field(res.html, "upstream_dns_mode"), mode);
@@ -591,22 +708,56 @@ function runTests() {
       assert.equal(readFileSync(envFile, "utf8"), original);
       return res.html;
     };
-    const pool = await copy(scanClean, cleanImport, "pool", "pool", family);
+    const pool = await copy(CLEAN_SCANNER, cleanImport, "pool", "pool", family);
     assert.deepEqual(field(pool, "upstream_ips").split(",").sort(), goodIps.slice().sort());
-    if (hasIPv6) {
-      const pick = resultRow(cleanDone.html, IPV6).match(/name="scan_pick" value="(pool:\d+)"/)?.[1];
-      assert.ok(pick);
-      assert.equal(field(await copy(scanClean, cleanImport, pick, "pool", "6"), "upstream_ips"), IPV6);
-    }
-    assert.equal(field(await copy(scanDns, dnsImport, "dns", "custom", "4"), "upstream_dns"), env.UPSTREAM_DNS);
-    const dohCopy = await copy(scanDns, dnsImport, "doh", "doh", family);
+    const pickedIps = goodIps.map((ip) => field(resultRow(cleanDone.html, ip), "scan_selected"));
+    assert.ok(pickedIps.every(Boolean));
+    assertRedirect(await send(CLEAN_SCANNER, picked(cleanImport, "pool-selected", [])), `${CLEAN_QUERY}&scan_message=selection&lang=fa`);
+    assertRedirect(await send(CLEAN_SCANNER, picked(cleanImport, "pool-selected", [...pickedIps, "2"])), `${CLEAN_QUERY}&scan_message=selection&lang=fa`);
+    const chosenPool = await copy(CLEAN_SCANNER, cleanImport, "pool-selected", "pool", family, pickedIps);
+    assert.deepEqual(field(chosenPool, "upstream_ips").split(",").sort(), goodIps.slice().sort());
+
+    const sortedQuery = `${CLEAN_QUERY}&poll=0&sort=slow&lang=fa`;
+    const sortedPath = `${PANEL}?${sortedQuery}`;
+    const beforeSort = requests.length;
+    const sorted = await send(sortedPath);
+    assertPanel(sorted);
+    assert.match(sorted.html, /aria-sort="descending"/);
+    assert.equal(requests.length, beforeSort, "Sorting must not launch another scan");
+    const chosen = goodIps.at(-1);
+    const pick = resultRow(sorted.html, chosen).match(/name="scan_pick" value="(pin:\d+)"/)?.[1];
+    assert.ok(pick);
+    const sortedForm = scanForm(sorted.html, "import", "clean");
+    const preview = await send(sortedPath, { ...importPick(sortedForm, pick), lang: "fa" });
+    assertPanel(preview);
+    assert.doesNotMatch(preview.html, /id="ip-scanner"/);
+    assert.match(preview.html, /id="p-ip-fa"[^>]* autofocus aria-describedby="p-ip-fa-note"/s);
+    assert.match(preview.html, /href="\?scanner=1&amp;tab=clean&amp;poll=0&amp;sort=slow&amp;lang=fa#scan-ips-title"/);
+    assert.equal(field(preview.html, "upstream_ip"), chosen);
+    assert.doesNotMatch(preview.html, /name="upstream_(?:ips|dns_mode|family)"/);
+    assert.deepEqual(await liveRoute(), ["pinned", "4"]);
+    assert.equal(readFileSync(envFile, "utf8"), original);
+
+    const dnsEndpoints = env.UPSTREAM_DNS.split(",");
+    const pickedDns = dnsEndpoints.map((address) => field(resultRow(finished.html, address), "scan_selected"));
+    assert.ok(pickedDns.every(Boolean));
+    const autoDns = await copy(DNS_SCANNER, dnsImport, "dns", "custom", "4");
+    assert.deepEqual(field(autoDns, "upstream_dns").split(",").sort(), dnsEndpoints.slice().sort());
+    const chosenDns = await copy(DNS_SCANNER, dnsImport, "dns-selected", "custom", "4", pickedDns);
+    assert.deepEqual(field(chosenDns, "upstream_dns").split(",").sort(), dnsEndpoints.slice().sort());
+    const dohCopy = await copy(DNS_SCANNER, dnsImport, "doh", "doh", family);
     assert.equal(field(dohCopy, "upstream_doh"), doh.url);
     assert.equal(field(dohCopy, "upstream_doh_ip"), IPV4);
 
-    const save = (preview, ...fields) => send(`${PANEL}?save=1`, Object.fromEntries(
-      ["_csrf", "upstream_dns_mode", "upstream_family", "upstream_ip", ...fields].map((name) => [name, field(preview, name)])
-    ));
-    assertRedirect(await save(dohCopy, "upstream_doh", "upstream_doh_ip"), "saved=ok");
+    const save = (preview, ...fields) => {
+      const action = preview.match(/<form method="POST" action="(\?[^"#]+)"/)?.[1];
+      assert.ok(action);
+      return send(`${PANEL}${action.replaceAll("&amp;", "&")}`, Object.fromEntries(
+        ["_csrf", "lang", "upstream_dns_mode", "upstream_family", "upstream_ip", ...fields]
+          .map((name) => [name, field(preview, name)]).filter(([, value]) => value !== undefined)
+      ));
+    };
+    assertRedirect(await save(dohCopy, "upstream_doh", "upstream_doh_ip"), "section=dns&saved=ok&lang=fa");
     assert.deepEqual(await liveRoute(), ["doh", family]);
     const persisted = loadConfig({ ...DEFAULT_ENV, ...parseDotEnv(envFile) });
     assert.deepEqual([
@@ -619,9 +770,16 @@ function runTests() {
     assert.deepEqual(new Set(doh.queries.slice(beforeRelay)), new Set(hasIPv6 ? ["A", "AAAA", 1, 28] : ["A", 1]));
     assertRedirect(await scanDns(importPick(dnsImport, "doh")), `${DNS_QUERY}&scan_message=expired&lang=fa`);
     assertRedirect(await scanClean(importPick(cleanImport, "pool")), `${CLEAN_QUERY}&scan_message=expired&lang=fa`);
-    assertRedirect(await save(pool, "upstream_ips"), "saved=ok");
+    assertRedirect(await save(chosenDns, "upstream_dns"), "section=dns&saved=ok&lang=fa");
+    assert.deepEqual(await liveRoute(), ["custom", "4"]);
+    assert.deepEqual(parseDotEnv(envFile).UPSTREAM_DNS.split(",").sort(), dnsEndpoints.slice().sort());
+    assertRedirect(await save(chosenPool, "upstream_ips"), "section=clean&saved=ok&lang=fa");
     assert.deepEqual(await liveRoute(), ["pool", family]);
     assert.deepEqual(parseDotEnv(envFile).UPSTREAM_IPS.split(",").sort(), goodIps.slice().sort());
+    const beforePin = parseDotEnv(envFile);
+    assertRedirect(await save(preview.html), "section=clean&saved=ok&lang=fa");
+    assert.deepEqual(await liveRoute(), ["pinned", family]);
+    assert.deepEqual(parseDotEnv(envFile), { ...beforePin, UPSTREAM_IP: chosen });
   });
 
   test("Clean IP sends the configured SNI and rejects a trusted certificate for another hostname", { timeout: 10000 }, async (t) => {

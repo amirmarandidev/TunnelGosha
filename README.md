@@ -34,9 +34,9 @@
 
 ## Highlights
 
-- 🔎 **Built-in IP & DNS Scanner right inside the Web Panel:** Click **IP Scanner** next to the DNS mode field in your private panel to test clean DNS/DoH resolvers or scan Cloudflare IP ranges directly from your Iran server. Verified results can be copied into your settings form in one click and only take effect when you click **Save**.
+- 🔎 **Built-in IP & DNS Scanner right inside the Web Panel:** Launch **IP Scanner** from the **Clean IP** or **DNS settings** page (or the sidebar) to test DNS/DoH resolvers or scan Cloudflare IP ranges directly from your Iran server. Sort Clean IPs by latency, pin a single IP into a live draft preview, or multi-select up to 32 verified Clean IPs / up to 8 compatible DNS resolvers — changes apply only when you explicitly click **Save**.
 - **Independent outbound settings:** Keep the default WebSocket transport and choose direct access, a SOCKS5/HTTP CONNECT proxy, or a user-supplied Xray VLESS-Reality outbound. Choose DNS, destination IPs, and verified TLS ClientHello fragmentation separately. **Auto-DPI** compares a bounded set of routes before you apply anything.
-- 🎨 **Redesigned Responsive Glassmorphism Web Panel (`/<PANEL_KEY>`):** Zero-JS, mobile-friendly settings and diagnostics in English and Persian, with live profile switching (`video` / `balanced` / `mobile`), **IP Scanner**, and the 5-Stage Doctor.
+- 🎨 **Sectioned Zero-JS Glassmorphism Panel Workspace (`/<PANEL_KEY>`):** Responsive sidebar navigation (`Overview`, `Network`, `Clean IP`, `DNS settings`, `TLS fragmentation`, `Relay`, `Outbound connection`) with English/Persian switching, quick DoH presets (`Cloudflare`, `Google Public DNS`, `AdGuard Unfiltered`), section-isolated saves, **IP Scanner**, and the 5-Stage Doctor.
 - ⚡ **Live Health Sync with [ProxyGosha v1.7.0+](https://github.com/amirmarandidev/ProxyGosha):** ProxyGosha's panel now detects TunnelGosha live at the top of the page (Green = Connected with version, ping, profile, and active sessions; Red = Disconnected / Not Configured) and lets you toggle Tunnel Mode on or off in one click.
 - 🚀 **Pairing Install (`--pair=`) & Interactive Menu:** Download the private pairing command from **ProxyGosha → ⚡ Tunnel Mode** to set up the VPS with Node.js, Caddy Auto-HTTPS, TCP BBR, the `sudo tunnelgosha` menu, and your private Web Panel.
 
@@ -186,9 +186,10 @@ On Windows, Linux or macOS, `MITM_MODE=local` (or `--local-mitm`) runs TunnelGos
 
 If your Iran VPS faces filtering or slowness on the way to the Worker or hop, use the built-in tools to test TunnelGosha's routes without changing system DNS:
 
-- **IP Scanner (in your Web Panel):** Click **IP Scanner** right next to **Upstream DNS mode**:
-  - **DNS Servers:** Tests your system DNS, custom DNS, DoH servers, and public resolvers to see which ones actually connect to your ProxyGosha Worker.
-  - **Clean IPs:** Tests manual IPs or samples Cloudflare IP ranges and verifies real access to your exact Worker (not just a ping). Clicking **Use / Prefill** fills the form so you can review before saving.
+- **IP Scanner (in your Web Panel):** Open **IP Scanner** from the **Clean IP** / **DNS settings** pages or the sidebar:
+  - **DNS Check:** Tests system DNS, custom DNS, DoH servers, and public resolvers against your exact Worker (masking DoH query tokens in results) and lets you multi-select up to 8 verified DNS resolvers sharing a supported IP family (`IPv4`/`IPv6`).
+  - **Clean IPs:** Tests manual IPs or samples Cloudflare ranges, sorts results by measured ping (`Fastest`/`Slowest`), and lets you pin a single Clean IP via a draft review card or multi-select up to 32 verified Clean IPs. Selected values review cleanly first and never take effect until you click **Save** (or **Save and use list**).
+- **DNS Presets & Sectioned Controls:** Try built-in **Cloudflare**, **Google Public DNS**, and **AdGuard Unfiltered** DoH drafts right inside **DNS settings**, and toggle `TLS fragmentation` cleanly per section without altering saved values in other sections.
 - **Auto-DPI (`sudo tunnelgosha auto-dpi` or panel button):** Runs bounded trials, discovers advertised carriers and `PROXY_DO` through authenticated Worker checks, and skips unsupported choices. With `PROXY_SECRET`, it verifies a protocol round-trip; an authenticated ping or a TLS result alone is not proof. Scanning and benchmarking leave settings unchanged until **Save** or **Apply** (CLI: `--apply`).
 - **Speed Profiles:**
   - `video` — Larger `512 KB` buffer and `5m` idle timeout for smooth media/video downloads.

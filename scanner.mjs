@@ -524,12 +524,42 @@ export function startCleanIpScan(cfg, options, verifyIp, { loadRanges } = {}) {
   return job;
 }
 
-export function scanSelection(job, choice) {
-  if (job?.state !== "done" || !/^(?:pool|dns|doh)(?::[1-9]\d{0,5})?$/.test(choice)) return null;
-  const [kind, id] = choice.split(":");
+export function scanSelection(job, choice, selectedIds = []) {
+  if (job?.state !== "done" || typeof choice !== "string") return null;
+  const clean = job.source === "cloudflare" || job.source === "manual";
   const family = (families) => families.includes(4) && families.includes(6) ? "auto" : String(families[0]);
+  if (choice === "pool-selected" || choice === "dns-selected") {
+    const pool = choice === "pool-selected";
+    if (pool !== clean || !Array.isArray(selectedIds) || !selectedIds.length || selectedIds.length > (pool ? 32 : 8)) return null;
+    const ids = new Set(selectedIds);
+    if (ids.size !== selectedIds.length || [...ids].some((id) => typeof id !== "string" || !/^[1-9]\d{0,5}$/.test(id))) return null;
+    const candidates = pool ? job.ips : job.resolvers;
+    if (!Array.isArray(candidates)) return null;
+    const rows = candidates.filter((row) => ids.delete(String(row?.id)));
+    if (ids.size) return null;
+    const latency = (ms) => Number.isFinite(ms) && ms >= 0 ? ms : Infinity;
+    rows.sort((a, b) => latency(a.ms) - latency(b.ms) || a.id - b.id);
+    if (pool) {
+      const families = rows.map((row) => row.ok === true && net.isIP(row.address));
+      if (!families.every(Boolean)) return null;
+      return { UPSTREAM_DNS_MODE: "pool", UPSTREAM_IP: "", UPSTREAM_FAMILY: family(families), UPSTREAM_IPS: rows.map((row) => row.address).join(",") };
+    }
+    if (rows.some((row) => row.kind !== "dns" || row.status !== "verified" || !Array.isArray(row.verifiedFamilies) ||
+      typeof row.endpoint !== "string" || !dnsServer(row.endpoint))) return null;
+    // The first resolver to answer wins per family, so every selected resolver must have verified it.
+    const common = [4, 6].filter((f) => rows.every((row) => row.verifiedFamilies.includes(f)));
+    if (!common.length) return null;
+    return { UPSTREAM_DNS_MODE: "custom", UPSTREAM_IP: "", UPSTREAM_FAMILY: family(common), UPSTREAM_DNS: rows.map((row) => row.endpoint).join(",") };
+  }
+  if (!/^(?:pool|pin:[1-9]\d{0,5}|(?:dns|doh)(?::[1-9]\d{0,5})?)$/.test(choice)) return null;
+  const [kind, id] = choice.split(":");
+  if (kind === "pin") {
+    if (!clean) return null;
+    const selected = job.ips.find((row) => row.ok === true && String(row.id) === id && net.isIP(row.address));
+    return selected ? { UPSTREAM_IP: selected.address } : null;
+  }
   if (kind === "pool") {
-    const rows = job.ips.filter((ip) => ip.ok && (!id || String(ip.id) === id)).sort((a, b) => a.ms - b.ms || a.id - b.id);
+    const rows = job.ips.filter((ip) => ip.ok).sort((a, b) => a.ms - b.ms || a.id - b.id);
     if (!rows.length) return null;
     const dual = [rows.find((ip) => ip.family === 4), rows.find((ip) => ip.family === 6)].filter(Boolean);
     const selected = [...new Set([...rows.slice(0, 30), ...dual, ...rows.slice(30, 32)])].slice(0, 32);
