@@ -13,10 +13,10 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createSecureContext } from "node:tls";
 import { fileURLToPath } from "node:url";
-import { canScanCloudflare, parseCleanScanOptions, parseScanOptions, scanSelection, startCleanIpScan, startIpScan } from "../scanner.mjs";
-import { renderScannerPanel } from "../scanner-panel.mjs";
-import { createTunnelServer, loadConfig, parseDotEnv } from "../server.mjs";
-import { listenLocal, startMockDns } from "./loopback.mjs";
+import { canScanCloudflare, parseCleanScanOptions, parseScanOptions, scanSelection, startCleanIpScan, startIpScan } from "../src/scanner.mjs";
+import { renderScannerPanel } from "../src/scanner-panel.mjs";
+import { createTunnelServer, loadConfig, parseDotEnv } from "../src/server.mjs";
+import { listenLocal, startMockDns } from "./helpers/loopback.mjs";
 
 const fixture = (name) => new URL(`fixtures/${name}.pem`, import.meta.url);
 const CA = fileURLToPath(fixture("loopback-ca"));

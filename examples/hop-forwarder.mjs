@@ -1,7 +1,7 @@
 import http from "node:http";
 import { pathToFileURL } from "node:url";
-import { createOutbound, ipLiteral, loadOutboundConfig } from "../outbound.mjs";
-import { HOP_MAX_REQUEST, RELAY_PREFIX, readResponse, requestHttps } from "../relay.mjs";
+import { createOutbound, ipLiteral, loadOutboundConfig } from "../src/outbound.mjs";
+import { HOP_MAX_REQUEST, RELAY_PREFIX, readResponse, requestHttps } from "../src/relay.mjs";
 
 // Put this loopback listener behind HTTPS with a request-size limit and rate limit.
 // It has a single fixed destination and never reads keys or caller headers.

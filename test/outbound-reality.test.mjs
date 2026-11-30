@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildRealityConfig, parseRealityUrl } from "../outbound-reality.mjs";
+import { buildRealityConfig, parseRealityUrl } from "../src/outbound-reality.mjs";
 
 const ID = "99c80931-f3f1-4f84-bffd-6eed6030f53d";
 const PUBLIC_KEY = "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo";

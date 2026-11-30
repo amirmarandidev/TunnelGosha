@@ -5,7 +5,7 @@
  * Spins up:
  *   1) A local HTTP/1.1, TLS HTTP/2 and RFC 6455 WebSocket host executing ProxyGosha (worker.js)
  *      in a Node shim, with an AES-256-CTR Obfuscated2 mock DC and mock Worker bindings
- *   2) A real TunnelGosha server (./server.mjs) proxying HTTP, HTTPS long-poll & WebSockets
+ *   2) A real TunnelGosha server (src/server.mjs) proxying HTTP, HTTPS long-poll & WebSockets
  *   3) A real TCP/WebSocket Telegram WEB Proxy client verifying every protocol stage live.
  */
 
@@ -23,19 +23,22 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import tls from "node:tls";
 import { fileURLToPath } from "node:url";
-import { createTunnelServer, decodePairingToken, loadConfig as loadProductionConfig, parseDotEnv, runDoctor } from "./server.mjs";
-import { createHopForwarder } from "./examples/hop-forwarder.mjs";
-import { managedRealityProxy } from "./reality-runtime.mjs";
-import { assertSplitClientHello, listenLocal, startMockDns, startMockProxy, startWireTap } from "./test/loopback.mjs";
+import { createTunnelServer, decodePairingToken, loadConfig as loadProductionConfig, parseDotEnv, runDoctor } from "../src/server.mjs";
+import { createHopForwarder } from "../examples/hop-forwarder.mjs";
+import { managedRealityProxy } from "../src/reality-runtime.mjs";
+import { assertSplitClientHello, listenLocal, startMockDns, startMockProxy, startWireTap } from "./helpers/loopback.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const TLS_FIXTURES = path.join(__dirname, "test", "fixtures");
+const SERVER_ENTRY = path.resolve(__dirname, "..", "server.mjs");
+const TLS_FIXTURES = path.join(__dirname, "fixtures");
 const TEST_CA = path.join(TLS_FIXTURES, "loopback-ca.pem");
+const SIBLING_WORKER = path.resolve(__dirname, "..", "..", "ProxyGosha", "worker.js");
 const WORKER_PATH = [
   process.env.PROXYGOSHA_WORKER,
-  path.resolve(__dirname, "..", "worker.js"),
-  path.resolve(__dirname, "..", "proxygosha", "worker.js")
-].find((p) => p && fs.existsSync(p)) || path.resolve(__dirname, "..", "proxygosha", "worker.js");
+  path.resolve(__dirname, "..", "..", "worker.js"),
+  SIBLING_WORKER,
+  path.resolve(__dirname, "..", "..", "proxygosha", "worker.js")
+].find((p) => p && fs.existsSync(p)) || SIBLING_WORKER;
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 function loadConfig(env) {
@@ -1667,7 +1670,7 @@ async function runRelayTransportCases(workerMod, env, getCfIp, domain, dcWrites,
     assert.ok(!fs.existsSync(caDir), "Creating the local TLS server must not implicitly create a CA");
     const cliEnv = { ...opensslEnv, ...tunnelEnv(h1Upstream, localEnv) };
     const caCommand = (action) => execFileSync(process.execPath,
-      [path.join(__dirname, "server.mjs"), "--local-mitm", action], { env: cliEnv, encoding: "utf8", timeout: 45000 });
+      [SERVER_ENTRY, "--local-mitm", action], { env: cliEnv, encoding: "utf8", timeout: 45000 });
     assert.match(caCommand("--ca-init"), /No trust settings changed/);
     const ca = caCommand("--ca-print");
     assert.match(ca, /^-----BEGIN CERTIFICATE-----/);
@@ -2071,7 +2074,7 @@ async function runTests() {
         ws.close();
 
         // Verify --print-link CLI helper
-        const cliOut = execFileSync(process.execPath, [path.join(__dirname, "server.mjs"), "--print-link"], {
+        const cliOut = execFileSync(process.execPath, [SERVER_ENTRY, "--print-link"], {
           env: {
             ...process.env,
             PUBLIC_DOMAIN: zeroDomain,
@@ -2123,7 +2126,7 @@ async function runTests() {
         s: "dd" + SECRET_HEX,
         d: IRAN_DOMAIN
       })).toString("base64url");
-      const decodedOut = execFileSync(process.execPath, [path.join(__dirname, "server.mjs"), `--decode-pair=${sampleToken}`, "--json"], { encoding: "utf8" }).trim();
+      const decodedOut = execFileSync(process.execPath, [SERVER_ENTRY, `--decode-pair=${sampleToken}`, "--json"], { encoding: "utf8" }).trim();
       const decoded = JSON.parse(decodedOut);
       assert.equal(decoded.UPSTREAM_URL, "https://pg.example.ir");
       assert.equal(decoded.RELAY_KEY, RELAY_KEY);

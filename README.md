@@ -122,7 +122,7 @@ cp .env.example .env
 node server.mjs
 ```
 
-Place **[Caddy](Caddyfile.example)** (recommended — automatic SSL) or **[Nginx](nginx.conf.example)** in front of `127.0.0.1:8080`.
+Place **[Caddy](examples/Caddyfile.example)** (recommended for automatic HTTPS) or **[Nginx](examples/nginx.conf.example)** in front of `127.0.0.1:8080`.
 
 ### Step 3 — Connect & Manage Easily
 
@@ -268,10 +268,34 @@ No. Your Iran VPS still needs outbound access to reach Cloudflare Workers. Durin
 No. Both TunnelGosha and ProxyGosha strictly block admin routes on relay traffic, and you should never reuse your <code>ADMIN_KEY</code> as <code>RELAY_KEY</code>.
 </details>
 
-<details>
-<summary><b>How do I run local automated tests?</b></summary>
-With Node.js <code>&gt;= 18.18</code>, run <code>npm test</code> with a matching ProxyGosha <code>worker.js</code> (set <code>PROXYGOSHA_WORKER</code> if it is not in the sibling checkout). The suite uses real TLS, HTTP/2, HTTP/1.1, and WebSockets on loopback, with a Node Worker/Durable Object shim and an Obfuscated2 mock DC. The Windows harness uses a SOCKS fixture rather than real Xray and does not verify Linux systemd or the live Cloudflare edge. See the <a href="docs/llms-full.txt">technical reference</a> for details.
-</details>
+---
+
+## Project structure
+
+```text
+TunnelGosha/
+|-- .github/workflows/  GitHub Actions checks
+|-- docs/               Translated guides and technical reference
+|-- examples/           Reverse proxy templates and the reference hop forwarder
+|-- scripts/            Development tooling
+|-- src/                Application modules
+`-- test/               Test suites, helpers and loopback TLS fixtures
+```
+
+Run `npm start` or `node server.mjs` from the checkout. The root entry point reads `.env` beside it by default, and the installer, CLI, Dockerfile, and Compose file remain at the root.
+
+### Development checks
+
+From the repository root with Node.js `>= 18.18` (no `npm install` needed):
+
+```bash
+npm run check        # JavaScript syntax
+npm run test:local   # Self-contained tests; no Worker checkout required
+```
+
+Run `npm test` to include the integration suite with a matching ProxyGosha `worker.js` from a sibling checkout, or set `PROXYGOSHA_WORKER` to its path. `npm run test:e2e` runs only that suite. The harness uses real TLS, HTTP/2, HTTP/1.1, and WebSockets on loopback, with a Node Worker/Durable Object shim and an Obfuscated2 mock DC. On Windows it uses a SOCKS fixture rather than real Xray; it does not exercise Linux systemd or the live Cloudflare edge. See the [technical reference](docs/llms-full.txt).
+
+GitHub Actions runs the standalone checks and validates the Docker build without a Worker checkout.
 
 ---
 

@@ -122,7 +122,7 @@ cp .env.example .env
 node server.mjs
 ```
 
-سپس **[Caddy](../Caddyfile.example)** (پیشنهادی با SSL خودکار) یا **[Nginx](../nginx.conf.example)** را جلوی `127.0.0.1:8080` بگذارید.
+سپس **[Caddy](../examples/Caddyfile.example)** (پیشنهادی برای HTTPS خودکار) یا **[Nginx](../examples/nginx.conf.example)** را جلوی `127.0.0.1:8080` بگذارید.
 
 ### مرحله ۳ — اتصال و مدیریت بدون دستورات لینوکسی
 
@@ -254,10 +254,28 @@ sudo tunnelgosha reality set [--xray-bin=/absolute/verified/xray] [--socks-port=
 خیر. هر دو پروژه دسترسی به مسیرهای پنل ادمین را از طریق ترافیک تانل کاملاً مسدود می‌کنند. همچنین هرگز <code>ADMIN_KEY</code> را به‌عنوان <code>RELAY_KEY</code> استفاده نکنید.
 </details>
 
-<details>
-<summary><b>چطور تست‌های خودکار پروژه را اجرا کنم؟</b></summary>
-با Node.js نسخهٔ <code>&gt;= 18.18</code> و فایل <code>worker.js</code> سازگار ProxyGosha، دستور <code>npm test</code> را اجرا کنید. آزمون‌ها در حلقهٔ محلی Node انجام می‌شوند؛ محیط آزمون ویندوز از SOCKS شبیه‌سازی‌شده استفاده می‌کند و هستهٔ واقعی Xray، systemd لینوکس یا لبهٔ زندهٔ کلودفلر را نمی‌آزماید.
-</details>
+---
+
+## ساختار پروژه
+
+- [`src/`](../src/): ماژول‌های برنامه
+- [`test/`](../test/): تست‌ها، توابع کمکی و گواهی‌های آزمایشی محلی
+- [`examples/`](../examples/): نمونه‌های تنظیم Caddy و Nginx و واسط مرجع
+- [`scripts/`](../scripts/): ابزارهای بررسی پروژه
+- [`docs/`](../docs/): راهنماهای ترجمه‌شده و مرجع فنی
+
+ورودی اجرای مستقیم (`server.mjs`)، فایل نمونهٔ تنظیمات (`.env.example`)، نصب‌کننده، CLI و فایل‌های Docker در ریشهٔ مخزن قرار دارند.
+
+### بررسی و تست
+
+با Node.js نسخهٔ `18.18` یا جدیدتر، بدون نیاز به `npm install`، از ریشهٔ مخزن اجرا کنید:
+
+```bash
+npm run check
+npm run test:local
+```
+
+تست‌های مستقل به Worker نیاز ندارند. برای اجرای مجموعهٔ کامل با `npm test`، فایل `worker.js` سازگار ProxyGosha باید در مخزن هم‌سطح باشد یا مسیرش در `PROXYGOSHA_WORKER` تنظیم شود. آزمون‌ها در حلقهٔ محلی Node انجام می‌شوند؛ محیط ویندوز از SOCKS شبیه‌سازی‌شده استفاده می‌کند و Xray واقعی، systemd لینوکس یا لبهٔ زندهٔ کلودفلر را نمی‌آزماید.
 
 ---
 

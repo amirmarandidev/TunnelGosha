@@ -1,0 +1,45 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm run check
+      - run: npm run test:local
+      - name: Check the CLI configuration
+        run: |
+          cp .env.example .env
+          node server.mjs --check
+      - name: Check installer script syntax
+        run: |
+          bash -n install.sh
+          bash -n tunnelgosha-cli.sh
+
+  container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Validate Compose configuration
+        run: |
+          cp .env.example .env
+          docker compose config --quiet
+      - run: docker build --tag tunnelgosha:ci .
+      - run: docker run --rm --env-file .env.example tunnelgosha:ci node server.mjs --check

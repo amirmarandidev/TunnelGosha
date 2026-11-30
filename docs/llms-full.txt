@@ -10,7 +10,7 @@
 [ Telegram Client (WEB Proxy :443) ]
           │  HTTPS / WSS (:443, VPS HTTPS or opt-in local TLS)
           ▼
-[ TunnelGosha (server.mjs) ]  Private panel stays here
+[ TunnelGosha (src/server.mjs) ]  Private panel stays here
           │  To Worker: verified HTTPS/WSS, optionally via proxy or Reality
           │  Or explicit hop: verified HTTPS to fixed forwarder, then to Worker
           ▼
@@ -25,12 +25,12 @@
 
 ## 1. Architecture & Core Modules
 
-- **`server.mjs`**: Client-facing HTTP/HTTPS and WebSocket, Worker bootstrap over the configured route, a CSRF-protected Zero-JS panel (`/<PANEL_KEY>`), 5-Stage Doctor (`--doctor`), Auto-DPI (`--auto-dpi` / `?autodpi=1`), private `--print-link`, `--decode-pair`, and authenticated health (`/_tg_relay_ping` on TunnelGosha).
-- **`relay.mjs` / `relay-websocket.mjs`**: Optional translation of per-client WebSocket channels into ordered HTTP relay operations. Normal `ws` forwarding remains the default.
-- **`outbound.mjs`**: Shared verified TLS, address selection, optional ordinary proxy or Reality routing, and optional TLS fragmentation across carriers. `outbound-reality.mjs` validates VLESS-Reality share links; `reality-runtime.mjs` manages the authenticated loopback SOCKS integration.
+- **`src/server.mjs`**: Client-facing HTTP/HTTPS and WebSocket, Worker bootstrap over the configured route, a CSRF-protected Zero-JS panel (`/<PANEL_KEY>`), 5-Stage Doctor (`--doctor`), Auto-DPI (`--auto-dpi` / `?autodpi=1`), private `--print-link`, `--decode-pair`, and authenticated health (`/_tg_relay_ping` on TunnelGosha). Run the root `server.mjs` from a checkout; VPS and Docker deployments keep their flat application layout.
+- **`src/relay.mjs` / `src/relay-websocket.mjs`**: Optional translation of per-client WebSocket channels into ordered HTTP relay operations. Normal `ws` forwarding remains the default.
+- **`src/outbound.mjs`**: Shared verified TLS, address selection, optional ordinary proxy or Reality routing, and optional TLS fragmentation across carriers. `src/outbound-reality.mjs` validates VLESS-Reality share links; `src/reality-runtime.mjs` manages the authenticated loopback SOCKS integration.
 - **`examples/hop-forwarder.mjs`**: Reference loopback HTTP listener for forwarding opaque envelopes to a single fixed HTTPS Worker origin. This runs separately from the private TunnelGosha panel and does not need relay secrets.
-- **`local-ca.mjs`**: Explicit initialization and read-only certificate loading for the opt-in, exact-host local listener.
-- **`scanner.mjs` & `scanner-panel.mjs`**: Zero-JS two-tab modal **IP Scanner** at `/<PANEL_KEY>?scanner=1` with a left navigation rail, status badges, expandable options, DoH endpoint query redaction (`displayEndpoint`), and batch selection (`scanSelection`):
+- **`src/local-ca.mjs`**: Explicit initialization and read-only certificate loading for the opt-in, exact-host local listener.
+- **`src/scanner.mjs` & `src/scanner-panel.mjs`**: Zero-JS two-tab modal **IP Scanner** at `/<PANEL_KEY>?scanner=1` with a left navigation rail, status badges, expandable options, DoH endpoint query redaction (`displayEndpoint`), and batch selection (`scanSelection`):
   - **DNS Servers (`tab=dns`)**: Probes system DNS, configured resolvers, manual DNS/DoH additions, and an optional public catalog; verifies returned answer IPs against the real upstream host. Supports picking a single verified DNS/DoH entry or batch-selecting up to **8** verified custom DNS resolvers sharing a common verified IP family (`dns-selected`) into a Clean/DNS review view.
   - **Clean IPs (`tab=clean`)**: Probes manual/pool candidates or samples published Cloudflare IPv4/IPv6 prefixes, sorting verified IPs by latency (`?sort=fast|slow`). Supports pinning one IP (`pin:<id>`) into an unsaved Clean IP draft preview card or batch-selecting up to **32** verified IPs (`pool-selected`) ordered by latency. Importing only prepares a review/draft view; nothing mutates `.env` until explicit Save. With `PROXY_SECRET`, checks the applicable bridge, session, and carrier when possible. In full hop mode this still scans Worker destinations without using the HTTP hop; it does not prove hop reachability or change the forwarder's Worker settings.
 - **`install.sh` & `tunnelgosha-cli.sh`**:
@@ -137,7 +137,7 @@ Auto-DPI (`sudo tunnelgosha auto-dpi` or the panel) runs bounded trials in batch
 
 ## 6. Verification & Official Links
 
-- **Tests**: `npm test` runs `test_e2e.mjs` with a matching ProxyGosha `worker.js` (from a sibling checkout or `PROXYGOSHA_WORKER`) plus `test/ip-scanner.test.mjs` and `test/outbound-reality.test.mjs`. The Node harness uses real TLS, HTTP/2, HTTP/1.1, WebSocket, a Worker/Durable Object shim, and a mock Obfuscated2 DC on loopback. Coverage includes stateless `ws`, H2/H1 fallback, recovery while state survives, full and legacy hop, existing HTTPS clients through the reference hop, and exact-host local TLS.
+- **Tests**: `npm run check` checks JavaScript syntax; `npm run test:local` runs `test/ip-scanner.test.mjs` and `test/outbound-reality.test.mjs` without a Worker checkout. `npm test` also runs `test/e2e.mjs` with a matching ProxyGosha `worker.js` (from a sibling checkout or `PROXYGOSHA_WORKER`). The Node harness uses real TLS, HTTP/2, HTTP/1.1, WebSocket, a Worker/Durable Object shim, and a mock Obfuscated2 DC on loopback. Coverage includes stateless `ws`, H2/H1 fallback, recovery while state survives, full and legacy hop, existing HTTPS clients through the reference hop, and exact-host local TLS.
 - **Verification limits**: Windows loopback coverage uses an authenticated SOCKS fixture in place of Xray to check verified WSS, TLS fragmentation, and Worker destination selection without `PROXY_DO`. It does not verify the real Xray core, Linux systemd service operation, or the live Cloudflare edge. A separate earlier offline `workerd 2026-10-19` smoke check covered Worker capability and ACK/cursor behavior with local SQLite, not live Cloudflare or end-to-end H2.
 - **Packaging**: Use complete, matching source checkouts for these modes. Run the installer or build the Docker image from that checkout rather than fetching an older published installer.
 - **GitHub Repository**: https://github.com/amirmarandidev/TunnelGosha

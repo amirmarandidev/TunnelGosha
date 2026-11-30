@@ -1,9 +1,16 @@
-.env
+# Private configuration and local TLS material
+*.env
 .env.*
 !.env.example
+/local-ca/
+
+# Generated files and local tooling
+node_modules/
+coverage/
 .tmp_*
 *.log
-node_modules/
 .sharrowkin/
+
+# OS metadata
 .DS_Store
 Thumbs.db

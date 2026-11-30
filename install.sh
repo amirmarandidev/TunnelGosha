@@ -54,17 +54,27 @@ install -d -m 755 "${APP_DIR}"
 install -d -m 750 /etc/tunnelgosha
 RELAY_MODULES=(server.mjs outbound.mjs outbound-reality.mjs reality-runtime.mjs relay.mjs relay-websocket.mjs local-ca.mjs scanner.mjs scanner-panel.mjs)
 
-if [[ -n "${SCRIPT_DIR}" && -f "${SCRIPT_DIR}/server.mjs" ]]; then
+# Checkouts store modules in src/; the installed reconfigurator uses the flat app directory.
+MODULE_DIR=""
+if [[ -n "${SCRIPT_DIR}" && -d "${SCRIPT_DIR}/src" ]]; then
+  MODULE_DIR="${SCRIPT_DIR}/src"
+elif [[ -n "${SCRIPT_DIR}" && ( "${SCRIPT_DIR}" == "${APP_DIR}" || -f "${SCRIPT_DIR}/server.mjs" ) ]]; then
+  MODULE_DIR="${SCRIPT_DIR}"
+fi
+
+if [[ -n "${MODULE_DIR}" ]]; then
   for module in "${RELAY_MODULES[@]}"; do
-    if [[ ! -f "${SCRIPT_DIR}/${module}" ]]; then
-      echo "Error: ${module} is missing. Use a complete TunnelGosha release." >&2
+    if [[ ! -f "${MODULE_DIR}/${module}" ]]; then
+      echo "Error: ${module} is missing from ${MODULE_DIR}. Use a complete TunnelGosha release." >&2
       exit 1
     fi
   done
-  if [[ "${SCRIPT_DIR}" != "${APP_DIR}" ]]; then
+  if [[ "${MODULE_DIR}" != "${APP_DIR}" ]]; then
     for module in "${RELAY_MODULES[@]}"; do
-      install -m 644 "${SCRIPT_DIR}/${module}" "${APP_DIR}/${module}"
+      install -m 644 "${MODULE_DIR}/${module}" "${APP_DIR}/${module}"
     done
+  fi
+  if [[ "${SCRIPT_DIR}" != "${APP_DIR}" ]]; then
     [[ -f "${SCRIPT_DIR}/package.json" ]] && install -m 644 "${SCRIPT_DIR}/package.json" "${APP_DIR}/package.json"
     [[ -f "${SCRIPT_DIR}/tunnelgosha-cli.sh" ]] && install -m 755 "${SCRIPT_DIR}/tunnelgosha-cli.sh" "${APP_DIR}/tunnelgosha-cli.sh"
     install -m 755 "${SCRIPT_DIR}/install.sh" "${APP_DIR}/install.sh"
@@ -75,7 +85,7 @@ else
     apt-get update -y && apt-get install -y ca-certificates curl
   fi
   for module in "${RELAY_MODULES[@]}"; do
-    curl -fsSL "${RAW_BASE}/${module}" -o "${APP_DIR}/${module}"
+    curl -fsSL "${RAW_BASE}/src/${module}" -o "${APP_DIR}/${module}"
     chmod 644 "${APP_DIR}/${module}"
   done
   curl -fsSL "${RAW_BASE}/package.json" -o "${APP_DIR}/package.json"
