@@ -44,7 +44,9 @@ body:has(>.scan-overlay){overflow:hidden}
 .scan-panel .scan-primary{color:#1c193b;border-color:rgba(221,214,254,.82)}
 .scan-panel .scan-danger{color:#fecdd3;border-color:rgba(244,63,94,.45);background-color:rgba(136,19,55,.45)}
 .scan-panel .scan-button:disabled{color:#94a3b8;background:rgba(30,41,59,.55);border-color:var(--scan-line);box-shadow:none;cursor:not-allowed;transform:none}
-.scan-panel .scan-close{white-space:nowrap}
+.scan-head-actions{display:flex;align-items:center;gap:.55rem}
+.scan-head-actions .scan-button{white-space:nowrap}
+@media(max-width:34rem){.scan-head{grid-template-columns:minmax(0,1fr)}.scan-head-actions{justify-content:flex-end}}
 .scan-panel .scan-close span{font-size:1.22em;line-height:1}
 .scan-launch:focus-visible,.scan-panel :is(a,button,input,select,textarea,summary,.scan-body,.scan-table):focus-visible{outline:2px solid #b5d7ff;outline-offset:2px}
 .scan-layout{display:grid;grid-template-columns:clamp(12.5rem,23vw,14.5rem) minmax(0,1fr);grid-template-rows:minmax(0,1fr);flex:1 1 auto;min-block-size:0}
@@ -504,7 +506,7 @@ export function renderScannerPanel({ lang, csrf, job, target, message, https, pr
   </label>`;
   const moreOptions = (content) => `<details class="scan-details"><summary>${t.options}</summary>${content}</details>`;
 
-  const startForm = running || otherBusy ? "" : `<form method="POST" action="${viewUrl}">
+  const startForm = running || otherBusy ? "" : `<form id="scan-start-form" method="POST" action="${viewUrl}">
     ${formFields("start")}
     <fieldset class="scan-settings"${https ? "" : " disabled aria-describedby=\"scan-need-https\""}>
       <legend>${t.inputTitle}</legend>
@@ -695,7 +697,10 @@ export function renderScannerPanel({ lang, csrf, job, target, message, https, pr
       <div class="scan-brand"><span class="scan-mark" aria-hidden="true"></span>
         <div><p class="scan-kicker">${t.kicker}</p><h2 id="scan-title" tabindex="-1"${running && poll || clean && state ? "" : " autofocus"}>${t.title}</h2></div>
       </div>
-      <a class="scan-button scan-close" href="${closeUrl}"${running ? ' aria-describedby="scan-running-note"' : ""}><span aria-hidden="true">&times;</span>${t.close}</a>
+      <div class="scan-head-actions">
+        ${startForm && state ? `<button type="submit" form="scan-start-form" class="scan-button scan-primary"${https ? "" : " disabled"}>${t.newScan}</button>` : ""}
+        <a class="scan-button scan-close" href="${closeUrl}"${running ? ' aria-describedby="scan-running-note"' : ""}><span aria-hidden="true">&times;</span>${t.close}</a>
+      </div>
     </header>
     <div class="scan-layout">
       <div class="scan-rail">

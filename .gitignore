@@ -4,5 +4,6 @@
 .tmp_*
 *.log
 node_modules/
+.sharrowkin/
 .DS_Store
 Thumbs.db

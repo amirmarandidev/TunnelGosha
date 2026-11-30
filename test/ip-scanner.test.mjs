@@ -324,6 +324,24 @@ function runTests() {
     assert.deepEqual(ips.map(({ id }) => id), [3, 1, 2, 4, 5], "Rendering must not reorder the job's data");
   });
 
+  test("New search submits the active tab's start form from beside Close", () => {
+    for (const tab of ["dns", "clean"]) for (const lang of ["en", "fa"]) {
+      const base = { tab, lang, csrf: "fixture-csrf", https: true, job: { id: "fixture", state: "done", ips: [], resolvers: [] } };
+      const html = renderScannerPanel(base);
+      const header = html.match(/<header class="scan-head">[\s\S]*?<\/header>/)?.[0];
+      assert.match(header, /<div class="scan-head-actions">\s*<button type="submit" form="scan-start-form" class="scan-button scan-primary">/);
+      assert.match(header, /<\/button>\s*<a class="scan-button scan-close"/);
+      const form = scanForm(html, "start", tab);
+      assert.match(form, /id="scan-start-form"/);
+      assert.equal(field(form, "lang"), lang);
+      assert.equal(field(form, "_csrf"), "fixture-csrf");
+      assert.match(renderScannerPanel({ ...base, https: false }), /form="scan-start-form" class="scan-button scan-primary" disabled/);
+      for (const blocked of [{ job: { ...base.job, state: "running" } }, { busyTab: tab === "dns" ? "clean" : "dns" }]) {
+        assert.doesNotMatch(renderScannerPanel({ ...base, ...blocked }), /form="scan-start-form"/);
+      }
+    }
+  });
+
   test("Multiple scanner choices reject invalid rows and incompatible DNS families", () => {
     const ips = Array.from({ length: 34 }, (_, i) => ({ id: i + 1, address: `192.0.2.${i + 1}`, ok: i !== 33, ms: 35 - i }));
     const clean = { state: "done", source: "manual", ips };
