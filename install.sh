@@ -18,6 +18,8 @@ APP_DIR="/opt/tunnelgosha"
 ENV_PATH="/etc/tunnelgosha/.env"
 XRAY_SERVICE="tunnelgosha-xray.service"
 XRAY_UNIT="/etc/systemd/system/${XRAY_SERVICE}"
+AETHER_SERVICE="tunnelgosha-aether.service"
+AETHER_UNIT="/etc/systemd/system/${AETHER_SERVICE}"
 
 PAIR_TOKEN=""
 FROM_ENV=0
@@ -44,6 +46,16 @@ for arg in "$@"; do
   esac
 done
 
+# Serialize reconfiguration with managed Aether changes and release activation.
+LOCK_UMASK="$(umask)"
+umask 077
+exec {ADMIN_LOCK_FD}<>/run/tunnelgosha-admin.lock
+umask "${LOCK_UMASK}"
+if ! /usr/bin/flock -n "${ADMIN_LOCK_FD}"; then
+  echo "[!] Another TunnelGosha maintenance operation is running." >&2
+  exit 1
+fi
+
 # Locate source directory (works both from cloned repo AND via `curl ... | sudo bash -s -- --pair=...`)
 SCRIPT_DIR=""
 if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]:-}" ]]; then
@@ -52,7 +64,9 @@ fi
 
 install -d -m 755 "${APP_DIR}"
 install -d -m 750 /etc/tunnelgosha
-RELAY_MODULES=(server.mjs outbound.mjs outbound-reality.mjs reality-runtime.mjs relay.mjs relay-websocket.mjs local-ca.mjs scanner.mjs scanner-panel.mjs)
+RELAY_MODULES=(server.mjs outbound.mjs outbound-reality.mjs reality-runtime.mjs relay.mjs relay-websocket.mjs
+  local-ca.mjs scanner.mjs scanner-panel.mjs panel-icons.mjs vazirmatn.woff2 vazirmatn.OFL.txt
+  build-seal.mjs update.mjs update-network.mjs update-install.mjs update-control.mjs outbound-aether.mjs aether-runtime.mjs)
 
 # Checkouts store modules in src/; the installed reconfigurator uses the flat app directory.
 MODULE_DIR=""
@@ -96,16 +110,19 @@ else
 fi
 
 # Ensure Node.js meets the relay's minimum version before loading it.
-NEED_NODE=1
-if command -v node >/dev/null 2>&1 && node -e '
-  const [major, minor] = process.versions.node.split(".").map(Number);
-  process.exitCode = major > 18 || (major === 18 && minor >= 18) ? 0 : 1;
-'; then
-  NEED_NODE=0
-  echo "[ok] Node.js $(node -v) already installed."
-fi
+NODE_BIN=""
+for candidate in /usr/bin/node /usr/local/bin/node; do
+  if [[ -x "${candidate}" ]] && /usr/bin/env -i "${candidate}" -e '
+    const [major, minor] = process.versions.node.split(".").map(Number);
+    process.exitCode = major > 18 || (major === 18 && minor >= 18) ? 0 : 1;
+  '; then
+    NODE_BIN="${candidate}"
+    echo "[ok] Node.js $("${NODE_BIN}" -v) already installed."
+    break
+  fi
+done
 
-if [[ "${NEED_NODE}" -eq 1 ]]; then
+if [[ -z "${NODE_BIN}" ]]; then
   GLIBC_VER="$(ldd --version 2>/dev/null | head -n1 | grep -oE '[0-9]+\.[0-9]+$' || echo "2.31")"
   GLIBC_MINOR="$(echo "${GLIBC_VER}" | cut -d. -f2)"
   GLIBC_MAJOR="$(echo "${GLIBC_VER}" | cut -d. -f1)"
@@ -130,14 +147,24 @@ if [[ "${NEED_NODE}" -eq 1 ]]; then
     apt-get update -y
     apt-get install -y nodejs
   fi
+  NODE_BIN=/usr/bin/node
 fi
 
-NODE_BIN="$(command -v node)"
+# The updater requires Linux's atomic directory exchange via Python's standard library.
+if [[ ! -x /usr/bin/python3 ]]; then
+  echo "[*] Installing Python 3 for atomic release updates..."
+  apt-get update -y
+  apt-get install -y python3
+fi
 
 if [[ "${RESET_FIRST}" -eq 1 ]]; then
   echo "[*] Resetting previous TunnelGosha configuration..."
   if [[ -f "${XRAY_UNIT}" ]]; then
     systemctl disable --now "${XRAY_SERVICE}"
+  fi
+  if [[ -f "${AETHER_UNIT}" && ! -L "${AETHER_UNIT}" ]] &&
+     grep -Fxq '# TunnelGosha-managed unit' "${AETHER_UNIT}"; then
+    systemctl disable --now "${AETHER_SERVICE}"
   fi
   systemctl stop tunnelgosha 2>/dev/null || true
   rm -f "${ENV_PATH}"
@@ -380,7 +407,7 @@ if [[ -f "${SOURCE_ENV}" ]]; then
   install -m 600 "${SOURCE_ENV}" "${TMP_ENV}"
 fi
 
-if ! MANAGED_REALITY="$(printf '%s\0' \
+if ! MANAGED_OUTBOUND="$(printf '%s\0' \
   PUBLIC_DOMAIN "${PUBLIC_DOMAIN}" UPSTREAM_URL "${UPSTREAM_URL}" RELAY_KEY "${RELAY_KEY}" \
   PANEL_KEY "${PANEL_KEY}" TUNNEL_PROFILE "${TUNNEL_PROFILE}" UPSTREAM_FAMILY "${UPSTREAM_FAMILY}" \
   LISTEN_HOST 127.0.0.1 LISTEN_PORT 8080 TLS_CERT '' TLS_KEY '' ALLOW_INSECURE_UPSTREAM '' \
@@ -398,28 +425,34 @@ if ! MANAGED_REALITY="$(printf '%s\0' \
     try {
       updateDotEnvFile(file, updates);
       const config = loadConfig({ ...parseDotEnv(file), ENV_FILE: file });
-      const reality = activeOutboundMode(config) === "reality";
-      if (reality) {
-        if (!config.xrayBin || !statSync(config.xrayBin).isFile()) throw new Error();
-        accessSync(config.xrayBin, constants.X_OK);
-      }
-      process.stdout.write(reality && config.xraySocksPort ? "1" : "0");
+      const mode = activeOutboundMode(config);
+      const managedReality = Boolean(config.upstreamReality && config.xraySocksPort);
+      const managedAether = Boolean(config.aether && config.aetherBin && config.aetherSocksPort);
+      const executable = (bin) => {
+        if (!bin || !statSync(bin).isFile()) throw new Error();
+        accessSync(bin, constants.X_OK);
+      };
+      if (mode === "reality" || managedReality) executable(config.xrayBin);
+      if (config.aether && config.aetherBin) executable(config.aetherBin);
+      if (managedReality && managedAether && config.xraySocksPort === config.aetherSocksPort) throw new Error();
+      process.stdout.write(`${Number(managedReality)} ${Number(managedAether)} ${mode}`);
     } catch {
       process.exitCode = 1;
     }
   ' "${TMP_ENV}")"; then
   echo "[!] Config validation failed. Check your settings. The live config was not replaced." >&2
-  echo "    If using Reality, XRAY_BIN must point to an operator-verified executable." >&2
+  echo "    Use operator-verified executables for XRAY_BIN and AETHER_BIN and distinct managed SOCKS ports." >&2
   exit 1
 fi
+read -r MANAGED_REALITY MANAGED_AETHER ACTIVE_OUTBOUND <<< "${MANAGED_OUTBOUND}"
+
+# Write support units only after the unprivileged relay account exists. This does not enable the timer.
+/bin/bash "${APP_DIR}/tunnelgosha-cli.sh" --install-support
 
 # 4. Stop previous instance & atomically replace config + unit + Caddyfile + CLI menu
 echo "[*] Applying configuration and restarting services..."
 systemctl stop tunnelgosha 2>/dev/null || true
 systemctl reset-failed tunnelgosha 2>/dev/null || true
-if [[ -f "${XRAY_UNIT}" ]]; then
-  systemctl stop "${XRAY_SERVICE}"
-fi
 
 chown tunnelgosha:tunnelgosha "${TMP_ENV}" /etc/tunnelgosha
 mv -fT "${TMP_ENV}" "${ENV_PATH}"
@@ -435,7 +468,7 @@ fi
 cat > /etc/systemd/system/tunnelgosha.service <<EOF
 [Unit]
 Description=TunnelGosha — ProxyGosha Iran Server Relay
-After=network-online.target ${XRAY_SERVICE}
+After=network-online.target ${XRAY_SERVICE} ${AETHER_SERVICE}
 Wants=network-online.target
 
 [Service]
@@ -542,14 +575,23 @@ if [[ "${DO_BBR}" == "yes" && -x /usr/local/bin/tunnelgosha ]]; then
 fi
 
 # 5. Start/restart services
+configure_managed_outbound() {
+  local unit="$1" mode="$2" configured="$3"
+  if [[ "${configured}" -eq 0 ]]; then
+    systemctl disable --now "${unit}" >/dev/null 2>&1
+    return
+  fi
+  systemctl reset-failed "${unit}" 2>/dev/null || true
+  if ! systemctl restart "${unit}" || ! systemctl enable "${unit}" >/dev/null 2>&1; then
+    echo "[!] Could not start or enable ${unit}." >&2
+    # Keep the selected route available if a saved alternative could not start.
+    [[ "${ACTIVE_OUTBOUND}" != "${mode}" ]]
+  fi
+}
+
 systemctl daemon-reload
-if [[ "${MANAGED_REALITY}" -eq 1 ]]; then
-  systemctl reset-failed "${XRAY_SERVICE}" 2>/dev/null || true
-  systemctl restart "${XRAY_SERVICE}"
-  systemctl enable "${XRAY_SERVICE}" >/dev/null 2>&1
-else
-  systemctl disable --now "${XRAY_SERVICE}" >/dev/null 2>&1
-fi
+configure_managed_outbound "${XRAY_SERVICE}" reality "${MANAGED_REALITY}"
+configure_managed_outbound "${AETHER_SERVICE}" aether "${MANAGED_AETHER}"
 systemctl enable tunnelgosha >/dev/null 2>&1 || true
 systemctl restart tunnelgosha
 systemctl reset-failed caddy 2>/dev/null || true

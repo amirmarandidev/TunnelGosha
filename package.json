@@ -13,6 +13,6 @@
     "doctor": "node server.mjs --doctor",
     "test": "npm run test:e2e && npm run test:local",
     "test:e2e": "node test/e2e.mjs",
-    "test:local": "node test/ip-scanner.test.mjs && node --test test/outbound-reality.test.mjs"
+    "test:local": "node test/ip-scanner.test.mjs && node --test test/outbound-reality.test.mjs test/outbound-aether.test.mjs test/update.test.mjs test/update-control.test.mjs test/panel-update.test.mjs"
   }
 }

@@ -35,10 +35,11 @@
 ## أبرز المزايا
 
 - 🔎 **ماسح IP وDNS متقدّم داخل لوحة الويب:** افتح **IP Scanner** من صفحة **Clean IP** أو **DNS settings** أو القائمة الجانبية لفحص خوادم DNS/DoH ونطاقات Cloudflare من خادمك، مع ترتيب النتائج حسب زمن الاستجابة (`Fastest`/`Slowest`)، ومعاينة مسودة لـ IP واحد، أو اختيار متعدد حتى 32 عنوان IP نظيف / 8 خوادم DNS متوافقة — ولا يُطبَّق أي تغيير إلا بعد **الحفظ**.
-- **إعدادات مستقلة لمسار الخروج:** أبقِ نقل WebSocket الافتراضي واختر الاتصال المباشر، أو بروكسي SOCKS5/HTTP CONNECT، أو مسار VLESS-Reality عبر Xray توفره بنفسك. يمكنك ضبط DNS وعناوين الوجهة وتجزئة ClientHello في TLS بشكل مستقل. تقارن أداة **Auto-DPI** عدداً محدوداً من المسارات قبل التطبيق.
-- 🎨 **لوحة ويب زجاجية مقسّمة ومتجاوبة (`/<PANEL_KEY>`):** بدون JavaScript وباللغتين الإنجليزية والفارسية، مع قائمة جانبية لسبعة أقسام (`Overview`، `Network`، `Clean IP`، `DNS settings`، `TLS fragmentation`، `Relay`، `Outbound connection`) وحفظ معزول لكل قسم وإعدادات DoH جاهزة (`Cloudflare`، `Google`، `AdGuard`).
+- **إعدادات مستقلة لمسار الخروج:** أبقِ نقل WebSocket الافتراضي واختر الاتصال المباشر، أو بروكسي SOCKS5/HTTP CONNECT، أو مسار VLESS-Reality عبر Xray، أو **Aether Core** (`MASQUE`، `MASQUE-in-MASQUE` / `mim`، `gool`، `gool-classic`، `wg`). توفّر أنت الملف التنفيذي لأي من المحرّكين. يمكنك ضبط DNS وعناوين الوجهة وتجزئة ClientHello في TLS بشكل مستقل. تقارن أداة **Auto-DPI** عدداً محدوداً من المسارات قبل التطبيق.
+- 🎨 **لوحة ويب زجاجية مقسّمة ومتجاوبة (`/<PANEL_KEY>`):** باللغتين الإنجليزية والفارسية، مع قائمة جانبية لسبعة أقسام (`Overview`، `Network`، `Clean IP`، `DNS settings`، `TLS fragmentation`، `Relay`، `Outbound connection`) وحفظ معزول لكل قسم وإعدادات DoH جاهزة (`Cloudflare`، `Google`، `AdGuard`) وتذييل مختوم مع زر **Click to Copy** لعناوين الدعم. لا يُستخدم JavaScript إلا للنسخ الاختياري إلى الحافظة.
 - ⚡ **تزامن مباشر مع [ProxyGosha v1.7.0+](https://github.com/amirmarandidev/ProxyGosha):** يعرض شريط الحالة أعلى لوحة ProxyGosha اتصال TunnelGosha مباشرة باللون الأخضر مع الإصدار وزمن الاستجابة، ويتيح تشغيل أو إيقاف النفق بنقرة واحدة.
 - 🚀 **تثبيت بأمر اقتران (`--pair=`) وقائمة تفاعلية:** نزّل أمر الاقتران الخاص من **ProxyGosha → ⚡ Tunnel Mode** لإعداد Node.js وHTTPS عبر Caddy وTCP BBR وقائمة `sudo tunnelgosha`.
+- 🔄 **فحص وتحديثات موثّقة من GitHub:** افحص إصدارات GitHub الرسمية من اللوحة أو عبر `node server.mjs --check-update` و`sudo tunnelgosha update --check`، وثبّت التحديثات ذرياً على Linux systemd عبر `sudo tunnelgosha update` (مع التحقق الصحي والتراجع التلقائي ومؤقّت `--auto-enable` الاختياري).
 
 ---
 
@@ -55,8 +56,8 @@
 - **يبدو كموقع عادي:** أي زيارة بالمتصفح تعرض نفس المتجر التمويهي الخاص بـ ProxyGosha.
 - **لا يفك تشفير المحادثات:** ينقل TunnelGosha بيانات بروتوكول تيليجرام المشفرة ولا يغيّر طريقة تشفير تيليجرام.
 - **لوحة الإدارة معزولة تماماً:** يحجب ProxyGosha جميع مسارات لوحة الإدارة عن حركة النفق.
-- **يكفي خادم VPS واحد:** لا يحتاج WebSocket الافتراضي إلى VPS ثانٍ أو إلى `PROXY_DO` في الـ Worker، حتى مع بروكسي صادر عادي أو Reality.
-- **بلا حزم npm:** يعمل المسار الافتراضي بـ Node.js (`>= 18.18`) فقط. Xray اختياري ولا يأتي مع المشروع ولا ينزّله المثبّت.
+- **يكفي خادم VPS واحد:** لا يحتاج WebSocket الافتراضي إلى VPS ثانٍ أو إلى `PROXY_DO` في الـ Worker، حتى مع بروكسي صادر عادي أو Reality أو Aether.
+- **بلا حزم npm:** يعمل المسار الافتراضي بـ Node.js (`>= 18.18`) فقط. Xray وAether اختياريان؛ لا يأتيان مع المشروع ولا ينزّلهما المثبّت.
 
 ---
 
@@ -94,7 +95,7 @@ docker compose up -d --build
 
 اجعل قراءة `.env` والكتابة فيه للمالك فقط (الصلاحية `0600` على Unix أو تحكم مكافئ في الوصول). في تثبيت الخدمة، يملك حساب `tunnelgosha` الملف `/etc/tunnelgosha/.env`.
 
-- **لوحة المتصفح:** يقدّم TunnelGosha اللوحة الخاصة مباشرة على `https://ir.yourdomain.ir/<PANEL_KEY>`، حتى في وضع `hop`، دون JavaScript ومع حماية CSRF. لا تظهر قيم الأسرار المخزّنة في HTML أو التشخيص. بعد ضبط `PROXY_SECRET`، صدّر رابط تيليجرام في طرفية خاصة بالأمر `node server.mjs --print-link`. يمكن أن يعرض `sudo tunnelgosha link` عنوان اللوحة وروابط تيليجرام أيضاً؛ لا تسجّل مخرجات هذين الأمرين.
+- **لوحة المتصفح:** يقدّم TunnelGosha اللوحة الخاصة مباشرة على `https://ir.yourdomain.ir/<PANEL_KEY>`، حتى في وضع `hop`، مع حماية CSRF. يعمل التنقل والنماذج والأدوات دون JavaScript. السكربت الوحيد مسموح به عبر `nonce` في سياسة CSP، ومخصص للنسخ إلى الحافظة؛ يمكنك أيضاً نسخ النص يدوياً. لا تظهر قيم الأسرار المخزّنة في HTML أو التشخيص. بعد ضبط `PROXY_SECRET`، صدّر رابط تيليجرام في طرفية خاصة بالأمر `node server.mjs --print-link`. يمكن أن يعرض `sudo tunnelgosha link` عنوان اللوحة وروابط تيليجرام أيضاً؛ لا تسجّل مخرجات هذين الأمرين.
 - **القائمة التفاعلية:** شغّل `sudo tunnelgosha` في أي وقت دون حفظ أوامر Linux.
 - **المراقبة الحية من ProxyGosha:** اضبط `RELAY_DOMAIN`. يظهر الاتصال باللون الأخضر عند نجاح فحص الحالة المصادَق عليه، وقد يعرض الشريط وسائل النقل النشطة التي أبلغ عنها TunnelGosha.
 
@@ -118,7 +119,7 @@ docker compose up -d --build
 
 ## مسار الاتصال الصادر
 
-`OUTBOUND_MODE` مستقل عن وسيلة النقل. يختار `auto` (الافتراضي) Reality إن كان مُعدّاً، ثم البروكسي المُعدّ، وإلا `direct`، ولا يبدّل المسار عند الفشل. يَستخدم `proxy` رابط `UPSTREAM_PROXY` من نوع `socks5://` أو `socks5h://` أو `http://` CONNECT. يعمل كلّ من البروكسي وReality مع `ws` بلا `PROXY_DO`.
+`OUTBOUND_MODE` مستقل عن `RELAY_TRANSPORT`. يختار `auto` (الافتراضي) Reality إن كان مُعدّاً، ثم Aether المُعدّ، ثم البروكسي المُعدّ، وإلا `direct`، ولا يبدّل المسار عند الفشل. يَستخدم `proxy` رابط `UPSTREAM_PROXY` من نوع `socks5://` أو `socks5h://` أو `http://` CONNECT. يعمل البروكسي وReality وAether مع `ws` بلا `PROXY_DO`.
 
 عنوان الـ Worker الثابت (`UPSTREAM_IP`) أو قائمة `UPSTREAM_IPS` التي تتكيف مع حالة الاتصال أو DNS المخصص/DoH مستقلة عن `UPSTREAM_REALITY_CLEAN_IP`، الذي يحدد عنوان خادم Reality وحده. بدونه يُحل اسم خادم Reality الخاص به عبر DNS المخصص أو DoH المختار، وإلا عبر DNS النظام؛ لا تُستخدم قائمة عناوين الـ Worker لخادم Reality.
 
@@ -132,7 +133,29 @@ sudo tunnelgosha reality set [--xray-bin=/absolute/verified/xray] [--socks-port=
 
 `TLS_FRAGMENT_MODE` مستقل: يباعد `tcp` بين عمليات الكتابة، ويقسّم `tls-record` رسالة ClientHello إلى سجلات TLS صالحة، ويجمع `both` بينهما. تحترم كل وسائل النقل الإعداد لاتصالات HTTPS/WSS الصادرة من التطبيق مع تحقق صارم من الشهادة واسم المضيف. لا يعدّل مصافحة Reality التي ينفّذها Xray، ولا يزوّر الحزم أو ينفّذ إرباك DPI على مستوى الحزم، ولا يتطلب صلاحيات شبكية منخفضة المستوى في النواة.
 
+### مسار Aether الاختياري
+
+يختار `OUTBOUND_MODE=aether` هذا المسار صراحةً حتى مع ضبط Reality. اضبط `AETHER_BIN` على المسار المطلق لملف Aether تنفيذي محلي تتحقق منه وتوفّره بنفسك ويمكن لحساب التطبيق أو الخدمة تشغيله. لا يرفقه TunnelGosha ولا ينزّله.
+
+- يقبل `AETHER_PROTOCOL` القيم `masque` (الافتراضي) أو `masque-h2` أو `mim` أو `gool` أو `gool-classic` أو `wg`. هذه بروتوكولات محرك Aether وليست وسائل نقل للنفق. تمرّر قيم `UPSTREAM_FAMILY` وهي `4` و`6` و`auto` الخيارات `-4` و`-6` و`--dual` بالترتيب.
+- `AETHER_SCAN` اختياري: `turbo` أو `balanced` أو `thorough` أو `stealth` أو `ironclad`. و`AETHER_NOIZE` اختياري: `off` أو `light` أو `firewall` أو `balanced` أو `gfw` أو `aggressive`. تركهما فارغين يبقي الاختيار للمحرك. `AETHER_FRAGMENT` إما `true` أو `false` (الافتراضي)، وهو مستقل عن `TLS_FRAGMENT_MODE`.
+- يقبل `AETHER_PEER` و`AETHER_GOOL_PEER` عنوان IP حرفياً فقط: `IPv4:port` أو `[IPv6]:port`، والمنفذ من `1` إلى `65535`. لا أسماء مضيفين ولا عناوين URL. لا يُقبل `AETHER_PEER` مع `mim`، ولا يُقبل `AETHER_GOOL_PEER` إلا مع `gool`. العنوانان يخصان المحرك لا وجهة الـ Worker.
+
+يتصل التطبيق بـ `socks5h` على `127.0.0.1` فقط. يحل Aether اسم الـ Worker عبر النفق مهما كان `UPSTREAM_DNS_MODE`، إلا عند تحديد `UPSTREAM_IP` صراحةً؛ حتى عند تثبيت العنوان تبقى شهادة TLS واسم مضيف الـ Worker قيد التحقق. يحل Aether اسم وسيط HTTPS بالطريقة نفسها ما لم يُضبط `RELAY_HOP_IP`. لا يطلب المستمع مصادقة محلية؛ لا تكشف منفذ SOCKS للشبكة. مع `AETHER_SOCKS_PORT` فارغ يعمل المحرك كعملية فرعية بلا صلاحيات الجذر على منفذ محلي مؤقت. في تثبيت systemd يخصّص المنفذ الثابت من `1024` إلى `65535` لخدمة `tunnelgosha-aether.service`؛ اضبطها من CLI.
+
+يضبط `sudo tunnelgosha aether set --aether-bin=/absolute/path/to/verified/aether` الإعدادات ويختار Aether صراحةً، ثم يفحص المسار قبل إعادة تشغيل النفق. تبقى الخيارات غير المذكورة على قيمها؛ استخدم `--socks-port=` للعملية الفرعية. يفحص `sudo tunnelgosha aether test` اتصال TLS الموثّق بالـ Worker، ويعرض `sudo tunnelgosha aether status` الحالة. يمسح `sudo tunnelgosha aether remove` الإعدادات ويعطّل الخدمة دون حذف الملف التنفيذي، ويعيد الوضع `aether` إلى `auto`. فحص TLS ليس اختباراً كاملاً لبروتوكول تيليجرام. [خيارات CLI الكاملة](llms-full.txt)
+
 **الوضع المحلي:** استخدم `MITM_MODE=local` أو `--local-mitm` على Windows أو Linux أو macOS. اضبط `LISTEN_HOST=127.0.0.1` واختر `LISTEN_PORT=443` (الافتراضي محلياً) واسماً واحداً تملكه لـ `PUBLIC_DOMAIN`، مختلفاً عن اسم الـ Worker ودون محارف بدل. اربط هذا الاسم وحده بـ `127.0.0.1` في ملف `hosts`. شغّل `node server.mjs --local-mitm --ca-init` للتهيئة الصريحة عبر OpenSSL و`node server.mjs --local-mitm --ca-print` لعرض الشهادة العامة فقط. أضف الثقة يدوياً في التطبيق أو النظام؛ لا يتغير البروكسي أو مخزن الثقة تلقائياً ولا تُستخدم الشهادة المحلية للتحقق من TLS الصادر.
+
+## التحديثات
+
+للفحص دون تثبيت، شغّل `node server.mjs --check-update` أو `sudo tunnelgosha update --check` في تثبيت systemd. الإعداد الافتراضي `UPDATE_CHECK_ROUTE=direct` يتصل بـ GitHub مباشرةً، و`UPDATE_CHECK_ROUTE=outbound` يستخدم المسار الصادر دون إعادة استخدام عنوان الـ Worker الثابت أو قائمته. يُتحقّق من TLS في الحالتين. للفحص مهلة محددة وذاكرة مؤقتة قصيرة؛ تعذّر الوصول إلى GitHub لا يمنع بدء النفق أو تشغيل اللوحة أو تمرير الحركة.
+
+لتثبيت إصدار أحدث في تثبيت systemd المحصّن استخدم `sudo tunnelgosha update` بالضبط. لا تثبّت لوحة التحكم تحديثات النظام. المؤقّت المنفصل `tunnelgosha-update.timer` معطّل افتراضياً؛ شغّل `sudo tunnelgosha update --auto-enable` لتفعيله و`sudo tunnelgosha update --auto-disable` لتعطيله. تثبيت النظام يتصل بـ GitHub مباشرةً؛ إعداد المسار أعلاه خاص بالفحص.
+
+يقيّد المحدّث الطلبات وإعادات التوجيه إلى وجهات HTTPS مسموح بها على GitHub للمستودع الرسمي. يفحص أحدث بيانات الإصدار وبصمة SHA-256 المنشورة إن وُجدت، ثم يتحقق من الأرشيف أو الملفات الخام المثبتة على الالتزام المرتبط بالوسم، ومن الإصدار والبنية وصياغة الملفات. لا يعود إلى إصدار أقدم ولا يعيد تثبيت الإصدار نفسه. يتطلب تثبيت Linux برنامج `/usr/bin/python3` ومكتبته القياسية ونظام ملفات يدعم التبديل الذري للمجلدات عبر `renameat2(RENAME_EXCHANGE)`. تبقى إعدادات `.env` الخاصة وبيانات CA ووحدات systemd المحمية على حالها.
+
+لا يتاح التثبيت من اللوحة إلا مع تشغيل `node server.mjs --supervise-updates` صراحةً لحساب مخصص غير جذري على Linux يملك تثبيتاً مستقلاً بملفات التطبيق في مجلد واحد قابل للكتابة، وله صلاحية الكتابة في مجلده الأب. لا تستخدم هذا الوضع في نسخة Git أو Docker أو تثبيت systemd المحصّن. استخدم مستمع HTTP على منفذ loopback ثابت خلف وسيط HTTPS عكسي، لا TLS أصلياً أو MITM محلياً. يُحمى طلب التثبيت بـ CSRF ويُتحقّق من صحة النسخة الجديدة بالمصادقة؛ عند فشل التشغيل يستعيد المشرف النسخة السابقة ويتحقق من سلامتها. [الشروط والحدود التقنية](llms-full.txt)
 
 ---
 
@@ -154,11 +177,15 @@ sudo tunnelgosha reality set [--xray-bin=/absolute/verified/xray] [--socks-port=
 | `UPSTREAM_FAMILY` | لا | `4` | `4` (IPv4 فقط لتجنب تعارض `RELAY_IP`)، أو `6`، أو `auto`. |
 | `UPSTREAM_IP` / `UPSTREAM_IPS` | لا | — | عنوان Worker ثابت أو قائمة حتى 32 عنواناً له. |
 | `UPSTREAM_DNS_MODE` | لا | `system` | `system` أو `custom` (`UPSTREAM_DNS`) أو `doh` (`UPSTREAM_DOH`) أو `pool` (`UPSTREAM_IPS`). |
-| `OUTBOUND_MODE` | لا | `auto` | `auto` أو `direct` أو `proxy` أو `reality`. |
+| `OUTBOUND_MODE` | لا | `auto` | `auto` أو `direct` أو `proxy` أو `reality` أو `aether`. |
 | `UPSTREAM_PROXY` | مع `proxy` | — | بروكسي `socks5://` أو `socks5h://` أو `http://` CONNECT. |
 | `UPSTREAM_REALITY_URL` / `UPSTREAM_REALITY_CLEAN_IP` | الرابط مع `reality`، والعنوان اختياري | — | رابط VLESS-Reality الخاص وعنوان ثابت اختياري لخادم Reality. |
 | `XRAY_BIN` / `XRAY_SOCKS_PORT` | الملف التنفيذي مع `reality`، والمنفذ اختياري | — | مسار Xray المطلق؛ منفذ فارغ للعملية الفرعية أو من `1024` إلى `65535` لخدمة systemd. |
+| `AETHER_BIN` / `AETHER_SOCKS_PORT` | الملف التنفيذي لتشغيل Aether، والمنفذ اختياري | — | المسار المطلق للملف الموثوق؛ منفذ فارغ للعملية الفرعية أو من `1024` إلى `65535` لخدمة systemd. |
+| `AETHER_PROTOCOL` / `AETHER_SCAN` / `AETHER_NOIZE` / `AETHER_FRAGMENT` | لا | `masque` / الافتراضي / الافتراضي / `false` | بروتوكول Aether (`masque`، `masque-h2`، `mim`، `gool`، `gool-classic`، `wg`) وخيارات المسح وNoize والتجزئة الاختيارية. |
+| `AETHER_PEER` / `AETHER_GOOL_PEER` | لا | — | نقاط اتصال محرك Aether الحرفية (`IPv4:port` أو `[IPv6]:port`)، مستقلة عن عنوان الـ Worker. |
 | `TLS_FRAGMENT_MODE` | لا | `off` | `off` أو `tcp` أو `tls-record` أو `both`، مع `TLS_FRAGMENT_LEN` و`TLS_FRAGMENT_DELAY_MS`. |
+| `UPDATE_CHECK_ROUTE` | لا | `direct` | `direct` لفحص GitHub مباشرةً أو `outbound` للفحص عبر المسار الصادر المختار. |
 
 ---
 
@@ -180,9 +207,13 @@ sudo tunnelgosha reality set [--xray-bin=/absolute/verified/xray] [--socks-port=
 ## ملاحظات وإخلاء مسؤولية
 
 - راجع شروط الاستخدام وحدود الترافيك لدى مزود خادم VPS الخاص بك.
-- أُجريت اختبارات Node محلياً عبر loopback بخادم SOCKS يحاكي Xray. لم يُختبر Xray الفعلي أو systemd على Linux أو اتصال حافة Cloudflare في بيئة اختبار Windows.
+- تستخدم اختبارات Node على loopback محاكيات SOCKS بدلاً من Xray وAether. لا تغطي المحرّكين الفعليين أو WARP وحافة Cloudflare في الخدمة الفعلية أو عملاء تيليجرام أو نشر systemd على Linux.
 - لا يعمل أي نفق خارجي في حال الانقطاع الكامل للإنترنت الدولي.
 - هذا المشروع للأغراض التعليمية والاستخدام الشخصي فقط.
+
+### ختم تذييل اللوحة
+
+لإعادة توليد التذييل مرّر إلى `node scripts/seal-footer.mjs` عبر stdin كائن JSON يحوي النص `credit` والمصفوفة `wallets` بعناصر `label` و`address`. استبدل التصريحين `BUILD_SEAL` و`BUILD_SEAL_DIGEST` في `src/build-seal.mjs` بالمخرجات. يتحقق التطبيق من البصمة ويربطها مع البايتات المفكوكة بمفاتيح HMAC للوحة. الختم لإخفاء تمثيل النص فقط، وليس سريّة أو توقيع إصدار أو ضماناً أمام من يتحكم في الشفرة المصدرية.
 
 ---
 

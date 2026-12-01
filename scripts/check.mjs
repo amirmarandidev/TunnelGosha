@@ -1,9 +1,20 @@
 import { spawnSync } from "node:child_process";
-import { readdirSync } from "node:fs";
+import assert from "node:assert/strict";
+import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { readInstallerModules, readPackageVersion } from "../src/update-install.mjs";
+import { buildSealedRuntime } from "../src/build-seal.mjs";
+import { VERSION } from "../src/server.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
+const read = (file) => readFileSync(join(root, file));
+assert.equal(readPackageVersion(read("package.json"), "VERSION").text, VERSION);
+const modules = readdirSync(join(root, "src"), { withFileTypes: true })
+  .filter((entry) => entry.isFile() && /(?:\.mjs|\.woff2|\.OFL\.txt)$/.test(entry.name)).map(({ name }) => name);
+assert.deepEqual(readInstallerModules(read("install.sh")).sort(), modules.sort(), "RELAY_MODULES must match the application modules and assets");
+buildSealedRuntime("check-only", "check-only");
+for (const file of ["install.sh", "tunnelgosha-cli.sh"]) assert.equal(read(file).includes(13), false, `${file} must use LF endings`);
 
 function* modulesIn(dir) {
   for (const entry of readdirSync(join(root, dir), { withFileTypes: true })) {
@@ -19,4 +30,4 @@ for (const file of files) {
   if (error) throw error;
   if (status !== 0) process.exit(status ?? 1);
 }
-console.log(`Checked ${files.length} modules.`);
+console.log(`Checked ${files.length} modules, release inventory, version, and build seal.`);

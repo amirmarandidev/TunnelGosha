@@ -1,0 +1,50 @@
+import { appendFileSync, readFileSync } from "node:fs";
+import http from "node:http";
+import { createUpdateChild } from "./update-control.mjs";
+
+const config = JSON.parse(readFileSync(process.env.ENV_FILE));
+const release = JSON.parse(readFileSync(new URL("./package.json", import.meta.url)));
+let authorized = false;
+const control = createUpdateChild({ onDisconnect: () => new Promise((resolve) => {
+  appendFileSync(config.stops, JSON.stringify({ pid: process.pid, version: release.version }) + "\n");
+  server.close(resolve);
+  server.closeAllConnections?.();
+}) });
+process.on("message", (message) => { if (message?.type === "tg-update:status") authorized = true; });
+
+const server = http.createServer((req, res) => {
+  if (req.headers["x-tunnelgosha-auth"] !== config.relayKey) {
+    res.statusCode = 404;
+    res.end();
+    return;
+  }
+  const url = new URL(req.url, "http://127.0.0.1");
+  const send = (body) => res.end(JSON.stringify(body));
+  switch (url.pathname) {
+    case "/_tg_relay_ping":
+      send({ ok: true, service: "tunnelgosha", version: release.reportedVersion ?? release.version });
+      break;
+    case "/status":
+      send({ status: control?.status(), authorized, pid: process.pid, version: release.version, argv: process.argv.slice(2) });
+      break;
+    case "/request":
+      send(control?.requestInstall(url.searchParams.get("version")) ?? false);
+      break;
+    case "/raw":
+      process.send({ type: "tg-update:install", version: url.searchParams.get("version"),
+        appDir: "/not-the-app-dir", envFile: "/not-the-env-file" });
+      send(true);
+      break;
+    case "/crash":
+      res.end("true", () => process.exit(31));
+      break;
+    default:
+      res.statusCode = 404;
+      res.end();
+  }
+});
+server.on("error", () => process.exit(1));
+server.listen(config.listenPort, config.listenHost, () => {
+  if (release.crashes) process.exit(31);
+  control?.notifyListening(server.address());
+});

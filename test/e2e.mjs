@@ -26,6 +26,7 @@ import { fileURLToPath } from "node:url";
 import { createTunnelServer, decodePairingToken, loadConfig as loadProductionConfig, parseDotEnv, runDoctor } from "../src/server.mjs";
 import { createHopForwarder } from "../examples/hop-forwarder.mjs";
 import { managedRealityProxy } from "../src/reality-runtime.mjs";
+import { startMockAetherSocks } from "./fixtures/aether-e2e-socks.mjs";
 import { assertSplitClientHello, listenLocal, startMockDns, startMockProxy, startWireTap } from "./helpers/loopback.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -703,7 +704,7 @@ async function runAntiDpiCases(workerMod, getEnv, getCfIp, plainUpstream, domain
       QUIET: "true"
     };
     async function startRelay(overrides) {
-      const tunnel = createTunnelServer(loadConfig({ ...baseEnv, ...overrides }));
+      const tunnel = createTunnelServer(loadConfig({ ...baseEnv, ...overrides }), { updateOptions: false });
       tunnel.server.listen(0, loopback);
       await once(tunnel.server, "listening");
       return use({ ...tunnel, port: tunnel.server.address().port, close: tunnel.shutdown });
@@ -943,11 +944,16 @@ async function runAntiDpiCases(workerMod, getEnv, getCfIp, plainUpstream, domain
         assert.equal(panel.status, 200);
         assert.equal(panel.headers["cache-control"], "no-store");
         const csp = panel.headers["content-security-policy"] || "";
-        for (const directive of ["default-src 'none'", "style-src 'unsafe-inline'", "base-uri 'none'", "form-action 'self'", "frame-ancestors 'none'"]) {
+        for (const directive of ["default-src 'none'", "script-src-attr 'none'", "base-uri 'none'", "form-action 'self'", "frame-ancestors 'none'"]) {
           assert.ok(csp.includes(directive), `Missing panel CSP: ${directive}`);
         }
         const html = panel.body.toString();
-        assert.ok(!/<script\b/i.test(html), "Control panel must remain zero JavaScript");
+        const nonce = /(?:^|;\s*)script-src 'nonce-([A-Za-z0-9_-]{24})'(?:;|$)/.exec(csp)?.[1];
+        assert.ok(nonce);
+        assert.match(csp, new RegExp(`(?:^|;\\s*)style-src 'nonce-${nonce}'(?:;|$)`));
+        assert.doesNotMatch(csp, /unsafe-inline|script-src-elem/);
+        assert.deepEqual([...html.matchAll(/<script\b[^>]*>/gi)].map(([tag]) => tag), [`<script nonce="${nonce}">`]);
+        assert.match(html, /navigator\.clipboard\.writeText/);
         assertNoSecrets(html, credentials, "Panel settings HTML");
         for (const lang of ["en", "fa"]) {
           const page = lang === "fa" ? html : (await get(`${panelPath}?section=fragment`)).body.toString();
@@ -1104,13 +1110,40 @@ async function readRelayEcho(ws, id, length) {
   return echoed;
 }
 
+async function expectHttpsEcho(request, token, secret, plain) {
+  const auth = { Authorization: `Bearer ${token}` };
+  const obf = await buildClientObf2(secret, 1, plain);
+  const batch = Buffer.from(concat(makeFrame(0x01, 1), makeFrame(0x02, 1, obf.wire)));
+  const up = await request("POST", "/api/v1/up", {
+    ...auth, "Content-Type": "application/octet-stream", "X-Up-Seq": "1"
+  }, batch);
+  assert.equal(up.status, 204);
+  assert.equal(up.headers["x-up-ack"], "1");
+
+  let echoed = new Uint8Array(0);
+  for (let poll = 0; poll < 5 && echoed.length < plain.length; poll++) {
+    const down = await request("POST", "/api/v1/down", { ...auth, "X-Down-Cursor": String(poll) });
+    assert.equal(down.status, 200);
+    assert.equal(down.headers["x-down-cursor"], String(poll + 1));
+    for (const frame of parseFrames(down.body)) {
+      if (frame.id !== 1) continue;
+      assert.notEqual(frame.type, 0x03, "The DC stream closed before completing its HTTPS echo");
+      if (frame.type === 0x02) echoed = concat(echoed, frame.payload);
+    }
+  }
+  assert.equal(echoed.length, plain.length, "The HTTPS relay must return the complete ciphertext exactly once");
+  assert.ok(Buffer.from(await obf.decryptReply(echoed)).equals(plain), "Decrypted HTTPS echo must match byte-for-byte");
+  assert.equal((await request("DELETE", "/api/v1/session", auth)).status, 204);
+}
+
 async function runRelayTransportCases(workerMod, env, getCfIp, domain, dcWrites, doInstances) {
   const resources = [];
   const loopback = "127.0.0.1";
   const upstreamName = "pg.test";
   const relayKey = env.RELAY_KEY;
   const secret = Buffer.from(env.SECRET, "hex");
-  const muxSecret = sha256(concat(Buffer.from("proxygosha-profile-secret-v1\n"), secret, Buffer.from("\nmobile-mux"))).subarray(0, 16);
+  const profileSecret = (profile) => sha256(concat(Buffer.from("proxygosha-profile-secret-v1\n"), secret, Buffer.from(`\n${profile}`))).subarray(0, 16);
+  const muxSecret = profileSecret("mobile-mux");
   const sensitive = [relayKey, env.SECRET, env.ADMIN_KEY];
   const certificates = {
     cert: fs.readFileSync(path.join(TLS_FIXTURES, "loopback-cert.pem")),
@@ -1156,8 +1189,7 @@ async function runRelayTransportCases(workerMod, env, getCfIp, domain, dcWrites,
     return httpReq(host.port, method, reqPath, headers, body, { servername: upstreamName, rejectUnauthorized: true });
   }
 
-  async function session(tunnel, mux = false) {
-    const proxySecret = mux ? muxSecret : secret;
+  async function session(tunnel, { proxySecret = secret, carrier = "websocket-lanes" } = {}) {
     const cap = b64u(hmacSha256(proxySecret, Buffer.from(`tdesktop-web-proxy-bridge-v1\n${domain}`)));
     const bridge = await tunnel.request("GET", `/?bridge=${cap}`);
     assert.equal(bridge.status, 200, "Bridge bootstrap must return the live Worker page");
@@ -1167,7 +1199,7 @@ async function runRelayTransportCases(workerMod, env, getCfIp, domain, dcWrites,
       "Content-Type": "application/octet-stream", Authorization: `Bearer ${bootstrap}`
     }, Buffer.from([0x10, 0, 0, 0, 0, 0, 0, 1, 1]));
     assert.equal(res.status, 200);
-    assert.equal(res.headers["x-carrier-mode"], mux ? "websocket" : "websocket-lanes");
+    assert.equal(res.headers["x-carrier-mode"], carrier);
     const token = res.headers["x-session-token"];
     assert.ok(token?.length > 20);
     return { token, secrets: [cap, bootstrap, token] };
@@ -1233,7 +1265,7 @@ async function runRelayTransportCases(workerMod, env, getCfIp, domain, dcWrites,
     assert.equal(doctor.checks.find(({ id }) => id === "stage4")?.detailEn.includes("ACK and cursor verified"), true);
     const firstH2Request = h2Upstream.requests.length;
     const laneSession = await session(h2Tunnel);
-    const muxSession = await session(h2Tunnel, true);
+    const muxSession = await session(h2Tunnel, { proxySecret: muxSecret, carrier: "websocket" });
     const h2Secrets = [...laneSession.secrets, ...muxSession.secrets];
     const [lane, mux] = await Promise.all([h2Tunnel.open(laneSession.token, 3), h2Tunnel.open(muxSession.token, 0)]);
     const pendingPolls = await waitForRelay(() => {
@@ -1645,6 +1677,85 @@ async function runRelayTransportCases(workerMod, env, getCfIp, domain, dcWrites,
     realityWs.close();
     console.log("PASS Reality routing: authenticated loopback SOCKS to verified WSS with a destination pool and no PROXY_DO (Xray mocked)");
 
+    // ---- Aether: HTTPS long polling and native WSS must both use loopback SOCKS5h ----
+    {
+      const worker = await upstream();
+      let directDials = 0;
+      const direct = await listenLocal(net.createServer((socket) => {
+        directDials++;
+        socket.destroy();
+      }));
+      resources.push(direct.close);
+      const socks = await startMockAetherSocks(worker.port, direct.port);
+      resources.push(socks.close);
+      const name = "localhost";
+      const settings = {
+        UPSTREAM_URL: `https://${name}:${direct.port}`, UPSTREAM_IP: "", UPSTREAM_FAMILY: "4",
+        UPSTREAM_DNS_MODE: "pool", UPSTREAM_IPS: loopback,
+        OUTBOUND_MODE: "aether", AETHER_SOCKS_PORT: String(socks.port), AETHER_PEER: "192.0.2.81:2408",
+        RELAY_TRANSPORT: "ws", PROXY_SECRET: `dd${env.SECRET}`
+      };
+      let previousDial = 0;
+      function checkSocksDials(host = name) {
+        const dials = socks.requests.slice(previousDial);
+        assert.ok(dials.length > 0, "This phase must issue a new Aether SOCKS CONNECT");
+        for (const dial of dials) assert.deepEqual(dial, { atyp: 3, host, port: direct.port });
+        previousDial = socks.requests.length;
+      }
+
+      const tunnel = await startTunnel(worker, settings);
+      const httpsSecret = profileSecret("https-do");
+      const httpsSession = await session(tunnel, { proxySecret: httpsSecret, carrier: "https" });
+      const httpsPlain = Buffer.from("Aether long-poll Obfuscated2\x00\xff\x80", "latin1");
+      const dcStart = dcWrites.length;
+      await expectHttpsEcho(tunnel.request, httpsSession.token, httpsSecret, httpsPlain);
+      assert.ok(Buffer.concat(dcWrites.slice(dcStart)).equals(httpsPlain));
+      assert.ok(worker.requests.some(({ path: route }) => route === "/api/v1/up"));
+      assert.ok(worker.requests.some(({ path: route }) => route === "/api/v1/down"));
+      assert.ok(worker.requests.every(({ upgrade }) => !upgrade), "The HTTPS carrier must use long polling, not an upgrade");
+      checkSocksDials();
+
+      const wsSession = await session(tunnel);
+      const wsStart = worker.requests.length;
+      const beforeUpgrade = socks.requests.length;
+      const ws = await tunnel.open(wsSession.token, 1);
+      await expectEcho(ws, "Aether WSS Obfuscated2");
+      ws.close();
+      assert.ok(socks.requests.length > beforeUpgrade, "The WSS upgrade must establish its own SOCKS tunnel");
+      checkSocksDials();
+      assert.ok(worker.requests.slice(wsStart).some(({ upgrade, path: route }) => upgrade && route === "/api/v1/ws"));
+      assert.equal(directDials, 0, "Neither HTTPS nor WSS may dial the direct listener");
+      assert.ok(worker.requests.every((request) => request.host === `${name}:${direct.port}` && request.servername === name &&
+        request.headers["x-tunnelgosha-auth"] === relayKey && request.headers["x-tunnelgosha-host"] === domain && !request.proxyAuthorization),
+        "Aether must preserve verified TLS SNI, upstream Host and relay authentication");
+
+      const wrongName = "wrong-name.test";
+      const invalid = await startTunnel(worker, { ...settings, UPSTREAM_URL: `https://${wrongName}:${direct.port}` });
+      const beforeInvalid = worker.requests.length;
+      assert.equal((await invalid.request("GET", `/?bridge=${wsSession.secrets[0]}`)).status, 502,
+        "Aether HTTPS must reject a mismatched certificate hostname");
+      checkSocksDials(wrongName);
+      await assert.rejects(invalid.open(wsSession.token, 1), rejectedUpgrade);
+      checkSocksDials(wrongName);
+      assert.equal(worker.requests.length, beforeInvalid, "Aether must reject invalid TLS before sending HTTP or WebSocket requests");
+      assert.equal(directDials, 0, "Aether TLS verification failure must not fall back to a direct dial");
+
+      const beforeDoctor = worker.requests.length;
+      const doctor = await runDoctor(loadConfig(tunnelEnv(worker, settings)), { skipExternalTrace: true });
+      assert.equal(doctor.ok, true, "Doctor should succeed when the active Aether route works but direct TLS fails");
+      assert.match(doctor.checks.find(({ id }) => id === "outbound")?.detailEn, /aether/i);
+      assert.match(doctor.checks.find(({ id }) => id === "worker")?.detailEn, /Direct Worker connection unavailable/);
+      assert.match(doctor.checks.find(({ id }) => id === "stage4")?.detailEn, /WebSocket 101 \+ application PONG/);
+      const doctorRequests = worker.requests.slice(beforeDoctor);
+      const doctorPing = doctorRequests.find(({ path: route }) => route === "/_tg_relay_ping");
+      assert.equal(doctorPing?.reply?.status, 200, "Doctor's active-route Worker ping must succeed");
+      assert.equal(JSON.parse(doctorPing.reply.body.toString()).ok, true);
+      assert.ok(doctorRequests.some(({ path: route, upgrade }) => upgrade && route === "/api/v1/ws"));
+      assert.ok(directDials > 0, "Doctor must attempt the independent direct baseline");
+      checkSocksDials();
+      console.log("PASS Aether routing: verified HTTPS and WSS Obfuscated2 echoes via loopback SOCKS5h, TLS rejection, and direct vs active Doctor");
+    }
+
     // ---- E2E 23: Opt-in local TLS with a per-test CA and exact hostname ----
     const opensslEnv = { ...process.env };
     const gitOpenSsl = "C:\\Program Files\\Git\\usr\\bin\\openssl.exe";
@@ -1937,40 +2048,8 @@ async function runTests() {
       assert.equal(rSess.headers["x-carrier-mode"], "https");
       const sessionToken = String(rSess.headers["x-session-token"]);
 
-      const msg = "HTTPS long-poll through TunnelGosha + PROXY_DO!";
-      const plain = new TextEncoder().encode(msg);
-      const obf = await buildClientObf2(profSecret, 1, plain);
-
-      const rUp = await httpReq(tgPort, "POST", "/api/v1/up", {
-        Host: IRAN_DOMAIN,
-        Authorization: "Bearer " + sessionToken,
-        "Content-Type": "application/octet-stream",
-        "X-Up-Seq": "1"
-      }, Buffer.from(concat(makeFrame(0x01, 1), makeFrame(0x02, 1, obf.wire))));
-      assert.equal(rUp.status, 204);
-      assert.equal(rUp.headers["x-up-ack"], "1");
-
-      let cursor = "0";
-      let echoed = new Uint8Array(0);
-      for (let tries = 0; tries < 5 && echoed.length < plain.length; tries++) {
-        const rDown = await httpReq(tgPort, "POST", "/api/v1/down", {
-          Host: IRAN_DOMAIN,
-          Authorization: "Bearer " + sessionToken,
-          "X-Down-Cursor": cursor
-        });
-        assert.equal(rDown.status, 200);
-        cursor = String(rDown.headers["x-down-cursor"]);
-        for (const f of parseFrames(rDown.body)) {
-          if (f.type === 0x02 && f.id === 1) echoed = concat(echoed, f.payload);
-        }
-      }
-      assert.equal(new TextDecoder().decode(await obf.decryptReply(echoed)), msg);
-
-      const rDel = await httpReq(tgPort, "DELETE", "/api/v1/session", {
-        Host: IRAN_DOMAIN,
-        Authorization: "Bearer " + sessionToken
-      });
-      assert.equal(rDel.status, 204);
+      const request = (method, route, headers, body) => httpReq(tgPort, method, route, { Host: IRAN_DOMAIN, ...headers }, body);
+      await expectHttpsEcho(request, sessionToken, profSecret, Buffer.from("HTTPS long-poll through TunnelGosha + PROXY_DO!"));
       assert.ok(workerMod.STATS.relayHttpsOk >= 2);
       console.log("PASS E2E 6: CARRIER=https (PROXY_DO) long-polling through TunnelGosha verified");
     }

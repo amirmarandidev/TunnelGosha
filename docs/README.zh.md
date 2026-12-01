@@ -35,10 +35,11 @@
 ## 主要功能
 
 - 🔎 **面板内置 IP 与 DNS 扫描器：** 从 **Clean IP**、**DNS settings** 页面或侧边栏打开 **IP Scanner**，直接从服务器测试 DNS/DoH 解析器或扫描 Cloudflare IP 段；支持按延迟排序（最快/最慢）、单个 IP 草稿预览，或批量勾选最多 32 个纯净 IP / 最多 8 个同族兼容 DNS 服务器，仅在点击保存后生效。
-- **独立的出站配置：** 保留默认 WebSocket，可选择直连、普通 SOCKS5/HTTP CONNECT 代理，或通过您自行提供的 Xray 使用 VLESS-Reality。DNS、目标 IP 和 TLS ClientHello 分片可单独配置。**Auto-DPI** 会在应用前测试有限的一组线路。
-- 🎨 **分区式零 JS 响应式毛玻璃网页面板（`/<PANEL_KEY>`）：** 提供英语和波斯语支持，包含 7 个侧边栏分区（`Overview`、`Network`、`Clean IP`、`DNS settings`、`TLS fragmentation`、`Relay`、`Outbound connection`）、分区隔离保存、内置 DoH 预设（`Cloudflare`、`Google`、`AdGuard`）和 5 阶段诊断。
+- **独立的出站配置：** 保留默认 WebSocket，可选择直连、普通 SOCKS5/HTTP CONNECT 代理、通过您自行提供的 Xray 使用 VLESS-Reality，或使用您自行提供的 **Aether Core**（`MASQUE`、`MASQUE-in-MASQUE` / `mim`、`gool`、`gool-classic`、`wg`）。DNS、目标 IP 和 TLS ClientHello 分片可单独配置。**Auto-DPI** 会在应用前测试有限的一组线路。
+- 🎨 **分区式响应式毛玻璃网页面板（`/<PANEL_KEY>`）：** 提供英语和波斯语支持，包含 7 个侧边栏分区（`Overview`、`Network`、`Clean IP`、`DNS settings`、`TLS fragmentation`、`Relay`、`Outbound connection`）、分区隔离保存、内置 DoH 预设（`Cloudflare`、`Google`、`AdGuard`）、5 阶段诊断以及支持 **Click to Copy** 一键复制捐赠地址的封装页脚。JavaScript 仅用于可选的剪贴板复制。
 - ⚡ **与 [ProxyGosha v1.7.0+](https://github.com/amirmarandidev/ProxyGosha) 实时联动：** ProxyGosha 面板顶部状态栏实时显示 TunnelGosha 连通状态（绿色已连接 + 版本与延迟；红色未连接/未配置），并支持一键开关隧道模式。
 - 🚀 **配对安装（`--pair=`）与交互菜单：** 从 **ProxyGosha → ⚡ Tunnel Mode** 私密下载配对命令，在 VPS 上设置 Node.js、Caddy 自动 HTTPS、TCP BBR、`sudo tunnelgosha` 菜单及私密网页面板。
+- 🔄 **已验证的 GitHub 发布检查与原子更新：** 可在网页面板或使用 `node server.mjs --check-update` / `sudo tunnelgosha update --check` 检查新版本；在 Linux systemd 上使用 `sudo tunnelgosha update` 原子安装（含健康检查、失败回滚与可选的 `--auto-enable` 定时更新）。
 
 ---
 
@@ -55,8 +56,8 @@ Telegram  ──(HTTPS/WSS :443)──▶  TunnelGosha（您的中转 VPS）  �
 - **外观与普通网站无异：** 浏览器访问中转域名看到的是 ProxyGosha 的伪装商城页面。
 - **不会解密聊天内容：** TunnelGosha 转发 Telegram 已加密的传输数据，不改变 Telegram 的加密方式。
 - **管理后台严格隔离：** ProxyGosha 彻底屏蔽经由中转链路访问管理面板的请求。
-- **一台 VPS 即可：** 默认 WebSocket 不需要第二台 VPS，也不需要 Worker 的 `PROXY_DO`。即使使用可选的普通出站代理或 Reality，也可以继续使用不依赖 `PROXY_DO` 的 WebSocket。
-- **无 npm 依赖：** 默认线路只需标准 Node.js（`>= 18.18`）。Xray 是可选项，项目不附带也不下载它。
+- **一台 VPS 即可：** 默认 WebSocket 不需要第二台 VPS，也不需要 Worker 的 `PROXY_DO`。即使使用可选的普通出站代理、Reality 或 Aether，也可以继续使用不依赖 `PROXY_DO` 的 WebSocket。
+- **无 npm 依赖：** 默认线路只需标准 Node.js（`>= 18.18`）。Xray 和 Aether 均为可选项，项目不附带也不下载它们。
 
 ---
 
@@ -94,7 +95,7 @@ docker compose up -d --build
 
 确保只有所有者可以读写 `.env`（Unix 权限为 `0600`，其他系统使用等效的访问控制）。系统服务安装后的 `/etc/tunnelgosha/.env` 归 `tunnelgosha` 服务账户所有。
 
-- **网页面板管理：** 私密面板（`https://ir.yourdomain.ir/<PANEL_KEY>`）由 TunnelGosha 直接提供，即使使用 `hop` 也不会通过转发节点。面板无需 JavaScript，并提供 CSRF 防护；HTML 和诊断结果不会回显已存储的密钥等敏感值。配置 `PROXY_SECRET` 后，在私密终端运行 `node server.mjs --print-link` 导出 Telegram 链接。`sudo tunnelgosha link` 也可显示面板地址和 Telegram 链接；请勿将这些输出写入日志。
+- **网页面板管理：** 私密面板（`https://ir.yourdomain.ir/<PANEL_KEY>`）由 TunnelGosha 直接提供，即使使用 `hop` 也不会通过转发节点。面板提供 CSRF 防护，导航、表单和工具不依赖 JavaScript。唯一的脚本由 CSP nonce 放行，只用于复制到剪贴板；也可手动复制文本。HTML 和诊断结果不会回显已存储的密钥等敏感值。配置 `PROXY_SECRET` 后，在私密终端运行 `node server.mjs --print-link` 导出 Telegram 链接。`sudo tunnelgosha link` 也可显示面板地址和 Telegram 链接；请勿将这些输出写入日志。
 - **SSH 菜单：** 运行 `sudo tunnelgosha` 打开数字编号菜单，无需死记 Linux 命令。
 - **ProxyGosha 实时监控：** 设置 `RELAY_DOMAIN` 后，经认证的健康检查成功时状态栏才会显示绿色，并可显示 TunnelGosha 上报的活跃传输方式。
 
@@ -118,7 +119,7 @@ docker compose up -d --build
 
 ## 出站线路
 
-`OUTBOUND_MODE`（`auto`、`direct`、`proxy`、`reality`）与中转传输方式独立。默认 `auto` 优先选已配置的 Reality，其次是已配置的普通代理，最后为直连；选定线路失败后不会自动切换。`proxy` 使用 `UPSTREAM_PROXY`（`socks5://`、`socks5h://` 或 `http://` CONNECT）。普通代理与 Reality 均可与 `ws` 搭配，不需要 `PROXY_DO`。
+`OUTBOUND_MODE`（`auto`、`direct`、`proxy`、`reality`、`aether`）独立于 `RELAY_TRANSPORT`。默认 `auto` 依次选择已配置的 Reality、Aether、普通代理，最后为直连；选定线路失败后不会自动切换。`proxy` 使用 `UPSTREAM_PROXY`（`socks5://`、`socks5h://` 或 `http://` CONNECT）。普通代理、Reality 和 Aether 均可与 `ws` 搭配，不需要 `PROXY_DO`。
 
 Worker 固定 IP `UPSTREAM_IP`、按连通状况切换的 `UPSTREAM_IPS` 地址池及自定义 DNS/DoH，与 `UPSTREAM_REALITY_CLEAN_IP` 互相独立；后者只固定 Reality 服务器的连接地址。不设 Reality 固定 IP 时，其主机名使用所选自定义 DNS/DoH，否则使用系统 DNS；Worker 地址池不会用于 Reality 服务器。
 
@@ -132,7 +133,29 @@ URI 只通过终端隐藏输入或私密的 stdin 提供，不要作为命令行
 
 `TLS_FRAGMENT_MODE` 独立生效：`tcp` 按间隔写入，`tls-record` 将 ClientHello 拆成有效的 TLS 记录，`both` 组合两者。所有传输方式的应用出站 HTTPS/WSS 连接均遵循此配置，并严格校验证书及主机名。它不修改 Xray 自己的 Reality 握手，不伪造数据包，不执行底层 DPI 失同步，也不需要内核原始套接字权限。
 
+### 可选的 Aether 出站
+
+即使已配置 Reality，也可以用 `OUTBOUND_MODE=aether` 显式选用 Aether。将 `AETHER_BIN` 设为您自行提供并验证的本地可执行文件的绝对路径，且应用或服务账户须可执行该文件。TunnelGosha 不附带也不下载该程序。
+
+- `AETHER_PROTOCOL` 必须为 `masque`（默认）、`masque-h2`、`mim`、`gool`、`gool-classic` 或 `wg`。这些是 Aether 引擎的协议，不是中转传输方式。`UPSTREAM_FAMILY=4`、`6` 或 `auto` 分别向引擎传递 `-4`、`-6` 或 `--dual`。
+- `AETHER_SCAN` 可留空，或设为 `turbo`、`balanced`、`thorough`、`stealth`、`ironclad`。`AETHER_NOIZE` 可留空，或设为 `off`、`light`、`firewall`、`balanced`、`gfw`、`aggressive`。留空时由引擎决定。`AETHER_FRAGMENT` 只接受 `true` 或 `false`（默认），独立于 `TLS_FRAGMENT_MODE`。
+- `AETHER_PEER` 和 `AETHER_GOOL_PEER` 仅接受字面量 `IPv4:port` 或 `[IPv6]:port`，端口范围为 `1` 至 `65535`，不能填主机名或 URL。`mim` 不支持 `AETHER_PEER`，而 `AETHER_GOOL_PEER` 仅适用于 `gool`。两项都是引擎端点，不是 Worker 固定 IP。
+
+应用仅连接 `127.0.0.1` 上的 `socks5h`。无论 `UPSTREAM_DNS_MODE` 如何设置，Worker 域名均由 Aether 远端解析，除非显式配置 `UPSTREAM_IP`；即使固定 IP，仍严格校验 Worker 的证书和主机名。未设 `RELAY_HOP_IP` 时，Aether 也会远端解析 HTTPS 转发节点的主机名。SOCKS 监听不要求认证，请勿公开绑定或向公网转发端口。`AETHER_SOCKS_PORT` 留空时，应用以非 root 子进程启动引擎，并使用临时回环端口。systemd 安装中，`1024` 至 `65535` 的固定端口用于 `tunnelgosha-aether.service`，请通过 CLI 管理其配置。
+
+`sudo tunnelgosha aether set --aether-bin=/absolute/path/to/verified/aether` 显式选用 Aether，并在线路检查成功后重启 TunnelGosha。省略的选项保留原值；`--socks-port=` 切回子进程模式。`sudo tunnelgosha aether test` 验证到 Worker 的 TLS 路径，`sudo tunnelgosha aether status` 显示状态，`sudo tunnelgosha aether remove` 清除设置并禁用服务，但不删除可执行文件；显式 `aether` 模式会改回 `auto`。TLS 检查不能代替 Telegram 协议往返测试。[完整 CLI 选项](llms-full.txt)
+
 **本地模式：** 在 Windows、Linux 或 macOS 上设置 `MITM_MODE=local` 或使用 `--local-mitm`。使用 `LISTEN_HOST=127.0.0.1`、`LISTEN_PORT=443`（可省略，配置后默认使用 `443`），并选择一个与 Worker 主机名不同的自有 `PUBLIC_DOMAIN`，仅在 `hosts` 中把该确切域名映射到 `127.0.0.1`，不用通配符。`node server.mjs --local-mitm --ca-init` 需使用 OpenSSL 显式初始化；`node server.mjs --local-mitm --ca-print` 只输出公开 CA 证书。信任需在应用或系统中手动添加；不会自动修改代理或信任设置，入站 CA 也不用作上游 TLS 信任。
+
+## 更新
+
+运行 `node server.mjs --check-update`，或在 systemd 安装中运行 `sudo tunnelgosha update --check`，只检查版本，不做安装。默认 `UPDATE_CHECK_ROUTE=direct` 直连 GitHub；`UPDATE_CHECK_ROUTE=outbound` 经选定的出站线路，但不复用 Worker 固定 IP 或地址池。两种方式均校验 TLS。检查设有超时和短期缓存；GitHub 无法访问时，应用启动、面板与流量中转不受影响。
+
+强化隔离的 systemd 安装请使用 **`sudo tunnelgosha update`** 安装新版本；面板不执行系统级安装。独立的 `tunnelgosha-update.timer` 默认禁用，用 `sudo tunnelgosha update --auto-enable` 启用，或用 `sudo tunnelgosha update --auto-disable` 禁用。系统安装更新时直连 GitHub；上述线路选项仅用于检查版本。
+
+更新仅使用官方仓库及固定的 GitHub HTTPS 允许列表，重定向也受限制。安装前重新获取发布元数据，校验已公布的 SHA-256 摘要，并验证发布归档或固定到发布标签所指提交的原始文件，以及版本、文件布局和语法。不降级，也不重复安装当前版本。安装仅支持 Linux，需要 `/usr/bin/python3` 标准库及支持 `renameat2(RENAME_EXCHANGE)` 原子交换目录的文件系统。保留私有 `.env`、CA 数据和受管 systemd 单元。
+
+只有显式运行 `node server.mjs --supervise-updates`，面板才允许安装。此模式仅适用于独立的 Linux 平铺安装：使用专用非 root 账户，应用文件放在同一目录，账户须拥有该目录并能写入该目录及其父目录。不适用于 Git 工作区、Docker 或强化隔离的 systemd 安装。请在 HTTPS 反向代理后使用固定端口的回环 HTTP 监听，不使用原生监听 TLS 或本地 MITM。安装请求受 CSRF 保护。监督进程检查新版本的认证健康响应；启动失败时恢复旧版本并检查其健康状态。[技术条件和限制](llms-full.txt)
 
 ---
 
@@ -154,11 +177,15 @@ URI 只通过终端隐藏输入或私密的 stdin 提供，不要作为命令行
 | `UPSTREAM_FAMILY` | 否 | `4` | `4`（仅 IPv4）、`6` 或 `auto`。 |
 | `UPSTREAM_IP` / `UPSTREAM_IPS` | 否 | — | Worker 固定 IP 或最多 32 个 Worker 目标地址。 |
 | `UPSTREAM_DNS_MODE` | 否 | `system` | `system`、`custom`（`UPSTREAM_DNS`）、`doh`（`UPSTREAM_DOH`）或 `pool`（`UPSTREAM_IPS`）。 |
-| `OUTBOUND_MODE` | 否 | `auto` | `auto`、`direct`、`proxy` 或 `reality`。 |
+| `OUTBOUND_MODE` | 否 | `auto` | `auto`、`direct`、`proxy`、`reality` 或 `aether`。 |
 | `UPSTREAM_PROXY` | `proxy` 必填 | — | 普通出站代理（`socks5://`、`socks5h://` 或 `http://` CONNECT）。 |
 | `UPSTREAM_REALITY_URL` / `UPSTREAM_REALITY_CLEAN_IP` | `reality` 需链接；IP 可选 | — | 私密 VLESS-Reality 链接及 Reality 服务器的可选固定 IP。 |
 | `XRAY_BIN` / `XRAY_SOCKS_PORT` | `reality` 需可执行文件；端口可选 | — | 已验证的 Xray 绝对路径；端口留空为子进程，`1024` 至 `65535` 为 systemd 服务。 |
+| `AETHER_BIN` / `AETHER_SOCKS_PORT` | 启动 Aether 需可执行文件；端口可选 | — | 已验证的 Aether 绝对路径；端口留空为子进程，`1024` 至 `65535` 为 systemd 服务。 |
+| `AETHER_PROTOCOL` / `AETHER_SCAN` / `AETHER_NOIZE` / `AETHER_FRAGMENT` | 否 | `masque` / 引擎默认 / 引擎默认 / `false` | Aether 引擎协议（`masque`、`masque-h2`、`mim`、`gool`、`gool-classic`、`wg`）及可选扫描、Noize 与分片设置。 |
+| `AETHER_PEER` / `AETHER_GOOL_PEER` | 否 | — | Aether 引擎直连端点（`IPv4:port` 或 `[IPv6]:port`），独立于 Worker 固定 IP。 |
 | `TLS_FRAGMENT_MODE` | 否 | `off` | `off`、`tcp`、`tls-record`、`both`，搭配 `TLS_FRAGMENT_LEN` 和 `TLS_FRAGMENT_DELAY_MS`。 |
+| `UPDATE_CHECK_ROUTE` | 否 | `direct` | `direct` 直连 GitHub，`outbound` 经选定的出站线路检查版本。 |
 
 ---
 
@@ -177,10 +204,14 @@ URI 只通过终端隐藏输入或私密的 stdin 提供，不要作为命令行
 
 ---
 
+## 面板页脚封装
+
+重新生成页脚时，通过标准输入向 `node scripts/seal-footer.mjs` 传入 JSON 对象，包含 `credit` 字符串和 `wallets` 数组；数组各项包含 `label` 与 `address`。用输出的两条声明替换 `src/build-seal.mjs` 中的 `BUILD_SEAL` 和 `BUILD_SEAL_DIGEST`。应用校验摘要，并将摘要与解码后的字节一起绑定到面板 HMAC 密钥。封装只用于混淆，不保证保密或提供发布签名，也不能防止控制源码的人替换内容。
+
 ## 免责声明与支持
 
 - 请遵守您 VPS 服务商的服务条款与流量配额；若国际出口完全中断，外部隧道也无法连通。
-- 端到端测试使用 Node 回环环境及模拟 Xray 的 SOCKS 测试端；Windows 测试环境未验证真实 Xray 核心、Linux systemd 或 Cloudflare 线上边缘节点。
+- 端到端测试使用 Node 回环环境，以 SOCKS 测试端替代真实 Xray 和 Aether，不验证线上 WARP、Cloudflare 边缘节点、Telegram 客户端或 Linux systemd 部署。
 - TunnelGosha 与 **[ProxyGosha](https://github.com/amirmarandidev/ProxyGosha)** 均为免费开源项目，欢迎点亮 Star 或捐赠支持：
 
 - **USDT (BEP20):** `0xd593ae9D32bEA690EC62460C54BF3951aFFF7803`

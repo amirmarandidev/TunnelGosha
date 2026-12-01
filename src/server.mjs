@@ -5,7 +5,7 @@
  * Zero-dependency Node.js (>= 18.18) HTTPS & WebSocket reverse-tunnel relay
  * with network profiles (video / balanced / mobile), IPv4/IPv6 upstream control,
  * pairing-token installer support, 5-stage Doctor diagnostics, and an optional
- * zero-JS Glassmorphism Web Control Panel on a secret path (/<PANEL_KEY>).
+ * server-rendered Web Control Panel on a secret path (/<PANEL_KEY>).
  *
  * Flow:
  *   Telegram Client -> TunnelGosha (Iran VPS, HTTPS :443 via Caddy/Nginx or native TLS)
@@ -27,20 +27,28 @@ import dns from "node:dns";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { activeOutboundMode, createOutbound, DNS_MODES, launchReality, loadOutboundConfig, OUTBOUND_MODES, resolveOutbound, TLS_FRAGMENT_MODES } from "./outbound.mjs";
+import { activeOutboundMode, createOutbound, DNS_MODES, launchAether, launchReality, loadOutboundConfig, OUTBOUND_MODES, resolveOutbound, TLS_FRAGMENT_MODES } from "./outbound.mjs";
+import { AETHER_NOIZE_PROFILES, AETHER_PROTOCOLS, AETHER_SCANS } from "./outbound-aether.mjs";
 import { createRelayCarrier, HOP_HTTP_UP_LIMIT, hopRoute, loadRelayConfig, MAX_RELAY_MESSAGE, parseRelayPing, parseRelayProtocol, RELAY_TRANSPORTS } from "./relay.mjs";
 import { acceptRelayWebSocket, validateRelayWebSocket } from "./relay-websocket.mjs";
 import { initLocalCa, readLocalCa, readLocalTls } from "./local-ca.mjs";
 import { canScanCloudflare, parseCleanScanOptions, parseScanOptions, scanSelection, startCleanIpScan, startIpScan } from "./scanner.mjs";
 import { renderScannerPanel, SCANNER_CSS, scannerParams } from "./scanner-panel.mjs";
+import { panelIcon, PANEL_ICON_CSS } from "./panel-icons.mjs";
+import { buildSealedRuntime } from "./build-seal.mjs";
+import { createUpdater } from "./update.mjs";
+import { applySystemUpdate, createUpdateChild, serveUpdateSupervisor } from "./update-control.mjs";
 
 export const VERSION = "1.2.0";
 const MAX_BODY_BYTES = 16 * 1024 * 1024 + 65536; // Matches ProxyGosha REQUEST_LIMIT + headroom
 const MAX_WS_HEADER_BYTES = 16384;
 const RELAY_PING_PATH = "/_tg_relay_ping";
 const DEFAULT_TRANSLATED_WS = 256;
+const UPDATE_INTERVAL_MS = 30 * 60 * 1000;
+const AETHER_FIELDS = ["AETHER_PROTOCOL", "AETHER_SCAN", "AETHER_FRAGMENT", "AETHER_NOIZE", "AETHER_PEER", "AETHER_GOOL_PEER"];
 const FORWARD_PUBLIC_HEADERS = ["accept", "accept-language", "user-agent", "if-none-match", "if-modified-since"];
 const FORWARD_CARRIER_HEADERS = ["authorization", "content-type", "content-length", "x-up-seq", "x-down-cursor"];
 
@@ -174,9 +182,11 @@ function fmtDuration(sec) {
  * Loads a simple .env file into a fresh object (without mutating existing process.env keys).
  */
 export function parseDotEnv(filePath) {
+  return filePath && fs.existsSync(filePath) ? parseEnvText(fs.readFileSync(filePath, "utf8")) : {};
+}
+
+function parseEnvText(content) {
   const out = {};
-  if (!filePath || !fs.existsSync(filePath)) return out;
-  const content = fs.readFileSync(filePath, "utf8");
   for (const rawLine of content.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith("#")) continue;
@@ -190,6 +200,26 @@ export function parseDotEnv(filePath) {
     if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) out[key] = val;
   }
   return out;
+}
+
+function readSystemUpdateEnv(file) {
+  // The relay account can replace its .env. A privileged updater must not follow links or read devices.
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || (stat.mode & 0o7777) !== 0o600 || stat.size > 128 * 1024) throw new Error("Invalid installed environment file.");
+    const bytes = Buffer.alloc(stat.size + 1);
+    let length = 0;
+    while (length < bytes.length) {
+      const n = fs.readSync(fd, bytes, length, bytes.length - length, length);
+      if (!n) break;
+      length += n;
+    }
+    if (length !== stat.size || fs.fstatSync(fd).mtimeMs !== stat.mtimeMs) throw new Error("Installed environment file changed.");
+    return parseEnvText(bytes.toString("utf8", 0, length));
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 /**
@@ -432,6 +462,7 @@ export function loadConfig(envInput = process.env, { allowHttpInTests = false } 
     proxySecret,
     panelKey,
     envFile: String(merged.ENV_FILE || "").trim(),
+    updateCheckRoute: updateCheckRoute(merged),
     relayKey,
     listenHost,
     listenPort,
@@ -455,6 +486,29 @@ export function loadConfig(envInput = process.env, { allowHttpInTests = false } 
   };
 }
 
+function updateCheckRoute(env) {
+  const route = String(env.UPDATE_CHECK_ROUTE || "direct").trim().toLowerCase();
+  if (route !== "direct" && route !== "outbound") throw new Error("UPDATE_CHECK_ROUTE must be direct or outbound.");
+  return route;
+}
+
+function configuredUpdater(cfg, options) {
+  const connect = cfg?.updateCheckRoute === "outbound" ? async (url, { signal }) => {
+    const outbound = createOutbound({ ...cfg, upstreamHost: url.hostname.replace(/^\[|\]$/g, ""),
+      upstreamPort: Number(url.port || (url.protocol === "https:" ? 443 : 80)), upstreamIsHttps: false,
+      upstreamIp: "", upstreamDnsMode: "system", realityDnsMode: cfg.upstreamDnsMode, tlsFragmentMode: "off" });
+    try {
+      const socket = await outbound.connect({ signal });
+      socket.once("close", () => outbound.destroy());
+      return socket;
+    } catch (error) {
+      outbound.destroy();
+      throw error;
+    }
+  } : undefined;
+  return createUpdater({ ...options, currentVersion: VERSION, ...(connect ? { connect } : {}) });
+}
+
 function pickActiveDomain(req, config) {
   const rawHost = String(req.headers.host || "").trim().toLowerCase();
   const hostNoPort = rawHost.startsWith("[") ? rawHost : rawHost.replace(/:[0-9]+$/, "").replace(/\.$/, "");
@@ -464,26 +518,21 @@ function pickActiveDomain(req, config) {
   return config.publicDomains[0];
 }
 
-// ---- CSRF helper for optional TunnelGosha Web Panel (zero JS, stateless HMAC) ----
-function issuePanelCsrf(cfg) {
+// ---- Stateless CSRF for the private Web Panel ----
+function issuePanelCsrf(runtime) {
   const exp = Math.floor(Date.now() / 1000) + 7200;
   const nonce = crypto.randomBytes(12).toString("base64url");
   const payload = `${exp}.${nonce}`;
-  const mac = crypto.createHmac("sha256", `${cfg.panelKey}\0${cfg.relayKey}`)
-    .update(`tg-panel-csrf-v1\n${payload}`)
-    .digest("base64url");
+  const mac = runtime.sign("tg-panel-csrf-v2", payload);
   return `${payload}.${mac}`;
 }
 
-function verifyPanelCsrf(cfg, token) {
-  const parts = String(token || "").trim().split(".");
-  if (parts.length !== 3) return false;
-  const [expStr, nonce, mac] = parts;
-  const exp = parseInt(expStr, 10);
-  if (!Number.isFinite(exp) || exp < Math.floor(Date.now() / 1000)) return false;
-  const expected = crypto.createHmac("sha256", `${cfg.panelKey}\0${cfg.relayKey}`)
-    .update(`tg-panel-csrf-v1\n${expStr}.${nonce}`)
-    .digest("base64url");
+function verifyPanelCsrf(runtime, token) {
+  const match = /^(\d{1,12})\.([A-Za-z0-9_-]{16})\.([A-Za-z0-9_-]{43})$/.exec(token || "");
+  if (!match) return false;
+  const [, expStr, nonce, mac] = match;
+  if (Number(expStr) < Math.floor(Date.now() / 1000)) return false;
+  const expected = runtime.sign("tg-panel-csrf-v2", `${expStr}.${nonce}`);
   return safeEqual(mac, expected);
 }
 
@@ -744,6 +793,12 @@ function outboundEnv(cfg) {
     UPSTREAM_PROXY: cfg.upstreamProxy?.value || "",
     UPSTREAM_REALITY_URL: cfg.upstreamRealityUrl,
     UPSTREAM_REALITY_CLEAN_IP: cfg.realityCleanIp,
+    AETHER_PROTOCOL: cfg.aether?.protocol || "masque",
+    AETHER_SCAN: cfg.aether?.scan || "",
+    AETHER_FRAGMENT: String(!!cfg.aether?.fragment),
+    AETHER_NOIZE: cfg.aether?.noize || "",
+    AETHER_PEER: cfg.aether?.peer || "",
+    AETHER_GOOL_PEER: cfg.aether?.goolPeer || "",
     TLS_FRAGMENT_MODE: cfg.tlsFragmentMode,
     TLS_FRAGMENT_LEN: formatRange(cfg.tlsFragmentLen),
     TLS_FRAGMENT_DELAY_MS: formatRange(cfg.tlsFragmentDelayMs)
@@ -784,6 +839,7 @@ function dpiStrategies(cfg) {
   if (cfg.upstreamIp) add("pinned", "Pinned upstream IP", "آی‌پی ثابت بالادست", { upstreamIp: cfg.upstreamIp });
   if (cfg.upstreamProxy) add("proxy", "Configured outbound proxy", "پروکسی خروجی فعلی", { relayTransport: "ws", outboundMode: "proxy" }, cfg);
   if (cfg.upstreamReality) add("reality", "VLESS-Reality + WebSocket", "وب‌سوکت با VLESS-Reality", { relayTransport: "ws", outboundMode: "reality" }, cfg);
+  if (cfg.aether && activeOutboundMode(cfg) !== "aether") add("aether", "Aether Core + WebSocket", "وب‌سوکت با Aether Core", { relayTransport: "ws", outboundMode: "aether" }, cfg);
   if (cfg.upstreamIsHttps) {
     if (pool || cfg.upstreamDoh) {
       add("dns-tls", pool ? "Clean IP pool + TLS records" : "DoH + TLS records", pool ? "آی‌پی تمیز با رکورد TLS" : "DoH با رکورد TLS", {
@@ -863,8 +919,8 @@ export async function runDoctor(cfg, opts = {}) {
   const baselineCfg = { ...cfg, outboundMode: "direct" };
   const baseline = mode === "direct" ? worker : createOutbound(baselineCfg);
   const relay = createRelayCarrier(cfg);
-  const dnsMode = activeRoute.upstreamIp ? "pinned" : activeRoute.upstreamDnsMode;
-  const delegated = dnsMode === "system" && mode === "proxy" && cfg.upstreamProxy.scheme !== "socks5";
+  const dnsMode = activeRoute.upstreamIp ? "pinned" : mode === "aether" ? "Aether SOCKS5h" : activeRoute.upstreamDnsMode;
+  const delegated = dnsMode === "Aether SOCKS5h" || (dnsMode === "system" && mode === "proxy" && cfg.upstreamProxy.scheme !== "socks5");
   const tlsMode = cfg.upstreamIsHttps ? cfg.tlsFragmentMode : "off";
   const check = (id, ok, labelEn, labelFa, detailEn, detailFa) => ({ id, ok, labelEn, labelFa, detailEn, detailFa });
   const testOutbound = async () => {
@@ -895,10 +951,12 @@ export async function runDoctor(cfg, opts = {}) {
     const ping = hop || mode !== "direct" ? routed : direct.ping;
     const advertised = ping?.ok ? ping : direct.ping;
     const doCheck = advertised?.ok ? (advertised.proxyDo ? "available" : "not bound") : "unknown";
-    const binary = mode !== "reality" ? "" : cfg.xraySocksPort ? " (managed Xray SOCKS)" : " (Xray child)";
+    const binary = mode === "aether" ? cfg.aetherSocksPort ? " (managed Aether SOCKS5h)" : " (Aether child)" :
+      mode === "reality" ? cfg.xraySocksPort ? " (managed Xray SOCKS)" : " (Xray child)" : "";
     const fix = readiness === "ERR_TG_XRAY_MISSING" ? "Set XRAY_BIN to a verified Xray executable." :
-      readiness === "ERR_TG_XRAY_ROOT" ? "Run TunnelGosha without root." :
+      readiness === "ERR_TG_XRAY_ROOT" || readiness === "ERR_TG_AETHER_ROOT" ? "Run TunnelGosha without root." :
       mode === "reality" ? "Check Xray, its SOCKS listener and the configured Reality server." :
+      mode === "aether" ? "Check the verified Aether executable or loopback service, and its selected protocol and peer." :
       "Check address selection, outbound connectivity and TLS trust.";
     const [s2, s3, s4] = stages;
     const phase = (s) => s ? (s.ok ? `${s.ms} ms` : `FAIL${s.status ? ` (HTTP ${s.status})` : ""}`) : "not tested";
@@ -919,16 +977,17 @@ export async function runDoctor(cfg, opts = {}) {
     ];
     if (hop && cfg.hopFullProxy && routed?.ok && !routed.hopFullProxy) sanity.push("Deploy the updated Worker with PROXY_DO to use full hop forwarding.");
     const directRequired = !hop && mode === "direct";
+    const aetherDiscovery = mode === "aether" ? (routed?.ok ? " Active Aether route: authenticated ping accepted." : " Active Aether route: authenticated ping unavailable.") : "";
     const checks = [
       check("dns", resolved, "1. DNS / Clean IP", "۱. DNS و آی‌پی تمیز",
         `${hop ? "Hop" : "Worker"} address selection: ${dnsMode}; ${delegated ? "resolved by proxy" : resolved ? "address available" : "no address"}.`,
-        `روش انتخاب نشانی ${hop ? "واسط" : "Worker"}: ${dnsMode}؛ ${resolved ? "در دسترس" : "ناموفق"}.`),
+        `روش انتخاب نشانی ${hop ? "واسط" : "Worker"}: ${dnsMode}؛ ${delegated ? "حل نام در پروکسی" : resolved ? "در دسترس" : "ناموفق"}.`),
       check("outbound", readiness === "ok", "2. Outbound readiness", "۲. آمادگی مسیر خروجی",
         `${mode}${binary}; TLS fragmentation: ${tlsMode}. No native desync or raw kernel capability required. ${readiness === "ok" ? "Connection verified." : fix}`,
         `${mode}${binary}؛ تقسیم TLS: ${tlsMode}. بدون دستکاری بسته یا دسترسی ویژهٔ کرنل. ${readiness === "ok" ? "اتصال تأیید شد." : "پیکربندی و دسترسی مسیر خروجی را بررسی کنید."}`),
       check("worker", !!direct.ping?.ok || (!directRequired && !!routed?.ok), "3. Direct Worker HTTPS / discovery", "۳. دسترسی مستقیم و قابلیت‌های Worker",
-        `${direct.ping?.ok ? cfg.upstreamIsHttps ? "TLS verified; authenticated ping accepted." : "HTTP test ping accepted." : direct.status ? `HTTP ${direct.status}; authenticated ping not accepted.` : "Direct Worker connection unavailable."} PROXY_DO: ${doCheck}${routed?.ok ? " (observed through active route)" : ""}.`,
-        `${direct.ping?.ok ? "پاسخ معتبر Worker دریافت شد." : "پاسخ معتبر از مسیر مستقیم دریافت نشد."} PROXY_DO: ${doCheck}.`),
+        `${direct.ping?.ok ? cfg.upstreamIsHttps ? "TLS verified; authenticated ping accepted." : "HTTP test ping accepted." : direct.status ? `HTTP ${direct.status}; authenticated ping not accepted.` : "Direct Worker connection unavailable."}${aetherDiscovery} PROXY_DO: ${doCheck}${routed?.ok ? " (observed through active route)" : ""}.`,
+        `${direct.ping?.ok ? "پاسخ معتبر Worker دریافت شد." : "پاسخ معتبر از مسیر مستقیم دریافت نشد."}${mode === "aether" ? (routed?.ok ? " پاسخ معتبر از مسیر Aether دریافت شد." : " پاسخ معتبر از مسیر Aether دریافت نشد.") : ""} PROXY_DO: ${doCheck}.`),
       check("stage4", !!s4?.ok, "4. Active relay round-trip", "۴. رفت‌وبرگشت رلهٔ فعال",
         cfg.proxySecret ? `${protocol}${s4?.ok ? ` (${roundTrip})` : "."}` : "Set PROXY_SECRET to verify Bridge, Session Bootstrap, and a relay round-trip.",
         cfg.proxySecret ? protocol : "برای آزمایش اتصال، نشست و رفت‌وبرگشت رله، PROXY_SECRET را تنظیم کنید."),
@@ -936,7 +995,7 @@ export async function runDoctor(cfg, opts = {}) {
         "5. Clock, egress and domain", "۵. ساعت، نشانی خروجی و دامنه", sanity.join(" "),
         `${clockBad ? "ساعت سرور را با NTP همگام کنید. اختلاف بیش از ۱۲۰ ثانیه است. " : ""}${ping?.ipAllowed === false ? "در RELAY_IP نشانی خروجی واسط را وارد کنید. " : ""}${domainStatus === "orange" ? "دامنه را روی DNS-only بگذارید. " : ""}${ping?.ok ? "سیاست Worker در مسیر آزموده‌شده پذیرفته شد." : "RELAY_KEY، RELAY_DOMAIN و RELAY_IP را بررسی کنید."}`)
     ];
-    return { ok: checks.every((c) => c.ok), domain, relayTransport: cfg.relayTransport, tlsMode, checks };
+    return { ok: checks.every((c) => c.ok), domain, relayTransport: cfg.relayTransport, outboundMode: mode, tlsMode, checks };
   } finally {
     relay.destroy();
     active.destroy();
@@ -945,21 +1004,23 @@ export async function runDoctor(cfg, opts = {}) {
   }
 }
 
-async function testRealityConnection(cfg) {
-  if (!cfg.upstreamReality || !cfg.xrayBin) return false;
-  const selected = { ...cfg, outboundMode: "reality" };
-  const route = cfg.relayTransport === "hop" ? hopRoute(selected) : selected;
+async function testOutboundConnection(cfg, mode) {
+  const reality = mode === "reality";
+  if (reality ? !cfg.upstreamReality || !cfg.xrayBin : !cfg.aether) return false;
+  const selected = { ...cfg, outboundMode: mode };
+  const route = reality && cfg.relayTransport === "hop" ? hopRoute(selected) : selected;
   const outbound = createOutbound(route);
-  const signal = AbortSignal.timeout(10000);
+  const managed = reality ? cfg.xraySocksPort : cfg.aetherSocksPort;
+  const timeoutMs = !reality && !managed ? 195000 : 10000;
+  const signal = AbortSignal.timeout(timeoutMs);
   try {
     while (!signal.aborted) {
       try {
-        const socket = await outbound.connect({ signal });
+        const socket = await outbound.connect({ signal, timeoutMs });
         socket.destroy();
         return true;
       } catch (error) {
-        // Type=simple can report active before Xray binds its loopback port.
-        if (!cfg.xraySocksPort || error.code !== "ERR_TG_PROXY_UNREACHABLE") return false;
+        if (!managed || error.code !== "ERR_TG_PROXY_UNREACHABLE") return false;
         await delay(150, undefined, { signal });
       }
     }
@@ -971,7 +1032,9 @@ async function testRealityConnection(cfg) {
   }
 }
 
-// ---- Optional Zero-JS Glassmorphism Web Panel (served ONLY at /<PANEL_KEY>) ----
+// ---- Optional server-rendered Web Panel (served ONLY at /<PANEL_KEY>) ----
+const PANEL_FONT_QUERY = "?font=vazirmatn-33.003";
+let panelFont;
 const PANEL_CSS = `*,*::before,*::after{box-sizing:border-box}html{scroll-behavior:smooth;color-scheme:dark}body{margin:0;min-height:100vh;font-family:system-ui,-apple-system,'Segoe UI',Roboto,Tahoma,sans-serif;color:#e6eefb;line-height:1.7;background:radial-gradient(820px circle at 10% 4%,rgba(56,189,248,.22),transparent 56%),radial-gradient(760px circle at 90% 8%,rgba(129,140,248,.22),transparent 56%),radial-gradient(680px circle at 50% 98%,rgba(16,185,129,.15),transparent 58%),linear-gradient(155deg,#030712 0%,#0b132b 48%,#060e1f 100%);background-attachment:fixed;overflow-x:hidden}.shell{padding:clamp(10px,2.4vw,20px) clamp(10px,2.6vw,18px) 48px}main{max-width:920px;margin:0 auto}.topbar{position:sticky;top:10px;z-index:40;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;background:rgba(12,19,36,.78);backdrop-filter:blur(24px) saturate(170%);-webkit-backdrop-filter:blur(24px) saturate(170%);border:1px solid rgba(148,163,184,.22);border-radius:16px;padding:9px 12px;margin-bottom:18px;box-shadow:0 16px 40px rgba(2,6,23,.52),inset 0 1px 0 rgba(255,255,255,.1)}.nav-group{display:flex;align-items:center;flex-wrap:wrap;gap:7px}.navbtn{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:38px;padding:7px 13px;border-radius:10px;font-size:13px;font-weight:600;text-decoration:none;background:rgba(255,255,255,.06);color:#e2e8f0;border:1px solid rgba(148,163,184,.24);cursor:pointer;user-select:none;transition:background .18s ease,border-color .18s ease,box-shadow .18s ease,transform .15s ease}.navbtn:hover{background:rgba(56,189,248,.18);border-color:rgba(125,211,252,.48);color:#fff;transform:translateY(-1px);box-shadow:0 6px 18px rgba(14,165,233,.18)}.navbtn:active{transform:translateY(0)}.navbtn-pri{background:linear-gradient(135deg,rgba(14,165,233,.22),rgba(99,102,241,.22));color:#e0f2fe;border-color:rgba(56,189,248,.42)}.navbtn-pri:hover{background:linear-gradient(135deg,rgba(14,165,233,.34),rgba(99,102,241,.32));border-color:rgba(125,211,252,.65)}nav.lang{display:inline-flex;align-items:center;gap:3px;padding:3px;border-radius:11px;background:rgba(2,6,23,.52);border:1px solid rgba(148,163,184,.2);font-size:12.5px}nav.lang label{cursor:pointer;padding:5px 12px;border-radius:8px;color:#93c5fd;font-weight:600;user-select:none;transition:background .18s,color .18s}#l-en:checked~.shell nav.lang label[for=l-en],#l-fa:checked~.shell nav.lang label[for=l-fa]{background:linear-gradient(135deg,rgba(14,165,233,.32),rgba(99,102,241,.32));color:#f0f9ff;box-shadow:0 2px 10px rgba(56,189,248,.22);font-weight:700}#l-fa:checked~.shell main{direction:rtl;font-family:Tahoma,system-ui,sans-serif}.gcard{background:rgba(14,22,40,.64);backdrop-filter:blur(24px) saturate(175%);-webkit-backdrop-filter:blur(24px) saturate(175%);border:1px solid rgba(148,163,184,.2);border-radius:20px;padding:clamp(15px,2.6vw,22px);margin:15px 0;box-shadow:0 22px 54px rgba(2,6,23,.55),inset 0 1px 0 rgba(255,255,255,.1)}.gcard-hero{background:linear-gradient(135deg,rgba(14,165,233,.16) 0%,rgba(99,102,241,.16) 52%,rgba(16,185,129,.11) 100%),rgba(14,22,40,.72);border-color:rgba(125,211,252,.28)}.gcard-ok{background:rgba(6,78,59,.42);border-color:rgba(52,211,153,.4);border-inline-start:4px solid #34d399}.gcard-warn{background:rgba(120,53,15,.42);border-color:rgba(251,191,36,.42);border-inline-start:4px solid #fbbf24}.gtitle{font-size:clamp(20px,3.2vw,26px);font-weight:800;margin:0 0 8px;letter-spacing:-.02em;background:linear-gradient(90deg,#f8fafc 0%,#7dd3fc 52%,#c7d2fe 100%);-webkit-background-clip:text;background-clip:text;color:transparent}.gsec{font-size:15.5px;font-weight:750;color:#f1f5f9;margin:0 0 10px;display:flex;align-items:center;flex-wrap:wrap;gap:8px}.gsec-sub{margin-top:22px;padding-top:16px;border-top:1px solid rgba(148,163,184,.18)}.muted{color:#94a3b8;font-size:13px}.gbadge{display:inline-flex;align-items:center;font-size:11.5px;font-weight:650;padding:3px 10px;border-radius:999px;background:rgba(148,163,184,.14);border:1px solid rgba(148,163,184,.26);color:#e2e8f0}.gbadge-ok{background:rgba(16,185,129,.18);border-color:rgba(52,211,153,.45);color:#a7f3d0}.gbadge-cyan{background:rgba(14,165,233,.18);border-color:rgba(56,189,248,.45);color:#bae6fd}.hero-route{display:inline-flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:6px;padding:6px 11px;border-radius:11px;background:rgba(2,6,23,.48);border:1px solid rgba(148,163,184,.18);font-size:12.5px;color:#cbd5e1}.kpi-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:11px;margin:14px 0}.kpi{background:rgba(10,17,34,.68);backdrop-filter:blur(16px);border:1px solid rgba(148,163,184,.2);border-radius:15px;padding:13px 15px;box-shadow:inset 0 1px 0 rgba(255,255,255,.07);transition:border-color .18s ease,transform .15s ease}.kpi:hover{border-color:rgba(125,211,252,.38);transform:translateY(-1px)}.kpi-lbl{font-size:11.5px;color:#7dd3fc;font-weight:650;letter-spacing:.01em}.kpi-val{font-size:19px;font-weight:800;color:#f8fafc;margin-top:3px;direction:ltr;text-align:start;font-variant-numeric:tabular-nums}#l-fa:checked~.shell .kpi-val{text-align:end}.kpi-sub{font-size:11.5px;color:#94a3b8;margin-top:2px}.fgrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 16px;margin:12px 0;align-items:end}.ffield{min-width:0;display:flex;flex-direction:column}.ffield>label{display:block;font-size:13px;font-weight:650;color:#d6e2f5;margin-bottom:6px;line-height:1.4}.ffield-inline{display:flex;align-items:stretch;gap:8px;min-width:0}.ffield-inline select{flex:1 1 auto;min-width:0}.ffield select,.ffield input[type=text],.ffield input[type=password],textarea{width:100%;min-height:44px;padding:9px 13px;border-radius:11px;border:1px solid rgba(148,163,184,.28);background:rgba(5,10,24,.78);color:#f1f5f9;font-size:13.5px;font-family:inherit;box-shadow:inset 0 1px 2px rgba(0,0,0,.35);transition:border-color .18s ease,box-shadow .18s ease,background-color .18s ease}.ffield select:hover,.ffield input[type=text]:hover,.ffield input[type=password]:hover,textarea:hover{border-color:rgba(148,163,184,.5);background:rgba(8,14,32,.88)}.ffield select:focus,.ffield input[type=text]:focus,.ffield input[type=password]:focus,textarea:focus{outline:none;border-color:#38bdf8;box-shadow:0 0 0 3px rgba(56,189,248,.22),inset 0 1px 2px rgba(0,0,0,.25);background:rgba(7,13,30,.95)}.ffield input[type=text]::placeholder,.ffield input[type=password]::placeholder,textarea::placeholder{color:#64748b;opacity:1}.ffield input[type=text],.ffield input[type=password],textarea,code{direction:ltr;text-align:left;font-family:ui-monospace,Consolas,'SFMono-Regular',monospace;font-size:12.5px}.ffield select{appearance:none;-webkit-appearance:none;cursor:pointer;padding-inline-end:36px;background-image:linear-gradient(45deg,transparent 50%,#7dd3fc 50%),linear-gradient(135deg,#7dd3fc 50%,transparent 50%);background-position:calc(100% - 18px) 50%,calc(100% - 13px) 50%;background-size:5px 5px,5px 5px;background-repeat:no-repeat}#l-fa:checked~.shell .ffield select{background-position:13px 50%,18px 50%}.ffield select option{background:#0f172a;color:#f1f5f9}.ffield-chk{align-self:end}.chk-card{display:flex;align-items:flex-start;gap:11px;min-height:44px;padding:10px 13px;border-radius:11px;border:1px solid rgba(148,163,184,.26);background:rgba(5,10,24,.7);cursor:pointer;transition:border-color .18s ease,background-color .18s ease,box-shadow .18s ease}.chk-card:hover{border-color:rgba(148,163,184,.5);background:rgba(12,20,40,.82)}.chk-card:has(input:checked){border-color:rgba(251,113,133,.58);background:rgba(136,19,55,.24);box-shadow:0 0 0 3px rgba(244,63,94,.14)}.chk-copy{display:flex;flex-direction:column;gap:2px;min-width:0}.chk-title{font-size:13px;font-weight:650;color:#e2e8f0;line-height:1.35}.chk-sub{font-size:12px;color:#94a3b8;line-height:1.45}.chk-inline{display:inline-flex;align-items:center;gap:8px;padding:4px 10px;margin-inline-start:6px;border-radius:9px;border:1px solid rgba(148,163,184,.26);background:rgba(5,10,24,.65);color:#e2e8f0;font-weight:600;cursor:pointer;vertical-align:middle}.chk-card input[type=checkbox],.chk-inline input[type=checkbox]{appearance:none;-webkit-appearance:none;flex:none;width:19px;height:19px;margin:1px 0 0;border-radius:6px;border:1.5px solid rgba(148,163,184,.55);background:rgba(2,6,23,.85);display:inline-grid;place-items:center;cursor:pointer;transition:background .16s ease,border-color .16s ease,box-shadow .16s ease}.chk-card input[type=checkbox]:checked,.chk-inline input[type=checkbox]:checked{background:linear-gradient(135deg,#f43f5e,#fb923c);border-color:#fda4af;box-shadow:0 2px 10px rgba(244,63,94,.32)}.chk-card input[type=checkbox]:checked::after,.chk-inline input[type=checkbox]:checked::after{content:"";width:5px;height:9px;border:solid #fff;border-width:0 2px 2px 0;transform:translateY(-1px) rotate(45deg)}.chk-card input[type=checkbox]:focus-visible,.chk-inline input[type=checkbox]:focus-visible{outline:2px solid #38bdf8;outline-offset:2px}textarea.one{min-height:42px;height:42px;resize:none;user-select:all;-webkit-user-select:all;padding:9px 12px}.link-item{background:rgba(4,9,22,.52);border:1px solid rgba(148,163,184,.18);border-radius:14px;padding:12px 14px;margin:10px 0}.gcard .gcard{margin:0 0 12px;padding:12px 15px;border-radius:13px;box-shadow:none}code{background:rgba(56,189,248,.13);color:#7dd3fc;padding:2px 7px;border-radius:6px;border:1px solid rgba(56,189,248,.18);overflow-wrap:anywhere}a.btn,button.btn{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;min-height:46px;text-align:center;background:linear-gradient(135deg,#0284c7 0%,#3b82f6 50%,#6366f1 100%);color:#fff;text-decoration:none;padding:11px 18px;border-radius:12px;margin:10px 0 4px;font-weight:750;border:1px solid rgba(125,211,252,.35);cursor:pointer;font-family:inherit;font-size:14px;letter-spacing:.01em;box-shadow:0 10px 26px rgba(37,99,235,.32),inset 0 1px 0 rgba(255,255,255,.24);transition:transform .16s ease,box-shadow .18s ease,filter .18s ease}a.btn:hover,button.btn:hover{filter:brightness(1.06);transform:translateY(-1px);box-shadow:0 14px 32px rgba(56,189,248,.38),inset 0 1px 0 rgba(255,255,255,.3)}a.btn:active,button.btn:active{transform:translateY(0)}a.btn:focus-visible,button.btn:focus-visible,.navbtn:focus-visible{outline:2px solid #7dd3fc;outline-offset:2px}.tscroll{overflow-x:auto;-webkit-overflow-scrolling:touch;margin-top:8px;border-radius:12px;border:1px solid rgba(148,163,184,.16);background:rgba(4,9,22,.48)}table{width:100%;border-collapse:collapse;font-size:13px}th,td{padding:10px 12px;border-bottom:1px solid rgba(148,163,184,.14);text-align:start;vertical-align:middle}thead th,tr:first-child th{background:rgba(30,41,59,.62);color:#cbd5e1;font-weight:700;font-size:12px}tbody tr:last-child td,tr:last-child td{border-bottom:0}.ok{color:#34d399;font-weight:700}.bad{color:#fb7185;font-weight:700}.bottom-nav{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-top:20px;padding-top:14px;border-top:1px solid rgba(148,163,184,.18)}footer.credit{margin:28px 0 8px;text-align:center;font-size:12px;color:rgba(203,213,225,.58);direction:ltr}@media(max-width:740px){.fgrid{grid-template-columns:1fr}.kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.topbar{top:6px;padding:8px 10px}}@media(max-width:460px){.topbar{justify-content:center}.nav-group{justify-content:center;width:100%}.navbtn{flex:1 1 auto;font-size:12.5px;padding:7px 10px}.ffield-inline{flex-wrap:wrap}.ffield-inline .scan-launch{width:100%}.bottom-nav{justify-content:center}}.fa{display:none}#l-fa:checked~.shell span.fa{display:inline}#l-fa:checked~.shell a.navbtn.fa{display:inline-flex}#l-fa:checked~.shell a.btn.fa{display:flex}#l-fa:checked~.shell div.fa,#l-fa:checked~.shell p.fa,#l-fa:checked~.shell form.fa{display:block}#l-en:checked~.shell .fa,#l-fa:checked~.shell .en{display:none!important}`;
 
 function bi(en, fa) {
@@ -981,15 +1044,16 @@ function bi(en, fa) {
 const PANEL_WORKSPACE_CSS = `
 .panel-shell{max-width:1200px;margin-inline:auto}
 .panel-mast{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.65rem;margin-block-end:1.1rem;padding:.65rem .2rem}
-.panel-brand{display:flex;align-items:center;gap:.65rem;font-weight:800;letter-spacing:.01em}
-.panel-brand-mark{display:grid;place-items:center;inline-size:2.25rem;block-size:2.25rem;border-radius:12px;color:#eee9ff;background:#261f50;border:1px solid #6b5da7;font-size:.76rem}
+.panel-brand{font-size:1.1rem;font-weight:800;letter-spacing:.01em;white-space:nowrap}
+.panel-brand-tunnel{color:#a5b4fc}
+@supports (background-clip:text) or (-webkit-background-clip:text){.panel-brand-tunnel{background:linear-gradient(105deg,#7dd3fc,#c4b5fd);-webkit-background-clip:text;background-clip:text;color:transparent}}
+@media(forced-colors:active){.panel-brand-tunnel{background:none;color:CanvasText}}
 .panel-workspace{display:grid;grid-template-columns:13.4rem minmax(0,1fr);align-items:start;gap:clamp(.85rem,2.5vw,1.65rem)}
 .panel-rail{position:sticky;inset-block-start:.75rem;z-index:3;min-inline-size:0;margin:0;padding:.75rem;max-block-size:calc(100dvh - 1.5rem);overflow:auto;background:linear-gradient(145deg,rgba(31,34,67,.93),rgba(11,21,42,.95))}
 .panel-rail nav{display:grid;gap:.25rem;min-inline-size:0}
 .panel-rail-title{margin:.2rem .5rem .42rem;color:#bdb1ee;font-size:.75rem;font-weight:750}
 .panel-rail hr{border:0;border-block-start:1px solid rgba(148,163,184,.22);margin:.65rem .3rem}
 .panel-page-link{display:flex;align-items:center;gap:.55rem;min-block-size:43px;padding:.35rem .55rem;border:1px solid transparent;border-radius:10px;color:#dce6fc;font-size:.86rem;font-weight:650;text-decoration:none;line-height:1.4}
-.panel-page-link bdi{display:grid;place-items:center;min-inline-size:1.55rem;block-size:1.55rem;color:#cbbaff;border-radius:7px;background:rgba(167,139,250,.12);font-size:.68rem;font-weight:750}
 .panel-page-link:hover,.panel-page-link[aria-current=page]{color:#fff;border-color:rgba(196,181,253,.42);background:linear-gradient(125deg,rgba(139,92,246,.23),rgba(56,189,248,.12));text-decoration:none}
 .panel-view{max-width:none;inline-size:100%;min-inline-size:0;margin:0}
 .panel-page{margin:0;padding:clamp(1rem,3vw,1.65rem);border-radius:22px;background:radial-gradient(ellipse at 0 0,rgba(139,92,246,.16),transparent 60%),rgba(13,23,44,.92)}
@@ -1007,9 +1071,28 @@ const PANEL_WORKSPACE_CSS = `
 .panel-page-actions{display:flex;flex-wrap:wrap;align-items:center;gap:.6rem;margin-block-start:.8rem}
 .panel-page-actions .btn{margin:0;min-block-size:44px}
 .panel-page-actions .navbtn,.panel-language .navbtn{min-block-size:44px}
+.panel-doctor-actions{margin-block-end:8px}
+.panel-overview-badges{display:flex;flex-wrap:wrap;gap:6px;margin-block:6px 10px}
+.panel-update .panel-page-actions{margin-block-start:.5rem}
+.panel-update p{margin:.45rem 0}
+.panel-update code{white-space:nowrap}
+.credit-wallets{display:grid;gap:.5rem;max-inline-size:34rem;margin:.7rem auto 0;text-align:start}
+.credit-wallet{border:1px solid rgba(148,163,184,.25);border-radius:12px;background:rgba(16,25,47,.8);padding:.5rem .65rem}
+.credit-wallet label{display:block;color:#e6eefb;font-weight:650}
+.credit-wallet-row{display:flex;align-items:center;flex-wrap:wrap;gap:.35rem}
+.credit-wallet input{flex:1 1 14rem;min-inline-size:0;inline-size:100%;padding:.36rem .45rem;border:1px solid rgba(148,163,184,.3);border-radius:.4rem;color:#dce6fc;background:#0b132b;font:inherit;font-family:ui-monospace,Consolas,monospace}
+.credit-wallet button[hidden]{display:none}
+.credit-wallet [role=status]:not(:empty){color:#a7f3d0}
 .panel-mobile-menu{display:none}
-.panel-shell:dir(rtl){font-family:Tahoma,system-ui,sans-serif}
 @media(max-width:45rem){.panel-workspace{grid-template-columns:minmax(0,1fr);gap:.8rem}.panel-rail .panel-desktop-menu{display:none}.panel-mobile-menu{display:block}.panel-mobile-menu summary{padding:.32rem .25rem;min-block-size:38px;cursor:pointer;font-weight:750}.panel-mobile-menu[open] summary{margin-block-end:.5rem}.panel-mobile-menu .panel-links{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.35rem}.panel-mobile-menu .panel-rail-title{margin:.35rem .4rem}.panel-rail{inset-block-start:.35rem;max-block-size:80svh}.panel-page .fgrid{grid-template-columns:minmax(0,1fr)}}
+`;
+
+const PANEL_FA_CSS = `
+@font-face{font-family:Vazirmatn;src:url("${PANEL_FONT_QUERY}") format("woff2");font-weight:100 900;font-display:swap}
+body{--panel-font-fa:Vazirmatn,Tahoma,system-ui,sans-serif}
+body,.panel-shell,.clean-ip-preview[dir=rtl],.scan-panel[dir=rtl]{font-family:var(--panel-font-fa)}
+button,select{font-family:inherit}
+input::placeholder,textarea::placeholder{font-family:var(--panel-font-fa)}
 `;
 
 const PANEL_PAGES = {
@@ -1024,8 +1107,8 @@ const PANEL_PAGES = {
     fields: ["TLS_FRAGMENT_MODE", "TLS_FRAGMENT_LEN", "TLS_FRAGMENT_DELAY_MS"] },
   relay: { name: ["Relay", "رله"], hint: ["Choose how the relay connects to ProxyGosha.", "روش اتصال رله به ProxyGosha را انتخاب کنید."],
     fields: ["RELAY_TRANSPORT", "RELAY_HOP_URL", "RELAY_HOP_IP", "RELAY_HOP_IPS", "HOP_FULL_PROXY"] },
-  outbound: { name: ["Outbound connection", "مسیر خروجی"], hint: ["Connect directly, through a proxy, or through Reality.", "اتصال مستقیم، پروکسی یا Reality را مدیریت کنید."],
-    fields: ["OUTBOUND_MODE", "UPSTREAM_PROXY", "UPSTREAM_REALITY_URL", "UPSTREAM_REALITY_CLEAN_IP"] }
+  outbound: { name: ["Outbound connection", "مسیر خروجی"], hint: ["Connect directly, through a proxy, through Reality, or through Aether Core.", "اتصال مستقیم، پروکسی، Reality یا Aether Core را مدیریت کنید."],
+    fields: ["OUTBOUND_MODE", "UPSTREAM_PROXY", "UPSTREAM_REALITY_URL", "UPSTREAM_REALITY_CLEAN_IP", ...AETHER_FIELDS] }
 };
 
 const DOH_PRESETS = {
@@ -1054,7 +1137,7 @@ function renderSettingsFields(cfg, section, lang, { fragment, preset, cleanIpFie
   const field = (key, title, control) => {
     const name = key.toLowerCase();
     const id = `p-${name}-${lang}`;
-    return `<div class="ffield"><label for="${id}">${title}</label>${control(id, name)}</div>`;
+    return `<div class="ffield"><label for="${id}">${panelIcon(/PROXY|REALITY_URL|HOP_URL/.test(key) ? "lock" : /DNS|DOH/.test(key) ? "dns" : /BUFFER/.test(key) ? "buffer" : /DELAY/.test(key) ? "clock" : /IP/.test(key) ? "clean" : section)}${title}</label>${control(id, name)}</div>`;
   };
   const select = (key, title, choices, labels) => field(key, title, (id, name) =>
     `<select id="${id}" name="${name}">${choices.map((mode, i) => `<option value="${mode}"${values[key] === mode ? " selected" : ""}>${labels[i]}</option>`).join("")}</select>`);
@@ -1118,14 +1201,24 @@ function renderSettingsFields(cfg, section, lang, { fragment, preset, cleanIpFie
       text("RELAY_HOP_IPS", t("Hop address list", "فهرست آی‌پی واسط"), "", 1536),
       clear("relay_hop_url", t("Remove saved hop address", "حذف نشانی ذخیره‌شدهٔ واسط")))}
       ${note(`${cfg.relayHopUrl ? `${privateHint} ` : ""}${t("WebSocket works without a Durable Object; HTTP relay methods require one.", "وب‌سوکت بدون Durable Object کار می‌کند؛ روش‌های HTTP به آن نیاز دارند.")}`)}`;
-    case "outbound":
-      return `${grid(select("OUTBOUND_MODE", t("Connection type", "نوع اتصال"), OUTBOUND_MODES, t(["Automatic", "Direct", "Proxy", "Reality"], ["خودکار", "مستقیم", "پروکسی", "Reality"])),
+    case "outbound": {
+      const aetherSettings = cfg.aetherSocksPort ? note(t("Aether is managed on loopback. Change its settings with sudo tunnelgosha aether set.", "Aether روی نشانی محلی مدیریت می‌شود. برای تغییر تنظیمات از خط فرمان استفاده کنید.")) :
+        cfg.aetherBin ? grid(select("AETHER_PROTOCOL", t("Protocol", "پروتکل"), AETHER_PROTOCOLS, AETHER_PROTOCOLS),
+          select("AETHER_SCAN", t("Endpoint scan", "اسکن مقصد"), ["", ...AETHER_SCANS], [t("Aether default", "پیش‌فرض Aether"), ...AETHER_SCANS]),
+          select("AETHER_FRAGMENT", t("Aether fragmentation", "فرگمنت Aether"), ["false", "true"], t(["Off", "On"], ["خاموش", "روشن"])),
+          select("AETHER_NOIZE", t("Noize profile", "پروفایل Noize"), ["", ...AETHER_NOIZE_PROFILES], [t("Aether default", "پیش‌فرض Aether"), ...AETHER_NOIZE_PROFILES]),
+          text("AETHER_PEER", t("Aether peer", "مقصد Aether"), "IP:port", 54),
+          text("AETHER_GOOL_PEER", t("Gool peer", "مقصد Gool"), "IP:port", 54)) :
+          note(t("Set AETHER_BIN to an operator-verified executable in the CLI or environment first.", "ابتدا مسیر فایل اجرایی تأییدشده را با AETHER_BIN در محیط یا خط فرمان تنظیم کنید."));
+      return `${grid(select("OUTBOUND_MODE", t("Connection type", "نوع اتصال"), OUTBOUND_MODES, t(["Automatic", "Direct", "Proxy", "Reality", "Aether Core"], ["خودکار", "مستقیم", "پروکسی", "Reality", "Aether Core"])),
         secret("UPSTREAM_PROXY", t("Private proxy address", "نشانی خصوصی پروکسی"), "socks5h://127.0.0.1:1080", 2048),
         clear("upstream_proxy", t("Remove saved proxy", "حذف پروکسی ذخیره‌شده")),
         secret("UPSTREAM_REALITY_URL", t("Private Reality link", "پیوند خصوصی Reality"), "vless://...", 4096, !!cfg.xraySocksPort),
         cfg.xraySocksPort ? "" : text("UPSTREAM_REALITY_CLEAN_IP", t("Reality server IP", "آی‌پی ثابت سرور Reality"), "", 47),
         cfg.xraySocksPort ? "" : clear("upstream_reality_url", t("Remove saved Reality link", "حذف پیوند ذخیره‌شدهٔ Reality")))}
-        ${note(cfg.xraySocksPort ? t("Use the CLI to change a system-managed Reality link.", "برای تغییر پیوند Reality مدیریت‌شده، از خط فرمان استفاده کنید.") : privateHint)}`;
+        ${note(cfg.xraySocksPort ? t("Use the CLI to change a system-managed Reality link.", "برای تغییر پیوند Reality مدیریت‌شده، از خط فرمان استفاده کنید.") : privateHint)}
+        <h2 class="gsec">Aether Core</h2>${aetherSettings}`;
+    }
   }
 }
 
@@ -1133,7 +1226,7 @@ function renderDpiReport(report, csrf) {
   if (!report) return "";
   const winner = report.recommendation;
   return `<div class="gcard ${winner ? "gcard-ok" : "gcard-warn"}">
-  <div class="gsec">${bi("Auto-DPI Strategy Benchmark", "آزمون روش‌های ضد DPI")}</div>
+  <div class="gsec">${panelIcon("compare")}${bi("Auto-DPI Strategy Benchmark", "آزمون روش‌های ضد DPI")}</div>
   <p class="muted">${bi("Live probe:", "بررسی زنده:")} ${escapeHtml(report.protocol)}</p>
    <div class="tscroll"><table><thead><tr><th>${bi("Strategy", "روش")}</th><th>${bi("Status", "وضعیت")}</th><th>PROXY_DO</th><th>${bi("Latency (ms)", "تاخیر (میلی‌ثانیه)")}</th></tr></thead>
    <tbody>${report.strategies.map((row) => `<tr><td>${bi(escapeHtml(row.labelEn), escapeHtml(row.labelFa))}</td><td class="${row.ok ? "ok" : row.skipped ? "muted" : "bad"}">${row.ok ? bi("OK", "موفق") : row.skipped ? bi("SKIP", "آزمایش نشد") : bi("FAIL", "ناموفق")} <code>${escapeHtml(row.status)}</code></td><td>${row.proxyDo == null ? "?" : row.proxyDo ? bi("Yes", "بله") : bi("No", "خیر")}</td><td>${row.ms}</td></tr>`).join("")}</tbody></table></div>
@@ -1145,14 +1238,79 @@ function renderDpiReport(report, csrf) {
 </div>`;
 }
 
+const WALLET_COPY_SCRIPT = `(() => {
+  const footer = document.querySelector("footer.credit");
+  for (const button of footer.querySelectorAll("[data-copy-wallet]")) button.hidden = false;
+  footer.addEventListener("click", async (event) => {
+    const button = event.target.closest("[data-copy-wallet]");
+    if (!button) return;
+    const wallet = button.closest(".credit-wallet");
+    const input = wallet.querySelector("input");
+    const status = wallet.querySelector("[role=status]");
+    let copied = false;
+    try {
+      await navigator.clipboard.writeText(input.value);
+      copied = true;
+    } catch {
+      input.focus();
+      input.select();
+      input.setSelectionRange(0, input.value.length);
+      try { copied = document.execCommand("copy"); } catch {}
+    }
+    status.textContent = copied ? footer.dataset.copied : footer.dataset.selected;
+  });
+})();`;
+
+function renderCredit({ credit, wallets }, lang, nonce) {
+  const fa = lang === "fa";
+  return `<footer class="credit" data-copied="${fa ? "کپی شد!" : "Copied!"}" data-selected="${fa ? "انتخاب شد؛ نشانی را کپی کنید." : "Selected; copy the address manually."}">
+    <bdi dir="ltr" lang="en">TunnelGosha v${escapeHtml(VERSION)} &middot; ${escapeHtml(credit)}</bdi>
+    ${wallets.length ? `<div class="credit-wallets">${wallets.map(({ label, address }, i) => `<div class="credit-wallet">
+      <label for="wallet-${i}"><bdi dir="ltr">${escapeHtml(label)}</bdi></label>
+      <div class="credit-wallet-row"><input id="wallet-${i}" type="text" readonly spellcheck="false" dir="ltr" value="${escapeHtml(address)}">
+        <button class="navbtn" type="button" data-copy-wallet hidden>${fa ? "کپی نشانی" : "Click to Copy"}</button></div>
+      <span role="status" aria-live="polite"></span></div>`).join("")}</div><script nonce="${nonce}">${WALLET_COPY_SCRIPT}</script>` : ""}
+  </footer>`;
+}
+
+function renderUpdateCard(update, csrf, lang) {
+  const fa = lang === "fa";
+  const t = (en, persian) => fa ? persian : en;
+  const { report, pending, unavailable, install, canInstall } = update;
+  const newer = report?.updateAvailable;
+  const status = pending ? t("Checking GitHub Releases. Reload this page for the result.", "در حال بررسی انتشارهای گیت‌هاب. برای دیدن نتیجه صفحه را تازه کنید.") :
+    unavailable ? t("GitHub Releases could not be checked. The relay is unaffected.", "بررسی انتشارهای گیت‌هاب ممکن نبود. رله به کار خود ادامه می‌دهد.") :
+    report && !newer ? t("This installation is up to date.", "این نصب به‌روز است.") : "";
+  const installMessage = {
+    installing: t("Verifying the release. The relay will restart only if verification passes.", "در حال تأیید انتشار. رله فقط پس از تأیید راه‌اندازی مجدد می‌شود."),
+    installed: t("The update was installed and the relay health check passed.", "به‌روزرسانی نصب شد و بررسی سلامت رله موفق بود."),
+    "no-update": t("No newer release is available.", "انتشار تازه‌تری موجود نیست."),
+    "rolled-back": t("The update failed and the previous version was restored.", "به‌روزرسانی ناموفق بود و نسخهٔ پیشین بازیابی شد."),
+    failed: t("The update could not be applied. Check the private operator console.", "به‌روزرسانی اعمال نشد. کنسول خصوصی مدیر را بررسی کنید.")
+  }[install?.state];
+  return `<section class="gcard panel-update${newer ? " gcard-warn" : ""}" aria-labelledby="panel-update-title">
+    <div class="gsec" id="panel-update-title">${t("Release updates", "به‌روزرسانی انتشارها")}</div>
+    ${newer ? `<p><strong>${t("New release available:", "انتشار تازه در دسترس است:")}</strong> <a dir="ltr" href="${escapeHtml(report.releaseUrl)}" rel="noreferrer noopener">v${escapeHtml(report.latestVersion)}</a></p>` : ""}
+    ${canInstall ? "" : `<p>${t("To install an available update on systemd, run in a private terminal:", "برای نصب نسخهٔ تازه در systemd، در ترمینال خصوصی اجرا کنید:")} <code dir="ltr">sudo tunnelgosha update</code></p>`}
+    ${status ? `<p class="muted" role="status">${status}</p>` : ""}
+    ${installMessage ? `<p role="status">${installMessage}</p>` : ""}
+    <form class="panel-page-actions" method="POST" action="?${escapeHtml(panelParams("overview", lang, { update: "1" }))}">
+      <input type="hidden" name="_csrf" value="${escapeHtml(csrf)}"><input type="hidden" name="lang" value="${lang}">
+      <button class="navbtn" type="submit" name="update_action" value="check">${t("Check for updates", "بررسی به‌روزرسانی‌ها")}</button>
+      ${newer && canInstall && install?.state !== "installing" ? `<input type="hidden" name="release_version" value="${escapeHtml(report.latestVersion)}">
+        <button class="navbtn navbtn-pri" type="submit" name="update_action" value="install">${t("Install update", "نصب به‌روزرسانی")}</button>` : ""}
+      ${pending || install?.state === "installing" ? `<a class="navbtn" href="?${escapeHtml(panelParams("overview", lang))}">${t("Reload status", "تازه‌کردن وضعیت")}</a>` : ""}
+    </form></section>`;
+}
+
 function renderPanelHtml(cfg, stats, startedAt, lang, savedState, doctorResult, dpiResult, {
-  section = "overview", scanner, formCfg = cfg, scanBack, review, fragment, preset
+  runtime, nonce, update, section = "overview", scanner, formCfg = cfg, scanBack, review, fragment, preset
 } = {}) {
   const fa = lang === "fa";
-  const csrf = issuePanelCsrf(cfg);
+  const csrf = issuePanelCsrf(runtime);
   const t = (en, persian) => fa ? persian : en;
   const href = (page, flags, locale = lang) => `?${escapeHtml(panelParams(page, locale, flags))}`;
-  const pageHead = `<!doctype html><html lang="${lang}" dir="${fa ? "rtl" : "ltr"}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${t("TunnelGosha Control Panel", "پنل مدیریت TunnelGosha")}</title><style>${PANEL_CSS}${SCANNER_CSS}${PANEL_WORKSPACE_CSS}</style></head>`;
+  const pageHead = `<!doctype html><html lang="${lang}" dir="${fa ? "rtl" : "ltr"}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${t("TunnelGosha Control Panel", "پنل مدیریت TunnelGosha")}</title><style nonce="${nonce}">${PANEL_CSS}${SCANNER_CSS}${PANEL_WORKSPACE_CSS}${PANEL_ICON_CSS}${fa ? PANEL_FA_CSS : ""}</style></head>`;
   if (scanner) return `${pageHead}<body>${renderScannerPanel({ ...scanner, lang, csrf })}</body></html>`;
 
   let banner = "";
@@ -1179,7 +1337,7 @@ function renderPanelHtml(cfg, stats, startedAt, lang, savedState, doctorResult, 
     const draft = scanBack && locale === lang;
     const action = draft ? scanBack : `?${scannerParams({ tab: "clean", lang: locale })}`;
     return `<div class="ffield clean-ip${draft ? " is-draft" : ""}">
-      <div class="clean-ip-label"><label for="${id}">${persian ? "آی‌پی تمیز" : "Clean IP"}</label>${draft ? `<span>${persian ? "در انتظار ذخیره" : "Unsaved"}</span>` : ""}</div>
+      <div class="clean-ip-label"><label for="${id}">${panelIcon("clean")}${persian ? "آی‌پی تمیز" : "Clean IP"}</label>${draft ? `<span>${persian ? "در انتظار ذخیره" : "Unsaved"}</span>` : ""}</div>
       <div class="clean-ip-row">
         <input type="text" id="${id}" name="upstream_ip" dir="ltr" spellcheck="false" autocomplete="off" value="${escapeHtml(formCfg.upstreamIp)}"
           placeholder="${persian ? "خالی بگذارید تا خودکار انتخاب شود" : "Leave blank for automatic selection"}"${draft ? ` autofocus aria-describedby="${id}-note"` : ""}>
@@ -1200,25 +1358,26 @@ function renderPanelHtml(cfg, stats, startedAt, lang, savedState, doctorResult, 
 </main></body></html>`;
 
   const route = cfg.relayTransport === "hop" ? hopRoute(cfg) : cfg;
-  const resolution = route.upstreamIp ? "Pinned IP" : { system: "System DNS", custom: "Custom DNS", doh: "DoH", pool: "Clean IP pool" }[route.upstreamDnsMode];
   const mode = activeOutboundMode(cfg);
-  const wire = mode === "reality" ? "Reality" : mode === "proxy" ? cfg.upstreamProxy.scheme.toUpperCase() : "Direct";
+  const resolution = route.upstreamIp ? "Pinned IP" : mode === "aether" ? "Aether remote DNS" :
+    { system: "System DNS", custom: "Custom DNS", doh: "DoH", pool: "Clean IP pool" }[route.upstreamDnsMode];
+  const wire = mode === "reality" ? "Reality" : mode === "aether" ? `Aether Core (${cfg.aether.protocol})` : mode === "proxy" ? cfg.upstreamProxy.scheme.toUpperCase() : "Direct";
   const pathLabels = [resolution, wire, ...(cfg.tlsFragmentMode === "off" ? [] : [`TLS: ${cfg.tlsFragmentMode}`]), cfg.relayTransport.toUpperCase()];
   const pages = Object.entries(PANEL_PAGES);
   const pageName = (page) => PANEL_PAGES[page].name[fa ? 1 : 0];
   const scannerHref = `?${escapeHtml(scannerParams({ tab: section === "clean" ? "clean" : "dns", lang }))}`;
   const menu = `<div class="panel-rail-title">${t("Workspace", "فضای تنظیمات")}</div>
-    <div class="panel-links">${pages.map(([page], i) => `<a class="panel-page-link" href="${href(page)}"${section === page ? ' aria-current="page"' : ""}>
-      <bdi aria-hidden="true">0${i + 1}</bdi><span>${pageName(page)}</span></a>`).join("")}</div>
+    <div class="panel-links">${pages.map(([page]) => `<a class="panel-page-link" aria-label="${pageName(page)}" href="${href(page)}"${section === page ? ' aria-current="page"' : ""}>
+      <span class="panel-nav-icon">${panelIcon(page)}</span><span>${pageName(page)}</span></a>`).join("")}</div>
     <hr><div class="panel-rail-title">${t("Tools", "ابزارها")}</div><div class="panel-links">
-      <a class="panel-page-link" href="${scannerHref}" aria-haspopup="dialog">${t("IP Scanner", "اسکنر آی‌پی")}</a>
-      <a class="panel-page-link" href="${href("overview", { doctor: "1" })}">${t("Connection Doctor", "عیب‌یاب اتصال")}</a>
-      <a class="panel-page-link" href="${href("overview", { autodpi: "1" })}">${t("Compare routes", "مقایسهٔ مسیرها")}</a>
-      <a class="panel-page-link" href="/" target="_blank" rel="noopener">${t("Public page", "صفحهٔ عمومی")}</a></div>`;
+      <a class="panel-page-link" aria-label="${t("IP Scanner", "اسکنر آی‌پی")}" href="${scannerHref}" aria-haspopup="dialog"><span class="panel-nav-icon">${panelIcon("search")}</span>${t("IP Scanner", "اسکنر آی‌پی")}</a>
+      <a class="panel-page-link" aria-label="${t("Connection Doctor", "عیب‌یاب اتصال")}" href="${href("overview", { doctor: "1" })}"><span class="panel-nav-icon">${panelIcon("doctor")}</span>${t("Connection Doctor", "عیب‌یاب اتصال")}</a>
+      <a class="panel-page-link" aria-label="${t("Compare routes", "مقایسهٔ مسیرها")}" href="${href("overview", { autodpi: "1" })}"><span class="panel-nav-icon">${panelIcon("compare")}</span>${t("Compare routes", "مقایسهٔ مسیرها")}</a>
+      <a class="panel-page-link" aria-label="${t("Public page", "صفحهٔ عمومی")}" href="/" target="_blank" rel="noopener"><span class="panel-nav-icon">${panelIcon("globe")}</span>${t("Public page", "صفحهٔ عمومی")}</a></div>`;
 
   const settings = section === "overview" ? "" : `<section class="gcard panel-page" aria-labelledby="panel-title">
     <header><div class="panel-page-kicker">${t("Connection settings", "تنظیمات اتصال")}</div>
-      <h1 id="panel-title">${pageName(section)}</h1><p class="muted">${PANEL_PAGES[section].hint[fa ? 1 : 0]}</p></header>
+      <h1 id="panel-title">${panelIcon(section)}${pageName(section)}</h1><p class="muted">${PANEL_PAGES[section].hint[fa ? 1 : 0]}</p></header>
     ${review ? `<p class="muted" role="status">${t("Selected results are ready to review. Saving replaces the active address selection.", "نتیجه‌های انتخابی آمادهٔ بررسی‌اند. ذخیره، روش انتخاب نشانی فعلی را جایگزین می‌کند.")}</p>` : ""}
     <form method="POST" action="${href(section, { save: "1", ...(fragment ? { fragment } : {}), ...(preset ? { preset } : {}) })}">
       <input type="hidden" name="_csrf" value="${escapeHtml(csrf)}"><input type="hidden" name="lang" value="${lang}">
@@ -1226,17 +1385,17 @@ function renderPanelHtml(cfg, stats, startedAt, lang, savedState, doctorResult, 
         `<input type="hidden" name="${key.toLowerCase()}" value="${escapeHtml(review.tuning[key])}">`).join("") : ""}
       ${renderSettingsFields(formCfg, section, lang, { fragment, preset, cleanIpField })}
       <div class="panel-page-actions">
-        <button class="btn" type="submit">${t("Save settings", "ذخیرهٔ تنظیمات")}</button>
-        ${section === "clean" && !review ? `<button class="navbtn" type="submit" name="activate_pool" value="1">${t("Save and use list", "ذخیره و استفاده از فهرست")}</button>` : ""}
-        ${review || section === "dns" ? `<a class="navbtn" href="${review ? escapeHtml(review.back) : scannerHref}" aria-haspopup="dialog">${review ? t("Back to results", "بازگشت به نتایج") : t("Compare DNS services", "مقایسهٔ سرویس‌های DNS")}</a>` : ""}
+        <button class="btn" type="submit">${panelIcon("save")}${t("Save settings", "ذخیرهٔ تنظیمات")}</button>
+        ${section === "clean" && !review ? `<button class="navbtn" type="submit" name="activate_pool" value="1">${panelIcon("list")}${t("Save and use list", "ذخیره و استفاده از فهرست")}</button>` : ""}
+        ${review || section === "dns" ? `<a class="navbtn" href="${review ? escapeHtml(review.back) : scannerHref}" aria-haspopup="dialog">${panelIcon("search")}${review ? t("Back to results", "بازگشت به نتایج") : t("Compare DNS services", "مقایسهٔ سرویس‌های DNS")}</a>` : ""}
       </div>
     </form>
   </section>`;
 
   const doctorCard = doctorResult
     ? `<div class="gcard ${doctorResult.ok ? "gcard-ok" : "gcard-warn"}">
-  <div class="gsec">${bi("5-Stage Live Doctor Report", "گزارش زنده عیب‌یاب ۵ مرحله‌ای")} <span class="gbadge ${doctorResult.ok ? "gbadge-ok" : ""}">${doctorResult.ok ? bi("ALL PASS", "همه مراحل موفق") : bi("ISSUES FOUND", "نیاز به بررسی")}</span></div>
-  <div class="nav-group" style="margin-bottom:8px">
+  <div class="gsec">${panelIcon("doctor")}${bi("5-Stage Live Doctor Report", "گزارش زنده عیب‌یاب ۵ مرحله‌ای")} <span class="gbadge ${doctorResult.ok ? "gbadge-ok" : ""}">${doctorResult.ok ? bi("ALL PASS", "همه مراحل موفق") : bi("ISSUES FOUND", "نیاز به بررسی")}</span></div>
+  <div class="nav-group panel-doctor-actions">
     <a class="navbtn navbtn-pri en" href="?doctor=1">&#8635; Run Doctor Again</a>
     <a class="navbtn navbtn-pri fa" href="?doctor=1&amp;lang=fa">&#8635; اجرای مجدد عیب‌یاب</a>
     <a class="navbtn en" href="?">&#10005; Clear Report</a>
@@ -1248,42 +1407,43 @@ function renderPanelHtml(cfg, stats, startedAt, lang, savedState, doctorResult, 
     : "";
 
   const overview = section === "overview" ? `<div class="gcard gcard-hero">
-  <h1 class="gtitle">${bi("TunnelGosha Control Panel", "پنل مدیریت TunnelGosha (سرور ایران)")}</h1>
-  <div style="display:flex;flex-wrap:wrap;gap:6px;margin:6px 0 10px">
+  <h1 class="gtitle">${panelIcon("overview")}${bi("TunnelGosha Control Panel", "پنل مدیریت TunnelGosha (سرور ایران)")}</h1>
+  <div class="panel-overview-badges">
     <span class="gbadge gbadge-ok">v${escapeHtml(VERSION)}</span>
     <span class="gbadge gbadge-cyan">${bi("Profile: " + escapeHtml(cfg.profile), "پروفایل: " + escapeHtml(cfg.profile))}</span>
     <span class="gbadge">${bi("Upstream: IPv" + escapeHtml(cfg.upstreamFamily === "auto" ? "4/6" : cfg.upstreamFamily), "مسیر کلودفلر: IPv" + escapeHtml(cfg.upstreamFamily === "auto" ? "4/6" : cfg.upstreamFamily))}</span>
     <span class="gbadge">${cfg.tcpBufferKb} KB</span>
     <span class="gbadge">${bi("Active backhaul", "حامل فعال")}: ${stats.activeTransports.join(", ") || bi("none", "هیچ‌کدام")}</span>
+    ${mode === "aether" ? `<span class="gbadge gbadge-cyan">${bi("Aether outbound", "خروجی Aether")}: <bdi dir="ltr">${escapeHtml(cfg.aether.protocol)}</bdi></span>` : ""}
     <span class="gbadge">${bi("Native packet engine unavailable", "موتور بستهٔ بومی در دسترس نیست")}</span>
   </div>
   <div class="muted">${bi("Configured route:", "مسیر تنظیم‌شده:")} <b dir="ltr">${escapeHtml(pathLabels.join(" + "))}</b></div>
   <div class="hero-route">${bi("Relay domain(s):", "دامنه سرور ایران:")} <code>${escapeHtml(cfg.publicDomains.join(", "))}</code> <span aria-hidden="true">&rarr;</span> <code>${escapeHtml(cfg.upstreamUrl.origin)}</code></div>
 </div>
 <div class="kpi-grid">
-  <div class="kpi"><div class="kpi-lbl">${bi("WebSockets", "اتصال‌های WS")}</div><div class="kpi-val">${stats.activeWs} / ${stats.totalWs}</div><div class="kpi-sub">${bi("active / total", "فعال / کل")}</div></div>
-  <div class="kpi"><div class="kpi-lbl">${bi("HTTP Requests", "درخواست‌های HTTP")}</div><div class="kpi-val">${stats.totalHttp}</div><div class="kpi-sub">${bi("errors: " + stats.upstreamErrors, "خطاها: " + stats.upstreamErrors)}</div></div>
-  <div class="kpi"><div class="kpi-lbl">${bi("Socket Buffer", "بافر سوکت")}</div><div class="kpi-val">${cfg.tcpBufferKb} KB</div><div class="kpi-sub">${bi("profile: " + escapeHtml(cfg.profile), "پروفایل: " + escapeHtml(cfg.profile))}</div></div>
-  <div class="kpi"><div class="kpi-lbl">${bi("Uptime", "مدت فعالیت")}</div><div class="kpi-val">${escapeHtml(fmtDuration((Date.now() - startedAt) / 1000))}</div><div class="kpi-sub">${bi("ws-rejected: " + stats.wsRejected, "WS ردشده: " + stats.wsRejected)}</div></div>
+  <div class="kpi"><div class="kpi-lbl">${panelIcon("relay")}${bi("WebSockets", "اتصال‌های WS")}</div><div class="kpi-val">${stats.activeWs} / ${stats.totalWs}</div><div class="kpi-sub">${bi("active / total", "فعال / کل")}</div></div>
+  <div class="kpi"><div class="kpi-lbl">${panelIcon("globe")}${bi("HTTP Requests", "درخواست‌های HTTP")}</div><div class="kpi-val">${stats.totalHttp}</div><div class="kpi-sub">${bi("errors: " + stats.upstreamErrors, "خطاها: " + stats.upstreamErrors)}</div></div>
+  <div class="kpi"><div class="kpi-lbl">${panelIcon("buffer")}${bi("Socket Buffer", "بافر سوکت")}</div><div class="kpi-val">${cfg.tcpBufferKb} KB</div><div class="kpi-sub">${bi("profile: " + escapeHtml(cfg.profile), "پروفایل: " + escapeHtml(cfg.profile))}</div></div>
+  <div class="kpi"><div class="kpi-lbl">${panelIcon("clock")}${bi("Uptime", "مدت فعالیت")}</div><div class="kpi-val">${escapeHtml(fmtDuration((Date.now() - startedAt) / 1000))}</div><div class="kpi-sub">${bi("ws-rejected: " + stats.wsRejected, "WS ردشده: " + stats.wsRejected)}</div></div>
 </div>
 ${doctorCard}
 ${renderDpiReport(dpiResult, csrf)}
-${doctorResult || dpiResult ? "" : `<div class="gcard"><div class="gsec">${t("Telegram links", "لینک‌های تلگرام")}</div><p class="muted">${t("Export your Telegram link privately from the CLI.", "لینک تلگرام را به‌صورت خصوصی از خط فرمان دریافت کنید.")}</p></div>`}` : "";
+${doctorResult || dpiResult ? "" : `<div class="gcard"><div class="gsec">${panelIcon("link")}${t("Telegram links", "لینک‌های تلگرام")}</div><p class="muted">${t("Export your Telegram link privately from the CLI.", "لینک تلگرام را به‌صورت خصوصی از خط فرمان دریافت کنید.")}</p></div>`}` : "";
 
   const languageFlags = fragment ? { fragment } : preset ? { preset } : {};
   return `${pageHead}<body>
 <input type="radio" name="l" id="l-en" hidden${fa ? "" : " checked"}><input type="radio" name="l" id="l-fa" hidden${fa ? " checked" : ""}>
 <div class="shell panel-shell">
-  <header class="panel-mast"><div class="panel-brand"><span class="panel-brand-mark" aria-hidden="true">TG</span><bdi>TunnelGosha</bdi></div>
-    <nav class="panel-language" aria-label="${t("Language", "زبان")}"><a class="navbtn" href="${href(section, languageFlags, fa ? "en" : "fa")}" lang="${fa ? "en" : "fa"}">${t("فارسی", "English")}</a></nav>
+  <header class="panel-mast"><bdi class="panel-brand" lang="en" dir="ltr"><span class="panel-brand-tunnel">Tunnel</span>Gosha</bdi>
+    <nav class="panel-language" aria-label="${t("Language", "زبان")}"><a class="navbtn" href="${href(section, languageFlags, fa ? "en" : "fa")}" lang="${fa ? "en" : "fa"}">${panelIcon("language")}${t("فارسی", "English")}</a></nav>
   </header>
   <div class="panel-workspace">
     <aside class="gcard panel-rail">
       <nav class="panel-desktop-menu" aria-label="${t("Panel sections", "بخش‌های پنل")}">${menu}</nav>
-      <details class="panel-mobile-menu"><summary>${t("Sections", "بخش‌ها")} · ${pageName(section)}</summary>
+      <details class="panel-mobile-menu"><summary>${panelIcon(section)}${t("Sections", "بخش‌ها")} · ${pageName(section)}</summary>
         <nav aria-label="${t("Panel sections", "بخش‌های پنل")}">${menu}</nav></details>
     </aside>
-    <main class="panel-view">${banner}${overview}${settings}<footer class="credit">TunnelGosha v${escapeHtml(VERSION)}</footer></main>
+    <main class="panel-view">${banner}${update && (section === "overview" || update.report?.updateAvailable) ? renderUpdateCard(update, csrf, lang) : ""}${overview}${settings}${renderCredit(runtime.footer, lang, nonce)}</main>
   </div>
 </div></body></html>`;
 }
@@ -1291,7 +1451,29 @@ ${doctorResult || dpiResult ? "" : `<div class="gcard"><div class="gsec">${t("Te
 /**
  * Creates a TunnelGosha relay server instance without binding it yet (call server.listen()).
  */
-export function createTunnelServer(config) {
+export function createTunnelServer(config, { updateOptions, updateControl } = {}) {
+  const panelRuntime = buildSealedRuntime(config.panelKey, config.relayKey);
+  const updater = config.panelKey && updateOptions !== false ? configuredUpdater(config, updateOptions) : null;
+  const update = { canInstall: !!updateControl };
+  let pendingUpdateCheck;
+  let lastManualCheck = -Infinity;
+  let updateTimer;
+  function refreshUpdate(force = false) {
+    if (!updater || pendingUpdateCheck || (force && performance.now() - lastManualCheck < 10000)) return;
+    if (force) lastManualCheck = performance.now();
+    update.pending = true;
+    pendingUpdateCheck = updater.check({ force }).then((report) => {
+      update.report = report;
+      update.unavailable = false;
+    }, () => {
+      update.report = null;
+      update.unavailable = true;
+    }).finally(() => {
+      update.pending = false;
+      pendingUpdateCheck = undefined;
+    });
+  }
+
   const startedAt = Date.now();
   const translated = new Set();
   const stats = {
@@ -1345,6 +1527,8 @@ export function createTunnelServer(config) {
       ...relayEnv(config),
       XRAY_BIN: config.xrayBin,
       XRAY_SOCKS_PORT: config.xraySocksPort || "",
+      AETHER_BIN: config.aetherBin,
+      AETHER_SOCKS_PORT: config.aetherSocksPort || "",
       TUNNEL_PROFILE: config.profile,
       UPSTREAM_FAMILY: config.upstreamFamily,
       UPSTREAM_IP: config.upstreamIp,
@@ -1361,11 +1545,16 @@ export function createTunnelServer(config) {
       throw new Error("Invalid tuning settings.");
     }
     const prof = TUNNEL_PROFILES[profile];
+    const route = loadOutboundConfig(values, { upstreamIp, upstreamFamily });
+    if (config.aetherSocksPort && (AETHER_FIELDS.some((key) => Object.hasOwn(updates, key)) ||
+        (upstreamFamily !== config.upstreamFamily && activeOutboundMode(route) === "aether"))) {
+      throw new Error("Change managed Aether settings with the CLI.");
+    }
     const tcpBufferKb = tcpBufferOverrideKb || prof.tcpBufferKb;
     const maxWsConns = config.hasMaxWsOverride ? config.maxWsConns : prof.maxWsConns;
     return {
       ...config, profile, upstreamFamily, upstreamIp, tcpBufferKb, tcpBufferOverrideKb, tcpBufferBytes: tcpBufferKb * 1024,
-      ...loadOutboundConfig(values, { upstreamIp, upstreamFamily }),
+      ...route,
       ...loadRelayConfig(values, config.upstreamIsHttps, upstreamFamily),
       ...(forceProfile || profile !== config.profile ? {
         wsIdleTimeoutMs: prof.wsIdleTimeoutMs, wsKeepAliveMs: prof.wsKeepAliveMs,
@@ -1418,8 +1607,10 @@ export function createTunnelServer(config) {
     if (dpiRun?.route === route) return dpiRun.promise;
     const promise = runAutoDpiTest({ ...config }).then((report) => {
       if (outbound !== route || !report.recommendation) return report;
-      const ticket = crypto.randomBytes(16).toString("base64url");
-      latestDpi = { ticket, winner: report.recommendation.id, expiresAt: Date.now() + 5 * 60000 };
+      const winner = report.recommendation.id;
+      const expiresAt = Date.now() + 5 * 60000;
+      const ticket = panelRuntime.sign("tg-panel-dpi-v1", `${winner}.${expiresAt}.${crypto.randomBytes(16).toString("base64url")}`);
+      latestDpi = { ticket, winner, expiresAt };
       return { ...report, ticket };
     }).finally(() => { if (dpiRun?.promise === promise) dpiRun = null; });
     dpiRun = { route, promise };
@@ -1436,7 +1627,7 @@ export function createTunnelServer(config) {
     return null;
   }
 
-  function panelHeaders(allowForm) {
+  function panelHeaders(nonce, walletScript) {
     return {
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
@@ -1444,7 +1635,7 @@ export function createTunnelServer(config) {
       "Referrer-Policy": "no-referrer",
       "X-Content-Type-Options": "nosniff",
       "X-Frame-Options": "DENY",
-      "Content-Security-Policy": `default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action ${allowForm ? "'self'" : "'none'"}; frame-ancestors 'none'`
+      "Content-Security-Policy": `default-src 'none'; script-src ${walletScript ? `'nonce-${nonce}'` : "'none'"}; script-src-attr 'none'; style-src 'nonce-${nonce}'; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`
     };
   }
 
@@ -1457,6 +1648,18 @@ export function createTunnelServer(config) {
   }
 
   async function handlePanelRequest(req, res, parsed, route, method) {
+    if (route === "panel" && parsed.search === PANEL_FONT_QUERY && (method === "GET" || method === "HEAD")) {
+      panelFont ??= await fs.promises.readFile(new URL("./vazirmatn.woff2", import.meta.url));
+      res.writeHead(200, {
+        "Content-Type": "font/woff2",
+        "Content-Length": panelFont.length,
+        "Cache-Control": "private, max-age=86400",
+        "Cross-Origin-Resource-Policy": "same-origin",
+        "Referrer-Policy": "no-referrer",
+        "X-Content-Type-Options": "nosniff"
+      });
+      return res.end(method === "HEAD" ? undefined : panelFont);
+    }
     const lang = parsed.searchParams.get("lang") === "fa" ? "fa" : "en";
     const requestedSection = parsed.searchParams.get("section");
     const section = Object.hasOwn(PANEL_PAGES, requestedSection) ? requestedSection : "overview";
@@ -1465,6 +1668,7 @@ export function createTunnelServer(config) {
     const presetDraft = parsed.searchParams.get("preset");
     const preset = section === "dns" && Object.hasOwn(DOH_PRESETS, presetDraft) ? presetDraft : undefined;
     const scannerRequested = route === "panel" && parsed.searchParams.get("scanner") === "1";
+    const updateRequested = !scannerRequested && route === "panel" && parsed.searchParams.get("update") === "1";
     const scannerTab = parsed.searchParams.get("tab") === "clean" ? "clean" : "dns";
     const poll = parsed.searchParams.get("poll") !== "0";
     const sort = parsed.searchParams.get("sort") === "slow" ? "slow" : "fast";
@@ -1481,7 +1685,7 @@ export function createTunnelServer(config) {
       res.end();
     };
 
-    if (method === "POST" && (scannerRequested || route === "save" || parsed.searchParams.get("save") === "1")) {
+    if (method === "POST" && (scannerRequested || updateRequested || route === "save" || parsed.searchParams.get("save") === "1")) {
       const sfs = String(req.headers["sec-fetch-site"] || "").toLowerCase();
       if (sfs === "cross-site") {
         res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
@@ -1502,11 +1706,23 @@ export function createTunnelServer(config) {
         }
         const form = new URLSearchParams(Buffer.concat(chunks).toString("utf8"));
         const formLang = form.get("lang") === "fa" ? "fa" : "en";
-        if (!verifyPanelCsrf(config, form.get("_csrf"))) {
+        if (!verifyPanelCsrf(panelRuntime, form.get("_csrf"))) {
           redirect("csrf", formLang);
           return;
         }
         try {
+          if (updateRequested) {
+            const action = form.get("update_action");
+            if (action === "check" && updater) {
+              refreshUpdate(true);
+              return redirect("", formLang);
+            }
+            const version = form.get("release_version");
+            if (action === "install" && update.report?.updateAvailable && version === update.report.latestVersion && updateControl?.requestInstall(version)) {
+              return redirect("", formLang);
+            }
+            return redirect("invalid", formLang);
+          }
           if (scannerRequested) {
             const action = form.get("scan_action");
             if (action === "start") {
@@ -1535,10 +1751,11 @@ export function createTunnelServer(config) {
             if (!tuning) return redirect(kind === "pool-selected" || kind === "dns-selected" ? "selection" : "invalid", formLang);
             const formCfg = prepareSettings(tuning);
             const back = `?${scannerParams({ tab: scannerTab, poll, sort, lang: formLang })}#${scannerTab === "clean" ? "scan-ips-title" : "scan-resolvers-title"}`;
+            const nonce = crypto.randomBytes(18).toString("base64url");
             const html = renderPanelHtml(config, stats, startedAt, formLang, "", null, null, {
-              section: scannerTab, formCfg, ...(kind === "pin" ? { scanBack: back } : { review: { tuning, back } })
+              runtime: panelRuntime, nonce, section: scannerTab, formCfg, ...(kind === "pin" ? { scanBack: back } : { review: { tuning, back } })
             });
-            res.writeHead(200, panelHeaders(true));
+            res.writeHead(200, panelHeaders(nonce, kind !== "pin" && panelRuntime.footer.wallets.length > 0));
             return res.end(html);
           }
           let updates = {};
@@ -1578,7 +1795,7 @@ export function createTunnelServer(config) {
               const next = prepareSettings(updates);
               if (activeOutboundMode(next) === "reality") {
                 const generation = outbound;
-                if (!await testRealityConnection(next) || generation !== outbound || res.destroyed) throw new Error("Reality probe failed.");
+                 if (!await testOutboundConnection(next, "reality") || generation !== outbound || res.destroyed) throw new Error("Reality probe failed.");
               }
             }
           }
@@ -1602,7 +1819,8 @@ export function createTunnelServer(config) {
 
     if (route === "panel" && (method === "GET" || method === "HEAD")) {
       const live = method === "GET";
-      const headers = panelHeaders(true);
+      const nonce = crypto.randomBytes(18).toString("base64url");
+      const headers = panelHeaders(nonce, !scannerRequested && panelRuntime.footer.wallets.length > 0);
       if (scannerRequested) {
         const run = scans.get(scannerTab);
         if (live && poll && run?.job.state === "running") {
@@ -1614,7 +1832,7 @@ export function createTunnelServer(config) {
           tabStates: Object.fromEntries([...scans].map(([tab, { job }]) => [tab, job.state])),
           busyTab: activeScanTab(), cloudflareAllowed: canScanCloudflare(config)
         };
-        const html = live ? renderPanelHtml(config, stats, startedAt, lang, "", null, null, { scanner }) : undefined;
+        const html = live ? renderPanelHtml(config, stats, startedAt, lang, "", null, null, { runtime: panelRuntime, nonce, scanner }) : undefined;
         res.writeHead(200, headers);
         return res.end(html);
       }
@@ -1622,7 +1840,9 @@ export function createTunnelServer(config) {
         live && section === "overview" && parsed.searchParams.get("doctor") === "1" ? runDoctor({ ...config }, { skipExternalTrace: !config.upstreamIsHttps }) : null,
         live && section === "overview" && parsed.searchParams.get("autodpi") === "1" ? benchmarkPanel() : null
       ]);
-      const html = live ? renderPanelHtml(config, stats, startedAt, lang, parsed.searchParams.get("saved") || "", doctorResult, dpiResult, { section, fragment, preset }) : undefined;
+      const html = live ? renderPanelHtml(config, stats, startedAt, lang, parsed.searchParams.get("saved") || "", doctorResult, dpiResult, {
+        runtime: panelRuntime, nonce, update: updater && { ...update, install: updateControl?.status() }, section, fragment, preset
+      }) : undefined;
       res.writeHead(200, headers);
       res.end(html);
       return;
@@ -1873,7 +2093,7 @@ export function createTunnelServer(config) {
     const pathname = parsed.pathname;
     const method = (req.method || "GET").toUpperCase();
 
-    // Optional secret-path Glassmorphism Web Panel (/<PANEL_KEY>) — zero fingerprint for anyone else!
+    // Only the authenticated path can render or operate the private panel.
     const panelRoute = matchPanelRoute(pathname);
     if (panelRoute) {
       handlePanelRequest(req, res, parsed, panelRoute, method).catch(() => {
@@ -1900,7 +2120,7 @@ export function createTunnelServer(config) {
           domains: config.publicDomains,
           profile: config.profile,
           upstreamFamily: config.upstreamFamily,
-          dnsMode: config.upstreamIp ? "pinned" : config.upstreamDnsMode,
+          dnsMode: config.upstreamIp ? "pinned" : mode === "aether" ? "aether-socks5h" : config.upstreamDnsMode,
           tlsFragmentMode,
           relayTransport: config.relayTransport,
           activeTransports: stats.activeTransports,
@@ -1911,6 +2131,7 @@ export function createTunnelServer(config) {
           outboundMode: mode,
           proxyActive: mode === "proxy",
           realityDriver: mode === "reality" ? (config.xraySocksPort ? "managed" : config.xrayBin ? "child" : "unconfigured") : "off",
+          aetherDriver: mode === "aether" ? (config.aetherSocksPort ? "managed" : "child") : "off",
           maxTranslatedWs: config.maxTranslatedWs,
           tcpBufferKb: config.tcpBufferKb,
           uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
@@ -2201,6 +2422,13 @@ export function createTunnelServer(config) {
   server.keepAliveTimeout = 65000;
   server.headersTimeout = 70000;
   server.on("upgrade", (req, socket, head) => { void handleUpgrade(req, socket, head).catch(() => socket.destroy()); });
+  if (updater) {
+    server.once("listening", () => {
+      refreshUpdate();
+      updateTimer = setInterval(refreshUpdate, UPDATE_INTERVAL_MS).unref();
+    });
+    server.once("close", () => clearInterval(updateTimer));
+  }
 
   const shutdown = () => new Promise((resolve) => {
     const jobs = [...scans.values()].map(({ job }) => job);
@@ -2239,21 +2467,66 @@ export async function runCli(defaultEnvFile = fileURLToPath(new URL(".env", impo
     }
   }
 
-  const envFile = process.env.ENV_FILE || defaultEnvFile;
+  const systemUpdate = process.argv.includes("--apply-system-update");
+  if (systemUpdate && (process.platform !== "linux" || process.getuid?.() !== 0 || process.geteuid?.() !== 0 ||
+      fileURLToPath(import.meta.url) !== "/opt/tunnelgosha/server.mjs")) {
+    process.stderr.write("[tunnelgosha] System updates require the installed Linux CLI.\n");
+    process.exitCode = 1;
+    return;
+  }
+  const envFile = systemUpdate ? "/etc/tunnelgosha/.env" : process.env.ENV_FILE || defaultEnvFile;
   let mergedEnv;
   try {
-    mergedEnv = { ...parseDotEnv(envFile), ...process.env, ENV_FILE: envFile };
+    mergedEnv = { ...(systemUpdate ? readSystemUpdateEnv(envFile) : { ...parseDotEnv(envFile), ...process.env }), ENV_FILE: envFile };
     if (process.argv.includes("--local-mitm")) mergedEnv.MITM_MODE = "local";
   } catch {
     process.stderr.write("[tunnelgosha] Cannot read the configured environment file.\n");
     process.exit(1);
   }
+  if (process.argv.includes("--check-update") && !systemUpdate) {
+    try {
+      const route = updateCheckRoute(mergedEnv);
+      const cfg = route === "outbound" ? loadConfig(mergedEnv) : undefined;
+      const { updateAvailable, latestVersion } = await configuredUpdater(cfg).check();
+      process.stdout.write(updateAvailable ? `[tunnelgosha] Update available: v${VERSION} -> v${latestVersion}.\n` : `[tunnelgosha] v${VERSION} is up to date.\n`);
+    } catch {
+      process.stderr.write("[tunnelgosha] Could not check GitHub Releases. The relay is unaffected.\n");
+      process.exitCode = 1;
+    }
+    return;
+  }
   let config;
   try {
     config = loadConfig(mergedEnv);
   } catch (err) {
-    process.stderr.write(`[tunnelgosha] Configuration error: ${err.message}\n`);
+    process.stderr.write(systemUpdate ? "[tunnelgosha] Cannot validate the installed configuration.\n" : `[tunnelgosha] Configuration error: ${err.message}\n`);
     process.exit(1);
+  }
+
+  if (systemUpdate || process.argv.includes("--supervise-updates")) {
+    const loopbackHttp = config.mitmMode === "vps" && !config.tlsCert && ["127.0.0.1", "::1"].includes(config.listenHost);
+    if (!loopbackHttp || (systemUpdate && (config.listenHost !== "127.0.0.1" || config.listenPort !== 8080))) {
+      process.stderr.write("[tunnelgosha] Update activation requires the supported loopback HTTP listener configuration.\n");
+      process.exitCode = 1;
+      return;
+    }
+    try {
+      const entryFile = fileURLToPath(import.meta.url);
+      const options = { currentVersion: VERSION, relayKey: config.relayKey };
+      const result = systemUpdate ? await applySystemUpdate(options) : await serveUpdateSupervisor({ ...options, entryFile,
+        appDir: path.dirname(entryFile), envFile: path.resolve(config.envFile), listenHost: config.listenHost, listenPort: config.listenPort });
+      if (result.ok && result.state === "installed") process.stdout.write(`[tunnelgosha] Installed v${result.version}; relay health verified.\n`);
+      else if (result.ok && result.state === "no-update") process.stdout.write("[tunnelgosha] No newer release is available.\n");
+      else if (!result.ok) {
+        process.stderr.write(result.state === "rolled-back" ? "[tunnelgosha] Update failed; the previous release was restored and verified.\n" :
+          `[tunnelgosha] ${systemUpdate ? "Update" : "Update supervisor"} failed${result.code ? ` (${result.code})` : ""}.\n`);
+        process.exitCode = 1;
+      }
+    } catch {
+      process.stderr.write("[tunnelgosha] Unable to run update activation in this installation.\n");
+      process.exitCode = 1;
+    }
+    return;
   }
 
   const caInit = process.argv.includes("--ca-init");
@@ -2283,37 +2556,52 @@ export async function runCli(defaultEnvFile = fileURLToPath(new URL(".env", impo
     process.exit(0);
   }
 
-  if (process.argv.includes("--reality-run")) {
-    if (activeOutboundMode(config) !== "reality") process.exit(0);
-    if (!config.xraySocksPort) {
-      process.stderr.write("[tunnelgosha] Managed Reality requires XRAY_SOCKS_PORT.\n");
+  if (process.argv.includes("--reality-run") || process.argv.includes("--aether-run")) {
+    const aether = process.argv.includes("--aether-run");
+    const binary = aether ? "Aether" : "Xray";
+    if (aether ? !config.aether || !config.aetherBin : !config.upstreamReality || !config.xrayBin) {
+      process.stderr.write(`[tunnelgosha] Managed ${binary} requires a configured route and verified executable.\n`);
       process.exit(1);
     }
-    try {
-      const runner = await launchReality(config, true);
-      let stopping = false;
-      const stop = () => { stopping = true; runner.stop(); };
-      process.once("SIGTERM", stop);
-      process.once("SIGINT", stop);
-      await runner.exited;
-      process.exit(stopping ? 0 : 1);
-    } catch {
-      process.stderr.write("[tunnelgosha] Xray did not start. Check its verified executable, endpoint resolution and loopback port.\n");
+    if (aether ? !config.aetherSocksPort : !config.xraySocksPort) {
+      process.stderr.write(`[tunnelgosha] Managed ${binary} requires ${aether ? "AETHER" : "XRAY"}_SOCKS_PORT.\n`);
       process.exit(1);
+    }
+    const stopping = new AbortController();
+    let runner;
+    const stop = () => { stopping.abort(); runner?.stop(); };
+    process.once("SIGTERM", stop);
+    process.once("SIGINT", stop);
+    try {
+      runner = aether ? await launchAether(config, true, { signal: stopping.signal }) : await launchReality(config, true);
+      if (stopping.signal.aborted) runner.stop();
+      else if (aether && process.platform === "linux" && process.env.NOTIFY_SOCKET) {
+        execFileSync("/usr/bin/systemd-notify", ["--ready"], { timeout: 5000, stdio: "ignore", env: { NOTIFY_SOCKET: process.env.NOTIFY_SOCKET } });
+      }
+      await runner.exited;
+      process.exit(stopping.signal.aborted ? 0 : 1);
+    } catch {
+      runner?.stop();
+      if (runner) await runner.exited;
+      if (!stopping.signal.aborted) process.stderr.write(`[tunnelgosha] ${binary} did not start. Check its verified executable, endpoint and loopback port.\n`);
+      process.exit(stopping.signal.aborted ? 0 : 1);
     }
   }
 
-  if (process.argv.includes("--reality-test")) {
-    const ok = await testRealityConnection(config);
-    process.stdout.write(ok ? "Verified HTTPS over the Reality SOCKS route.\n" : "Reality test failed. Check the Xray executable, loopback listener, and outbound connectivity.\n");
+  if (process.argv.includes("--reality-test") || process.argv.includes("--aether-test")) {
+    const aether = process.argv.includes("--aether-test");
+    const mode = aether ? "Aether" : "Reality";
+    const ok = await testOutboundConnection(config, mode.toLowerCase());
+    process.stdout.write(ok ? `Verified HTTPS over the ${mode} SOCKS route.\n` : `${mode} test failed. Check the verified executable, loopback listener, and outbound connectivity.\n`);
     process.exit(ok ? 0 : 1);
   }
 
-  if (process.argv.includes("--reality-status")) {
+  if (process.argv.includes("--reality-status") || process.argv.includes("--aether-status")) {
+    const aether = process.argv.includes("--aether-status");
     let executable = false;
-    try { fs.accessSync(config.xrayBin, fs.constants.X_OK); executable = true; } catch {}
-    process.stdout.write(`Reality: ${config.upstreamReality ? "configured" : "not configured"}; outbound: ${activeOutboundMode(config)}; ` +
-      `Xray: ${executable ? "executable" : "unavailable"}; driver: ${config.xraySocksPort ? "managed loopback" : "app child"}.\n`);
+    try { fs.accessSync(aether ? config.aetherBin : config.xrayBin, fs.constants.X_OK); executable = true; } catch {}
+    process.stdout.write(`${aether ? "Aether Core" : "Reality"}: ${(aether ? config.aether : config.upstreamReality) ? "configured" : "not configured"}; outbound: ${activeOutboundMode(config)}; ` +
+      `${aether ? "Aether" : "Xray"}: ${executable ? "executable" : "unavailable"}; driver: ${(aether ? config.aetherSocksPort : config.xraySocksPort) ? "managed loopback" : "app child"}.\n`);
     process.exit(0);
   }
 
@@ -2344,7 +2632,7 @@ export async function runCli(defaultEnvFile = fileURLToPath(new URL(".env", impo
   } else if (process.argv.includes("--doctor")) {
     runDoctor(config).then((report) => {
       process.stdout.write(`\n=== TunnelGosha v${VERSION} 5-Stage Doctor (${report.domain}) ===\n`);
-      process.stdout.write(`Configured backhaul: ${report.relayTransport}. TLS fragmentation: ${report.tlsMode}; certificate verification remains enabled.\n`);
+      process.stdout.write(`Configured backhaul: ${report.relayTransport}. Active outbound: ${report.outboundMode}. TLS fragmentation: ${report.tlsMode}; certificate verification remains enabled.\n`);
       for (const c of report.checks) {
         const icon = c.ok ? "[OK]  " : "[FAIL]";
         process.stdout.write(`${icon} ${c.labelEn}\n       ${c.detailEn}\n`);
@@ -2367,10 +2655,16 @@ export async function runCli(defaultEnvFile = fileURLToPath(new URL(".env", impo
     process.exit(0);
   } else {
     let instance;
+    const updateControl = createUpdateChild({ onDisconnect: () => onSignal("supervisor disconnect") });
+    if (process.argv.includes("--update-child") && !updateControl) {
+      process.stderr.write("[tunnelgosha] Update supervisor IPC is unavailable.\n");
+      process.exitCode = 1;
+      return;
+    }
     try {
-      instance = createTunnelServer(config);
+      instance = createTunnelServer(config, { updateControl });
     } catch (error) {
-      process.stderr.write(`[tunnelgosha] ${error.code?.startsWith("ERR_TG_LOCAL_CA_") ? error.message : "Cannot initialize listener TLS."}\n`);
+      process.stderr.write(`[tunnelgosha] ${error.code?.startsWith("ERR_TG_LOCAL_CA_") || error.code === "ERR_TG_BUILD_SEAL" ? error.message : "Cannot initialize the listener."}\n`);
       process.exit(1);
     }
     const { server, shutdown, log } = instance;
@@ -2381,6 +2675,7 @@ export async function runCli(defaultEnvFile = fileURLToPath(new URL(".env", impo
 
     server.listen(config.listenPort, config.listenHost, () => {
       const addr = server.address();
+      updateControl?.notifyListening(addr);
       const proto = config.tlsCert || config.mitmMode === "local" ? "https" : "http";
       log(`v${VERSION} ${proto.toUpperCase()} listener ready on port ${addr.port} (mode=${config.mitmMode}, profile=${config.profile}, relay=${config.relayTransport})`);
       if (config.panelKey) {
@@ -2392,13 +2687,13 @@ export async function runCli(defaultEnvFile = fileURLToPath(new URL(".env", impo
     });
 
     let stopping = false;
-    const onSignal = async (sig) => {
+    async function onSignal(sig) {
       if (stopping) return;
       stopping = true;
       log(`received ${sig}, shutting down gracefully...`);
       await shutdown();
       process.exit(0);
-    };
+    }
     process.on("SIGINT", () => onSignal("SIGINT"));
     process.on("SIGTERM", () => onSignal("SIGTERM"));
   }

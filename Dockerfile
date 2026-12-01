@@ -1,7 +1,7 @@
 FROM node:22-alpine
 
 WORKDIR /app
-COPY package.json src/*.mjs ./
+COPY package.json src/*.mjs src/vazirmatn.* ./
 
 ENV NODE_ENV=production
 ENV LISTEN_HOST=0.0.0.0

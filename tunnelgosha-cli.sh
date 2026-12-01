@@ -9,16 +9,55 @@ APP_DIR="/opt/tunnelgosha"
 SERVER_JS="${APP_DIR}/server.mjs"
 INSTALL_SH="${APP_DIR}/install.sh"
 NODE_BIN="$(command -v node || echo /usr/bin/node)"
+SYSTEM_PATH="/usr/local/bin:/usr/bin:/bin"
+ADMIN_LOCK="/run/tunnelgosha-admin.lock"
+ADMIN_LOCK_FD=""
 BYEDPI_SERVICE="tunnelgosha-byedpi.service"
 BYEDPI_UNIT="/etc/systemd/system/${BYEDPI_SERVICE}"
 XRAY_SERVICE="tunnelgosha-xray.service"
 XRAY_UNIT="/etc/systemd/system/${XRAY_SERVICE}"
+AETHER_SERVICE="tunnelgosha-aether.service"
+UPDATE_SERVICE="tunnelgosha-update.service"
+UPDATE_TIMER="tunnelgosha-update.timer"
 
 require_root() {
   if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
     echo "Please run with sudo: sudo tunnelgosha $*"
     exit 1
   fi
+}
+
+system_node() {
+  local candidate
+  for candidate in /usr/bin/node /usr/local/bin/node; do
+    if [[ -x "${candidate}" ]] && /usr/bin/env -i "${candidate}" -e '
+      const [major, minor] = process.versions.node.split(".").map(Number);
+      process.exitCode = major > 18 || (major === 18 && minor >= 18) ? 0 : 1;
+    ' >/dev/null 2>&1; then
+      printf '%s\n' "${candidate}"
+      return 0
+    fi
+  done
+  echo "[!] TunnelGosha needs Node.js 18.18+ in /usr/bin or /usr/local/bin." >&2
+  return 1
+}
+
+with_admin_lock() (
+  local mask
+  mask="$(umask)"
+  umask 077
+  exec {ADMIN_LOCK_FD}<>"${ADMIN_LOCK}" || return
+  umask "${mask}"
+  if ! /usr/bin/flock -n "${ADMIN_LOCK_FD}"; then
+    echo "[!] Another TunnelGosha maintenance operation is running." >&2
+    return 1
+  fi
+  "$@"
+)
+
+installed_private_env() {
+  [[ "${ENV_PATH}" == "${DEFAULT_ENV_PATH}" && -f "${ENV_PATH}" && ! -L "${ENV_PATH}" &&
+    "$(stat -c '%a:%U' -- "${ENV_PATH}" 2>/dev/null)" == 600:tunnelgosha ]]
 }
 
 read_env() {
@@ -29,32 +68,48 @@ read_env() {
 }
 
 write_settings() {
-  local expected_proxy=""
+  local expected_proxy="" guard=0
+  local -a runner=("${NODE_BIN}")
   if [[ "$1" == "--if-proxy" ]]; then
     expected_proxy="$2"
     shift 2
+  elif [[ "$1" == "--if-current" ]]; then
+    guard=1
+    runner=(run_relay_node)
+    shift
   fi
   # Pipe settings so credentials do not appear in process arguments or the environment.
-  builtin printf '%s\0' "$@" | "${NODE_BIN}" --input-type=module -e '
+  builtin printf '%s\0' "$@" | "${runner[@]}" --input-type=module -e '
     import { readFileSync } from "node:fs";
     import { loadConfig, parseDotEnv, updateDotEnvFile } from "/opt/tunnelgosha/server.mjs";
-    const [file, expectedProxy] = process.argv.slice(1);
+    const [file, expectedProxy, guard] = process.argv.slice(1);
     const fields = readFileSync(0, "utf8").split("\0");
-    const updates = {};
-    for (let i = 0; i + 1 < fields.length; i += 2) updates[fields[i]] = fields[i + 1];
     try {
       const current = parseDotEnv(file);
+      const updates = {};
+      const stride = guard === "1" ? 3 : 2;
+      for (let i = 0; i + stride <= fields.length - 1; i += stride) {
+        if (stride === 3 && (current[fields[i]] ?? "") !== fields[i + 2]) {
+          console.error("[!] Settings changed during maintenance. Refusing to overwrite newer values.");
+          process.exit(2);
+        }
+        updates[fields[i]] = fields[i + 1];
+      }
       if (expectedProxy && current.UPSTREAM_PROXY !== expectedProxy) process.exit(2);
       if (expectedProxy && updates.UPSTREAM_PROXY === "" && current.OUTBOUND_MODE?.trim().toLowerCase() === "proxy") {
         updates.OUTBOUND_MODE = "direct";
       }
-      loadConfig({ ...current, ...updates, ENV_FILE: file });
+      const cfg = loadConfig({ ...current, ...updates, ENV_FILE: file });
+      if (guard === "1" && cfg.upstreamReality && cfg.xraySocksPort && cfg.aetherBin && cfg.xraySocksPort === cfg.aetherSocksPort) {
+        console.error("[!] Aether and Reality must use distinct managed SOCKS ports.");
+        process.exit(1);
+      }
       updateDotEnvFile(file, updates);
     } catch {
       console.error("[!] Invalid or unwritable configuration. No settings were saved.");
       process.exitCode = 1;
     }
-  ' "${ENV_PATH}" "${expected_proxy}"
+  ' "${ENV_PATH}" "${expected_proxy}" "${guard}"
 }
 
 apply_settings() {
@@ -248,7 +303,6 @@ change_proxy() {
     printf '\n' >&2
     write_settings OUTBOUND_MODE proxy UPSTREAM_PROXY "${scheme}://${authority}" || return
   fi
-  disable_managed_reality || return
   systemctl restart tunnelgosha || return
   echo "[ok] Configuration saved and TunnelGosha restarted."
 }
@@ -261,7 +315,12 @@ disable_managed_reality() {
 }
 
 read_settings() {
-  "${NODE_BIN}" --input-type=module -e '
+  local -a runner=("${NODE_BIN}")
+  if [[ "$1" == "--as-relay" ]]; then
+    runner=(run_relay_node)
+    shift
+  fi
+  "${runner[@]}" --input-type=module -e '
     import { parseDotEnv } from "/opt/tunnelgosha/server.mjs";
     const [file, ...keys] = process.argv.slice(1);
     const settings = parseDotEnv(file);
@@ -269,13 +328,18 @@ read_settings() {
   ' "${ENV_PATH}" "$@" 2>/dev/null
 }
 
-run_as_relay() (
+run_relay_node() (
+  local runuser=/usr/sbin/runuser
+  if [[ ! -x "${runuser}" ]]; then runuser=/sbin/runuser; fi
   cd "${APP_DIR}" || exit
   ulimit -c 0 || exit
   umask 077
-  exec -c runuser -u tunnelgosha -- /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin ENV_FILE="${ENV_PATH}" \
-    /usr/bin/setpriv --no-new-privs "${NODE_BIN}" "${SERVER_JS}" "$@"
-) </dev/null
+  if [[ -n "${ADMIN_LOCK_FD}" ]]; then exec {ADMIN_LOCK_FD}>&-; fi
+  exec -c "${runuser}" -u tunnelgosha -- /usr/bin/env -i PATH="${SYSTEM_PATH}" ENV_FILE="${ENV_PATH}" \
+    /usr/bin/setpriv --no-new-privs "${NODE_BIN}" "$@"
+)
+
+run_as_relay() { run_relay_node "${SERVER_JS}" "$@" </dev/null; }
 
 run_reality() { run_as_relay "$@" 2>/dev/null; }
 
@@ -284,6 +348,180 @@ diagnose() {
     run_as_relay "$@"
   else
     ENV_FILE="${ENV_PATH}" "${NODE_BIN}" "${SERVER_JS}" "$@"
+  fi
+}
+
+managed_support_unit() {
+  local file="/etc/systemd/system/$1" first
+  [[ -f "${file}" && ! -L "${file}" ]] && IFS= read -r first < "${file}" &&
+    [[ "${first}" == '# TunnelGosha-managed unit' ]]
+}
+
+write_support_unit() {
+  local unit="$1" file="/etc/systemd/system/$1" tmp
+  if ! managed_support_unit "${unit}" &&
+     { [[ -e "${file}" || -L "${file}" ]] || systemctl cat "${unit}" >/dev/null 2>&1; }; then
+    echo "[!] Refusing to replace unmanaged ${unit}." >&2
+    return 1
+  fi
+  tmp="$(mktemp /etc/systemd/system/.tunnelgosha-unit.XXXXXX)" || return
+  if ! cat > "${tmp}" || ! chmod 644 "${tmp}"; then
+    rm -f -- "${tmp}"
+    return 1
+  fi
+  if cmp -s "${tmp}" "${file}"; then
+    rm -f -- "${tmp}" || return
+  elif mv -fT -- "${tmp}" "${file}"; then
+    support_changed=1
+  else
+    rm -f -- "${tmp}"
+    return 1
+  fi
+}
+
+install_support() {
+  local target="${1:-all}" node support_changed=0
+  node="$(system_node)" || return
+  if [[ "${target}" == aether || "${target}" == all ]]; then
+    write_support_unit "${AETHER_SERVICE}" <<EOF || return
+# TunnelGosha-managed unit
+[Unit]
+Description=TunnelGosha managed Aether loopback proxy
+After=network-online.target
+Wants=network-online.target
+Before=tunnelgosha.service
+
+[Service]
+Type=notify
+NotifyAccess=all
+User=tunnelgosha
+Group=tunnelgosha
+WorkingDirectory=${APP_DIR}
+Environment=ENV_FILE=${DEFAULT_ENV_PATH}
+ExecStart=${node} ${SERVER_JS} --aether-run
+Restart=on-failure
+RestartSec=3s
+TimeoutStartSec=200s
+TimeoutStopSec=10s
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=true
+CapabilityBoundingSet=
+PrivateDevices=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+StandardOutput=null
+StandardError=null
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  fi
+  if [[ "${target}" == update || "${target}" == all ]]; then
+    write_support_unit "${UPDATE_SERVICE}" <<EOF || return
+# TunnelGosha-managed unit
+[Unit]
+Description=TunnelGosha verified release updater
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/
+ExecStart=/usr/bin/flock -n -E 75 -F ${ADMIN_LOCK} /usr/bin/env -i PATH=${SYSTEM_PATH} ENV_FILE=${DEFAULT_ENV_PATH} ${node} ${SERVER_JS} --apply-system-update
+TimeoutStartSec=6min
+TimeoutStopSec=75s
+KillMode=mixed
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=true
+PrivateDevices=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+EOF
+    write_support_unit "${UPDATE_TIMER}" <<EOF || return
+# TunnelGosha-managed unit
+[Unit]
+Description=Automatically update TunnelGosha to verified releases
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+Unit=${UPDATE_SERVICE}
+
+[Install]
+WantedBy=timers.target
+EOF
+  fi
+  if (( support_changed )); then
+    systemctl daemon-reload || return
+  fi
+}
+
+update() {
+  local action="${1:-}" NODE_BIN ENV_PATH="${DEFAULT_ENV_PATH}" status
+  if [[ $# -gt 1 || ( $# -eq 1 && ! "${action}" =~ ^--(check|auto-enable|auto-disable)$ ) ]]; then
+    echo "Usage: sudo tunnelgosha update [--check|--auto-enable|--auto-disable]" >&2
+    return 2
+  fi
+  require_root update "$@"
+  if [[ "${action}" == --auto-disable ]]; then
+    if managed_support_unit "${UPDATE_TIMER}"; then
+      systemctl disable --now "${UPDATE_TIMER}" || return
+    elif [[ -e "/etc/systemd/system/${UPDATE_TIMER}" || -L "/etc/systemd/system/${UPDATE_TIMER}" ]] ||
+         systemctl cat "${UPDATE_TIMER}" >/dev/null 2>&1; then
+      echo "[!] Refusing to disable unmanaged ${UPDATE_TIMER}." >&2
+      return 1
+    fi
+    echo "[ok] Automatic updates disabled. Any in-progress update will finish."
+    return 0
+  fi
+  if ! installed_private_env; then
+    echo "[!] Update requires the installed, private ${DEFAULT_ENV_PATH} (0600, owned by tunnelgosha)." >&2
+    return 1
+  fi
+  if [[ "${action}" == --check ]]; then
+    NODE_BIN="$(system_node)" || return
+    run_as_relay --check-update
+    return
+  fi
+  if [[ ! -x /usr/bin/python3 ]]; then
+    echo "[!] Updates require /usr/bin/python3 for atomic installation. Install the python3 package." >&2
+    return 1
+  fi
+  if [[ "${action}" == --auto-enable ]]; then
+    install_support update || return
+    systemctl enable --now "${UPDATE_TIMER}" || return
+    echo "[ok] Automatic updates enabled."
+    return 0
+  fi
+  NODE_BIN="$(system_node)" || return
+  if (
+    cd / || exit
+    ulimit -c 0 || exit
+    umask 077
+    exec -c /usr/bin/flock -n -E 75 -F "${ADMIN_LOCK}" /usr/bin/env -i \
+      PATH="${SYSTEM_PATH}" ENV_FILE="${DEFAULT_ENV_PATH}" "${NODE_BIN}" "${SERVER_JS}" --apply-system-update
+  ); then
+    return 0
+  else
+    status=$?
+    if [[ "${status}" -eq 75 ]]; then
+      echo "[!] Another TunnelGosha maintenance operation is running." >&2
+    fi
+    return "${status}"
   fi
 }
 
@@ -417,8 +655,7 @@ reality() {
     *) reality_usage; return 2 ;;
   esac
   require_root reality "${action}"
-  if [[ "${ENV_PATH}" != "${DEFAULT_ENV_PATH}" || ! -f "${ENV_PATH}" || -L "${ENV_PATH}" ||
-        "$(stat -c '%a:%U' -- "${ENV_PATH}" 2>/dev/null)" != 600:tunnelgosha ]]; then
+  if ! installed_private_env; then
     echo "[!] Reality management requires the installed, private ${DEFAULT_ENV_PATH} (0600, owned by tunnelgosha)." >&2
     return 1
   fi
@@ -455,6 +692,191 @@ reality() {
         echo "Managed Xray unit: ${active}, ${enabled} at boot."
       else
         echo "Managed Xray unit: not installed."
+      fi
+      ;;
+  esac
+}
+
+aether_usage() {
+  echo "Usage: sudo tunnelgosha aether set [--aether-bin=/absolute/path] [--socks-port=PORT]" >&2
+  echo "       [--protocol=MODE] [--scan=MODE] [--noize=PROFILE] [--fragment=true|false]" >&2
+  echo "       [--peer=IP:PORT] [--gool-peer=IP:PORT] [--family=4|6|auto]" >&2
+  echo "       sudo tunnelgosha aether test | remove | status" >&2
+  echo "Omitted options keep saved values. Use --socks-port= for app child mode." >&2
+}
+
+test_aether() {
+  local -a settings=()
+  mapfile -d '' -t settings < <(read_settings --as-relay AETHER_BIN AETHER_SOCKS_PORT)
+  if [[ "${#settings[@]}" -ne 2 ]]; then return 1; fi
+  if [[ -n "${settings[0]}" && -n "${settings[1]}" ]] &&
+     { ! managed_support_unit "${AETHER_SERVICE}" || ! systemctl is-active --quiet "${AETHER_SERVICE}"; }; then
+    return 1
+  fi
+  run_as_relay --aether-test
+}
+
+disable_managed_aether() {
+  if managed_support_unit "${AETHER_SERVICE}" && ! systemctl disable --now "${AETHER_SERVICE}" >/dev/null 2>&1; then
+    echo "[!] Could not stop and disable the managed Aether service." >&2
+    return 1
+  fi
+}
+
+change_aether() {
+  local action="$1"
+  shift
+  local -a keys=(OUTBOUND_MODE AETHER_BIN AETHER_SOCKS_PORT AETHER_PROTOCOL AETHER_SCAN AETHER_NOIZE
+    AETHER_FRAGMENT AETHER_PEER AETHER_GOOL_PEER UPSTREAM_FAMILY)
+  local -a before=() next=() changes=() undo=()
+  local arg value i was_active=0 was_enabled=0 aether_changed=0 relay_changed=0 failed=0 restored=1
+  mapfile -d '' -t before < <(read_settings --as-relay "${keys[@]}")
+  if [[ "${#before[@]}" -ne "${#keys[@]}" ]]; then
+    echo "[!] Could not read the current Aether settings." >&2
+    return 1
+  fi
+  next=("${before[@]}")
+  if [[ "${action}" == set ]]; then
+    next[0]=aether
+    for arg in "$@"; do
+      value="${arg#*=}"
+      if [[ "${value}" == *[[:cntrl:]]* || "${value}" == [[:space:]]* || "${value}" == *[[:space:]] ]]; then
+        aether_usage
+        return 2
+      fi
+      case "${arg}" in
+        --aether-bin=*) next[1]="${value}" ;;
+        --socks-port=*) next[2]="${value}" ;;
+        --protocol=*) next[3]="${value}" ;;
+        --scan=*) next[4]="${value}" ;;
+        --noize=*) next[5]="${value}" ;;
+        --fragment=*) next[6]="${value}" ;;
+        --peer=*) next[7]="${value}" ;;
+        --gool-peer=*) next[8]="${value}" ;;
+        --family=4|--family=6|--family=auto) next[9]="${value}" ;;
+        *) aether_usage; return 2 ;;
+      esac
+    done
+    if [[ "${next[1]}" != /* || "${next[1]}" == *[[:cntrl:]]* || ! -f "${next[1]}" || ! -x "${next[1]}" ]]; then
+      echo "[!] Set AETHER_BIN or use --aether-bin with an absolute path to an operator-verified Aether executable." >&2
+      return 1
+    fi
+    if [[ -n "${next[2]}" ]]; then
+      if [[ ! "${next[2]}" =~ ^[1-9][0-9]{3,4}$ ]] || (( next[2] < 1024 || next[2] > 65535 )); then
+        echo "[!] Use a managed SOCKS port from 1024 to 65535, or leave it empty for child mode." >&2
+        return 1
+      fi
+      install_support aether || return
+    fi
+  else
+    if [[ "${before[0],,}" =~ ^[[:space:]]*aether[[:space:]]*$ ]]; then
+      next[0]=auto
+    fi
+    for i in {1..8}; do next[i]=''; done
+  fi
+
+  if managed_support_unit "${AETHER_SERVICE}"; then
+    systemctl is-active --quiet "${AETHER_SERVICE}" && was_active=1
+    systemctl is-enabled --quiet "${AETHER_SERVICE}" && was_enabled=1
+  fi
+  for i in "${!keys[@]}"; do
+    if [[ "${next[i]}" != "${before[i]}" ]]; then
+      changes+=("${keys[i]}" "${next[i]}" "${before[i]}")
+      undo+=("${keys[i]}" "${before[i]}" "${next[i]}")
+    fi
+  done
+  if (( ${#changes[@]} )); then
+    write_settings --if-current "${changes[@]}" || return
+  fi
+
+  if [[ -n "${next[2]}" ]]; then
+    echo "[*] Starting the managed Aether service and waiting for its SOCKS listener..."
+    aether_changed=1
+    systemctl reset-failed "${AETHER_SERVICE}" >/dev/null 2>&1 || true
+    systemctl restart "${AETHER_SERVICE}" >/dev/null 2>&1 || failed=1
+  fi
+  if [[ "${action}" == set ]] && (( ! failed )); then
+    run_as_relay --aether-test >/dev/null 2>&1 || failed=1
+  fi
+  if (( ! failed )); then
+    if [[ -n "${next[2]}" ]]; then
+      systemctl is-active --quiet "${AETHER_SERVICE}" && systemctl enable "${AETHER_SERVICE}" >/dev/null 2>&1 || failed=1
+    elif (( was_active || was_enabled )); then
+      aether_changed=1
+      disable_managed_aether || failed=1
+    fi
+  fi
+  if (( ! failed )); then
+    relay_changed=1
+    if systemctl restart tunnelgosha >/dev/null 2>&1 && systemctl is-active --quiet tunnelgosha; then
+      if [[ "${action}" == set ]]; then
+        echo "[ok] Aether test passed. Configuration saved and TunnelGosha restarted."
+      else
+        echo "[ok] Aether removed and TunnelGosha restarted. The executable was left installed."
+      fi
+      return 0
+    fi
+  fi
+
+  echo "[!] Aether change failed." >&2
+  if (( ${#undo[@]} )) && ! write_settings --if-current "${undo[@]}"; then
+    echo "[!] Could not restore the previous Aether settings." >&2
+    if (( aether_changed )); then disable_managed_aether || true; fi
+    return 1
+  fi
+  if (( aether_changed )); then
+    if (( was_enabled )); then
+      systemctl is-enabled --quiet "${AETHER_SERVICE}" || systemctl enable "${AETHER_SERVICE}" >/dev/null 2>&1 || restored=0
+    elif systemctl is-enabled --quiet "${AETHER_SERVICE}"; then
+      systemctl disable "${AETHER_SERVICE}" >/dev/null 2>&1 || restored=0
+    fi
+    if (( was_active )); then
+      systemctl reset-failed "${AETHER_SERVICE}" >/dev/null 2>&1 || true
+      systemctl restart "${AETHER_SERVICE}" >/dev/null 2>&1 || restored=0
+    else
+      systemctl stop "${AETHER_SERVICE}" >/dev/null 2>&1 || restored=0
+    fi
+  fi
+  if (( relay_changed )); then
+    systemctl restart tunnelgosha >/dev/null 2>&1 || restored=0
+  fi
+  if (( restored )); then
+    echo "[!] Previous settings and service state restored." >&2
+  else
+    echo "[!] Previous settings restored, but service recovery failed. Check unit state." >&2
+  fi
+  return 1
+}
+
+aether() {
+  local action="${1:-}" active=inactive enabled=disabled NODE_BIN
+  case "${action}" in
+    set) ;;
+    test|remove|status) if [[ $# -ne 1 ]]; then aether_usage; return 2; fi ;;
+    *) aether_usage; return 2 ;;
+  esac
+  require_root aether "${action}"
+  if ! installed_private_env; then
+    echo "[!] Aether management requires the installed, private ${DEFAULT_ENV_PATH} (0600, owned by tunnelgosha)." >&2
+    return 1
+  fi
+  NODE_BIN="$(system_node)" || return
+  case "${action}" in
+    set|remove) with_admin_lock change_aether "$@" ;;
+    test)
+      if ! with_admin_lock test_aether; then
+        echo "[!] Aether test failed. For managed mode, verify the Aether unit is running." >&2
+        return 1
+      fi
+      ;;
+    status)
+      run_as_relay --aether-status || return
+      if managed_support_unit "${AETHER_SERVICE}"; then
+        systemctl is-active --quiet "${AETHER_SERVICE}" && active=active
+        systemctl is-enabled --quiet "${AETHER_SERVICE}" && enabled=enabled
+        echo "Managed Aether unit: ${active}, ${enabled} at boot."
+      else
+        echo "Managed Aether unit: not installed."
       fi
       ;;
   esac
@@ -582,7 +1004,6 @@ EOF
     done
   fi
   if [[ "${ready}" -eq 1 ]] && systemctl enable "${BYEDPI_SERVICE}" && write_settings OUTBOUND_MODE proxy UPSTREAM_PROXY "socks5h://127.0.0.1:${port}"; then
-    disable_managed_reality || return
     systemctl restart tunnelgosha || return
     echo "[ok] ByeDPI ${preset} on 127.0.0.1:${port} is TunnelGosha's outbound SOCKS5 proxy."
     return
@@ -649,11 +1070,57 @@ byedpi() {
   esac
 }
 
+aether_menu() {
+  local opt binary port protocol
+  local -a options=()
+  echo "1) Configure Aether  2) Test  3) Remove  4) Status  0) Back"
+  read -rp "Select [0-4]: " opt || return
+  case "${opt}" in
+    1)
+      read -rp "Verified Aether executable (absolute path; blank keeps saved): " binary || return
+      read -rp "Managed SOCKS port (blank keeps saved, '-' uses app child mode): " port || return
+      read -rp "Protocol (masque/masque-h2/wg/gool/gool-classic/mim; blank keeps saved): " protocol || return
+      if [[ -n "${binary}" ]]; then options+=("--aether-bin=${binary}"); fi
+      if [[ "${port}" == '-' ]]; then
+        options+=(--socks-port=)
+      elif [[ -n "${port}" ]]; then
+        options+=("--socks-port=${port}")
+      fi
+      if [[ -n "${protocol}" ]]; then options+=("--protocol=${protocol}"); fi
+      aether set "${options[@]}"
+      ;;
+    2) aether test ;;
+    3) aether remove ;;
+    4) aether status ;;
+    0) return 0 ;;
+    *) echo "Invalid option."; return 1 ;;
+  esac
+}
+
+update_menu() {
+  local opt confirm timer_state=disabled
+  if systemctl is-enabled --quiet "${UPDATE_TIMER}" 2>/dev/null; then timer_state=enabled; fi
+  echo "Automatic updates: ${timer_state}"
+  echo "1) Check for updates  2) Install latest verified release  3) Enable automatic updates  4) Disable automatic updates  0) Back"
+  read -rp "Select [0-4]: " opt || return
+  case "${opt}" in
+    1) update --check ;;
+    2)
+      read -rp "Install the latest verified release and restart TunnelGosha? [y/N]: " confirm || return
+      if [[ "${confirm}" == [Yy] ]]; then update; fi
+      ;;
+    3) update --auto-enable ;;
+    4) update --auto-disable ;;
+    0) return 0 ;;
+    *) echo "Invalid option."; return 1 ;;
+  esac
+}
+
 dpi_menu() {
   local opt preset port
   echo "1) DNS / IP pool  2) TLS fragmentation  3) Outbound proxy"
-  echo "4) Auto-DPI report  5) Auto-DPI test and apply  6) Configure ByeDPI  7) Remove ByeDPI  0) Back"
-  read -rp "Select [0-7]: " opt || return
+  echo "4) Auto-DPI report  5) Auto-DPI test and apply  6) Configure ByeDPI  7) Remove ByeDPI  8) Aether  0) Back"
+  read -rp "Select [0-8]: " opt || return
   case "${opt}" in
     1) change_dns ;;
     2) change_fragmentation ;;
@@ -666,9 +1133,32 @@ dpi_menu() {
       byedpi install "${preset}" "${port}"
       ;;
     7) byedpi remove ;;
+    8) aether_menu ;;
     0) return 0 ;;
     *) echo "Invalid option."; return 1 ;;
   esac
+}
+
+uninstall_tunnelgosha() {
+  local unit
+  if managed_support_unit "${UPDATE_TIMER}"; then
+    systemctl disable --now "${UPDATE_TIMER}" || return
+  fi
+  disable_managed_aether || return
+  disable_managed_reality || return
+  if managed_byedpi_port >/dev/null; then
+    remove_byedpi uninstall || return
+  fi
+  systemctl disable --now tunnelgosha 2>/dev/null || true
+  for unit in "${AETHER_SERVICE}" "${UPDATE_TIMER}" "${UPDATE_SERVICE}"; do
+    if managed_support_unit "${unit}"; then
+      rm -f -- "/etc/systemd/system/${unit}" || return
+    fi
+  done
+  rm -f /etc/systemd/system/tunnelgosha.service "${XRAY_UNIT}" /usr/local/bin/tunnelgosha /etc/sysctl.d/99-tunnelgosha-bbr.conf || return
+  rm -rf /opt/tunnelgosha /etc/tunnelgosha || return
+  systemctl daemon-reload || return
+  echo "[ok] TunnelGosha completely removed (Caddy left installed in case other sites use it)."
 }
 
 uninstall_or_reset() {
@@ -679,28 +1169,20 @@ uninstall_or_reset() {
   read -rp "Select [0-2]: " c
   case "${c}" in
     1)
-      disable_managed_reality || return
-      systemctl stop tunnelgosha 2>/dev/null || true
-      rm -f "${ENV_PATH}"
       if [[ -f "${INSTALL_SH}" ]]; then
-        bash "${INSTALL_SH}"
+        bash "${INSTALL_SH}" --reset
       else
+        disable_managed_aether || return
+        disable_managed_reality || return
+        systemctl stop tunnelgosha 2>/dev/null || true
+        rm -f "${ENV_PATH}"
         echo "[ok] Config cleared. Run install.sh to set up fresh."
       fi
       ;;
     2)
       read -rp "Type YES to confirm full uninstall: " confirm
       if [[ "${confirm}" == "YES" ]]; then
-        disable_managed_reality || return
-        if managed_byedpi_port >/dev/null; then
-          remove_byedpi uninstall || return
-        fi
-        systemctl disable --now tunnelgosha 2>/dev/null || true
-        rm -f /etc/systemd/system/tunnelgosha.service "${XRAY_UNIT}" /usr/local/bin/tunnelgosha /etc/sysctl.d/99-tunnelgosha-bbr.conf
-        rm -rf /opt/tunnelgosha /etc/tunnelgosha
-        systemctl daemon-reload
-        echo "[ok] TunnelGosha completely removed (Caddy left installed in case other sites use it)."
-        exit 0
+        with_admin_lock uninstall_tunnelgosha && exit 0
       fi
       ;;
     *) echo "Cancelled." ;;
@@ -727,7 +1209,22 @@ if [[ $# -gt 0 ]]; then
       set +x
       set +a
       shift
-      reality "$@"
+      require_root reality "$@"
+      with_admin_lock reality "$@"
+      exit $?
+      ;;
+    aether)
+      set +x
+      set +a
+      shift
+      aether "$@"
+      exit $?
+      ;;
+    update) shift; update "$@"; exit $? ;;
+    --install-support)
+      require_root --install-support
+      [[ $# -eq 1 ]] || exit 2
+      install_support
       exit $?
       ;;
     byedpi) shift; byedpi "$@"; exit $? ;;
@@ -742,6 +1239,8 @@ if [[ $# -gt 0 ]]; then
       echo "Usage: tunnelgosha [link|panel|doctor|ca|ips|profile|family|bbr|restart|logs|status]"
       echo "Outbound settings: tunnelgosha dns | fragment | proxy | auto-dpi [--apply] | byedpi [install|remove|status]"
       echo "Reality lifecycle: sudo tunnelgosha reality set | test | remove | status"
+      echo "Aether lifecycle: sudo tunnelgosha aether set | test | remove | status"
+      echo "Release updates: sudo tunnelgosha update [--check|--auto-enable|--auto-disable]"
       exit 1
       ;;
   esac
@@ -789,9 +1288,10 @@ while true; do
   echo "  8) Restart Services & View Recent Logs"
   echo "  9) Reset Config / Clean Uninstall"
   echo " 10) Outbound / Anti-DPI Settings"
+  echo " 11) Release Updates"
   echo "  0) Exit"
   echo "=================================================="
-  read -rp "Choose [0-10]: " opt || exit 0
+  read -rp "Choose [0-11]: " opt || exit 0
   case "${opt}" in
     1) show_links_and_panel ;;
     2) diagnose --doctor || true ;;
@@ -811,8 +1311,9 @@ while true; do
       sleep 1
       journalctl -u tunnelgosha -n 20 --no-pager || true
       ;;
-    9) uninstall_or_reset ;;
+    9) uninstall_or_reset || true ;;
     10) dpi_menu || true ;;
+    11) update_menu || true ;;
     0) exit 0 ;;
     *) echo "Invalid option." ;;
   esac

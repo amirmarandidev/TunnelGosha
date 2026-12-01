@@ -1,6 +1,9 @@
 import { isIP } from "node:net";
+import { panelIcon, PANEL_ICON_CSS } from "./panel-icons.mjs";
 
-export const SCANNER_CSS = `
+export const SCANNER_CSS = `${PANEL_ICON_CSS}
+.scan-mark::before,.scan-nav-icon.is-clean::before,.scan-nav-icon.is-dns::before{display:none}
+
 .scan-launch,.scan-panel .scan-button{display:inline-flex;align-items:center;justify-content:center;gap:.48rem;min-block-size:44px;padding:.5rem 1rem;border:1px solid transparent;border-radius:11px;font:inherit;font-size:.86rem;font-weight:700;text-decoration:none;text-align:center;cursor:pointer;transition:background .18s ease,border-color .18s ease,box-shadow .18s ease,transform .15s ease}
 .scan-launch,.scan-panel .scan-primary{color:#1c193b;background:linear-gradient(125deg,#ede9fe,#c4b5fd 66%,#a5b4fc);border-color:rgba(221,214,254,.82);box-shadow:0 5px 18px rgba(139,92,246,.25),inset 0 1px 0 rgba(255,255,255,.52)}
 .scan-launch{flex:0 0 auto;white-space:nowrap;align-self:stretch;margin:0;padding-inline:.95rem}
@@ -479,7 +482,7 @@ export function renderScannerPanel({ lang, csrf, job, target, message, https, pr
     const latestState = name === busyTab ? "running" : (name === activeTab && state) || tabStates?.[name];
     const navState = Object.hasOwn(t.states, latestState) ? latestState : "idle";
     return `<a class="scan-nav-link" href="${scannerUrl(name)}"${name === activeTab ? ' aria-current="page"' : ""}>
-      <span class="scan-nav-icon is-${name}" aria-hidden="true"></span><strong>${t.views[name].title}</strong>
+      <span class="scan-nav-icon is-${name}" aria-hidden="true">${panelIcon(name)}</span><strong>${t.views[name].title}</strong>
       <small>${t.views[name].short}</small>${badge(navState)}
     </a>`;
   }).join("");
@@ -489,12 +492,12 @@ export function renderScannerPanel({ lang, csrf, job, target, message, https, pr
     <input type="hidden" name="scan_action" value="${action}">
     ${action !== "start" ? `<input type="hidden" name="scan_job" value="${escapeHtml(job.id)}">` : ""}`;
   const textarea = (name, label, hint, example, extraHint = "") => `<div class="scan-field">
-    <label for="scan-${name}">${label}</label>
+    <label for="scan-${name}">${panelIcon(name === "doh" ? "lock" : name === "dns" ? "dns" : "clean")}${label}</label>
     <textarea id="scan-${name}" name="scan_${name}" rows="2" dir="ltr" spellcheck="false" autocomplete="off" autocapitalize="off" aria-describedby="scan-${name}-hint${extraHint}" placeholder="${example}"></textarea>
     <small class="scan-hint" id="scan-${name}-hint">${hint}</small>
   </div>`;
   const select = (name, label, options, fieldClass = "") => `<div class="scan-field${fieldClass}">
-    <label for="scan-${name}">${label}</label>
+    <label for="scan-${name}">${panelIcon("settings")}${label}</label>
     <div class="scan-select"><select id="scan-${name}" name="scan_${name}">
       ${options.map(([value, text]) => `<option value="${value}">${text}</option>`).join("")}
     </select></div>
@@ -504,12 +507,12 @@ export function renderScannerPanel({ lang, csrf, job, target, message, https, pr
     <input id="scan-source-${name}" type="radio" name="scan_source" value="${name}" aria-labelledby="scan-source-${name}-label" aria-describedby="scan-source-${name}-hint"${attrs}>
     <span><span id="scan-source-${name}-label">${t.sources[name]}</span><small id="scan-source-${name}-hint">${hint}</small></span>
   </label>`;
-  const moreOptions = (content) => `<details class="scan-details"><summary>${t.options}</summary>${content}</details>`;
+  const moreOptions = (content) => `<details class="scan-details"><summary><span>${panelIcon("settings")}${t.options}</span></summary>${content}</details>`;
 
   const startForm = running || otherBusy ? "" : `<form id="scan-start-form" method="POST" action="${viewUrl}">
     ${formFields("start")}
     <fieldset class="scan-settings"${https ? "" : " disabled aria-describedby=\"scan-need-https\""}>
-      <legend>${t.inputTitle}</legend>
+      <legend>${panelIcon("settings")}${t.inputTitle}</legend>
       ${clean ? `<fieldset class="scan-source"><legend>${t.source}</legend>
         <div class="scan-source-options">
           ${source("cloudflare", cloudflareAllowed ? t.cloudflareOn : t.cloudflareOff, cloudflareAllowed ? " checked" : " disabled")}
@@ -531,7 +534,7 @@ export function renderScannerPanel({ lang, csrf, job, target, message, https, pr
           ${textarea("doh", t.dohInput, t.dohHint, "https://dns.google/dns-query 8.8.8.8", " scan-public-only")}
         </div>`)}`}
       ${https ? "" : `<p class="scan-note scan-warning" id="scan-need-https">${t.needHttps}</p>`}
-      <div class="scan-controls"><button type="submit" class="scan-button scan-primary"${https ? "" : " disabled"}>${view.start}</button></div>
+      <div class="scan-controls"><button type="submit" class="scan-button scan-primary"${https ? "" : " disabled"}>${panelIcon("search")}${view.start}</button></div>
     </fieldset>
   </form>`;
 
@@ -556,13 +559,13 @@ export function renderScannerPanel({ lang, csrf, job, target, message, https, pr
     const cloudflare = clean && jobSource === "cloudflare";
     const jobFamily = job.family === "auto" ? t.auto : family(job.family === "4" ? 4 : job.family === "6" ? 6 : job.family);
     const runningControls = running ? `<div class="scan-controls">
-      ${poll ? `<a class="scan-button" href="${pauseUrl}">${t.pause}</a>` : `<a class="scan-button scan-primary" href="${pauseUrl}">${t.check}</a>
-        <a class="scan-button" href="${scannerUrl(activeTab, true)}">${t.resume}</a>`}
+      ${poll ? `<a class="scan-button" href="${pauseUrl}">${panelIcon("pause")}${t.pause}</a>` : `<a class="scan-button scan-primary" href="${pauseUrl}">${panelIcon("refresh")}${t.check}</a>
+        <a class="scan-button" href="${scannerUrl(activeTab, true)}">${panelIcon("play")}${t.resume}</a>`}
       ${hasJobId ? `<form method="POST" action="${viewUrl}">${formFields("cancel")}
-        <button type="submit" class="scan-button scan-danger">${t.cancel}</button></form>` : ""}
+        <button type="submit" class="scan-button scan-danger">${panelIcon("stop")}${t.cancel}</button></form>` : ""}
     </div>` : "";
     progress = `<section class="scan-section" aria-labelledby="scan-progress-title">
-      <div class="scan-heading"><h3 id="scan-progress-title">${t.progress}</h3>${badge(state)}</div>
+      <div class="scan-heading"><h3 id="scan-progress-title">${panelIcon("doctor")}${t.progress}</h3>${badge(state)}</div>
       ${clean && jobSource ? `<div class="scan-subline">
         <span class="scan-chip">${t.sources[jobSource]}</span>
         <span class="scan-chip">${t.family}: ${jobFamily}</span>
@@ -613,7 +616,7 @@ export function renderScannerPanel({ lang, csrf, job, target, message, https, pr
     const multiPick = importKinds.includes("pool") ? "pool-selected" : importKinds.includes("dns") ? "dns-selected" : "";
     const use = (value, label, pin = false) => `<button type="submit" name="scan_pick" value="${escapeHtml(value)}"
       class="scan-button scan-pick${pin ? " is-pin" : ""}"${pin ? ` formaction="${viewUrl}#p-ip-${locale}" aria-describedby="scan-pick-hint"` : ""}
-      aria-label="${escapeHtml(`${t.pick}: ${label}`)}">${t.pick}</button>`;
+      aria-label="${escapeHtml(`${t.pick}: ${label}`)}">${panelIcon("check")}${t.pick}</button>`;
     const rowActions = (row, label) => selectable(row) ? `<div class="scan-row-actions">
       ${clean || row.kind === "dns" ? `<label class="scan-row-select"><input type="checkbox" name="scan_selected" value="${escapeHtml(row.id)}" aria-label="${escapeHtml(`${t.select}: ${label}`)}"></label>` : ""}
       ${use(`${clean ? "pin" : row.kind}:${row.id}`, label, clean)}
@@ -655,11 +658,11 @@ export function renderScannerPanel({ lang, csrf, job, target, message, https, pr
     </div>` : "";
     const importArea = `<div class="scan-import">
       <div><strong id="scan-import-title">${clean ? t.poolTitle : t.importTitle}</strong><p class="scan-hint">${clean ? t.poolHint : t.importHint}</p></div>
-      <div class="scan-controls">${importKinds.map((kind) => `<button class="scan-button${clean ? "" : " scan-primary"}" type="submit" name="scan_pick" value="${kind}">${t.imports[kind]}</button>`).join("")}</div>
+      <div class="scan-controls">${importKinds.map((kind) => `<button class="scan-button${clean ? "" : " scan-primary"}" type="submit" name="scan_pick" value="${kind}">${panelIcon("list")}${t.imports[kind]}</button>`).join("")}</div>
     </div>`;
     const selectionHint = multiPick ? `<p class="scan-hint" id="scan-selection-hint">${clean ? t.selectIps : t.selectDns}</p>` : "";
     const selectionButton = multiPick ? `<div class="scan-controls"><button class="scan-button scan-primary" type="submit" name="scan_pick" value="${multiPick}"
-      aria-describedby="scan-selection-hint">${t.imports[multiPick]}</button></div>` : "";
+      aria-describedby="scan-selection-hint">${panelIcon("check")}${t.imports[multiPick]}</button></div>` : "";
     results = `<section class="scan-results" aria-labelledby="${resultId}">
       <div class="scan-heading"><h3 id="${resultId}" tabindex="-1">${clean ? t.ipResults : t.resolverResults}</h3>
         ${badge("verified", `${t.verified}: ${amount(verified.length)}`)}</div>
@@ -694,12 +697,12 @@ export function renderScannerPanel({ lang, csrf, job, target, message, https, pr
   return `<div class="scan-overlay">
   <section class="scan-panel" id="ip-scanner" role="dialog" aria-modal="true" aria-labelledby="scan-title" aria-describedby="scan-target" lang="${locale}" dir="${fa ? "rtl" : "ltr"}">
     <header class="scan-head">
-      <div class="scan-brand"><span class="scan-mark" aria-hidden="true"></span>
+      <div class="scan-brand"><span class="scan-mark" aria-hidden="true">${panelIcon("search")}</span>
         <div><p class="scan-kicker">${t.kicker}</p><h2 id="scan-title" tabindex="-1"${running && poll || clean && state ? "" : " autofocus"}>${t.title}</h2></div>
       </div>
       <div class="scan-head-actions">
-        ${startForm && state ? `<button type="submit" form="scan-start-form" class="scan-button scan-primary"${https ? "" : " disabled"}>${t.newScan}</button>` : ""}
-        <a class="scan-button scan-close" href="${closeUrl}"${running ? ' aria-describedby="scan-running-note"' : ""}><span aria-hidden="true">&times;</span>${t.close}</a>
+        ${startForm && state ? `<button type="submit" form="scan-start-form" class="scan-button scan-primary"${https ? "" : " disabled"}>${panelIcon("refresh")}${t.newScan}</button>` : ""}
+        <a class="scan-button scan-close" href="${closeUrl}"${running ? ' aria-describedby="scan-running-note"' : ""}>${panelIcon("close")}${t.close}</a>
       </div>
     </header>
     <div class="scan-layout">
@@ -710,7 +713,7 @@ export function renderScannerPanel({ lang, csrf, job, target, message, https, pr
       </div>
       <div class="scan-body" tabindex="0" role="region" aria-label="${t.content}">
         <div class="scan-intro">
-          <div><h3>${view.title}</h3><p class="scan-hint">${view.intro}</p>
+          <div><h3>${panelIcon(activeTab)}${view.title}</h3><p class="scan-hint">${view.intro}</p>
             ${Object.hasOwn(t.route, relayTransport) ? `<div class="scan-route"><span class="scan-chip">${t.route[relayTransport]}</span></div>` : ""}</div>
           <div class="scan-target" id="scan-target"><span>${t.target}</span>${host ? `<code dir="ltr">${escapeHtml(host)}</code>` : `<span>${t.unknownHost}</span>`}</div>
         </div>
@@ -721,7 +724,7 @@ export function renderScannerPanel({ lang, csrf, job, target, message, https, pr
         ${proxyActive ? `<div class="scan-note">${t.proxy}</div>` : ""}
         ${progress}
         ${results}
-        ${startForm && state ? `<details class="scan-details"><summary>${t.newScan}</summary>${startForm}</details>` : startForm}
+        ${startForm && state ? `<details class="scan-details"><summary><span>${panelIcon("refresh")}${t.newScan}</span></summary>${startForm}</details>` : startForm}
         ${ranges}
       </div>
     </div>

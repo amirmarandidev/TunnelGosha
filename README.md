@@ -35,10 +35,11 @@
 ## Highlights
 
 - 🔎 **Built-in IP & DNS Scanner right inside the Web Panel:** Launch **IP Scanner** from the **Clean IP** or **DNS settings** page (or the sidebar) to test DNS/DoH resolvers or scan Cloudflare IP ranges directly from your Iran server. Sort Clean IPs by latency, pin a single IP into a live draft preview, or multi-select up to 32 verified Clean IPs / up to 8 compatible DNS resolvers — changes apply only when you explicitly click **Save**.
-- **Independent outbound settings:** Keep the default WebSocket transport and choose direct access, a SOCKS5/HTTP CONNECT proxy, or a user-supplied Xray VLESS-Reality outbound. Choose DNS, destination IPs, and verified TLS ClientHello fragmentation separately. **Auto-DPI** compares a bounded set of routes before you apply anything.
-- 🎨 **Sectioned Zero-JS Glassmorphism Panel Workspace (`/<PANEL_KEY>`):** Responsive sidebar navigation (`Overview`, `Network`, `Clean IP`, `DNS settings`, `TLS fragmentation`, `Relay`, `Outbound connection`) with English/Persian switching, quick DoH presets (`Cloudflare`, `Google Public DNS`, `AdGuard Unfiltered`), section-isolated saves, **IP Scanner**, and the 5-Stage Doctor.
+- **Independent outbound settings:** Keep the default WebSocket transport and choose direct access, a SOCKS5/HTTP CONNECT proxy, or a user-supplied Xray VLESS-Reality or **Aether Core** (`MASQUE`, `MASQUE-in-MASQUE` / `mim`, `gool`, `gool-classic`, `wg`) outbound. Choose DNS, destination IPs, and verified TLS ClientHello fragmentation separately. **Auto-DPI** compares a bounded set of routes before you apply anything.
+- 🎨 **Sectioned Glassmorphism Panel Workspace (`/<PANEL_KEY>`):** Responsive sidebar navigation (`Overview`, `Network`, `Clean IP`, `DNS settings`, `TLS fragmentation`, `Relay`, `Outbound connection`) with English/Persian switching, quick DoH presets (`Cloudflare`, `Google Public DNS`, `AdGuard Unfiltered`), section-isolated saves, **IP Scanner**, the 5-Stage Doctor, and a cryptographically bound credit/donation footer with one-click **Click to Copy**. JavaScript is optional and used only for clipboard copying.
 - ⚡ **Live Health Sync with [ProxyGosha v1.7.0+](https://github.com/amirmarandidev/ProxyGosha):** ProxyGosha's panel now detects TunnelGosha live at the top of the page (Green = Connected with version, ping, profile, and active sessions; Red = Disconnected / Not Configured) and lets you toggle Tunnel Mode on or off in one click.
 - 🚀 **Pairing Install (`--pair=`) & Interactive Menu:** Download the private pairing command from **ProxyGosha → ⚡ Tunnel Mode** to set up the VPS with Node.js, Caddy Auto-HTTPS, TCP BBR, the `sudo tunnelgosha` menu, and your private Web Panel.
+- 🔄 **Verified GitHub Release Updates:** Check for newer GitHub releases from the Web Panel or CLI (`node server.mjs --check-update` / `sudo tunnelgosha update --check`), and apply verified atomic updates on Linux systemd via `sudo tunnelgosha update` (with health-checked rollback and an optional `--auto-enable` daily timer).
 
 <details>
 <summary><b>Previous release (v1.1.0)</b></summary>
@@ -62,8 +63,8 @@ Telegram  ──(HTTPS/WSS :443)──▶  TunnelGosha (Your Iran VPS)  ──(E
 - **It looks like a normal website.** Anyone opening your Iran domain in a browser sees the exact same decoy store from your ProxyGosha Worker.
 - **It does not decrypt chats.** TunnelGosha carries encrypted Telegram transport bytes; it does not change how Telegram encrypts chats.
 - **Your admin panel stays isolated.** ProxyGosha strictly blocks its admin routes on traffic coming through TunnelGosha.
-- **One VPS is enough.** The default verified WebSocket path needs neither a second VPS nor a Worker Durable Object (`PROXY_DO`). The optional outbound proxy and Reality modes work with that same WebSocket path without a Durable Object.
-- **Zero npm dependencies.** The default relay uses only standard Node.js (`>= 18.18`). Xray is optional and not bundled or downloaded.
+- **One VPS is enough.** The default verified WebSocket path needs neither a second VPS nor a Worker Durable Object (`PROXY_DO`). The optional proxy, Reality, and Aether outbound modes work with that same WebSocket path without a Durable Object.
+- **Zero npm dependencies.** The default relay uses only standard Node.js (`>= 18.18`). Xray and Aether are optional; neither binary is bundled or downloaded.
 
 ---
 
@@ -128,7 +129,7 @@ Place **[Caddy](examples/Caddyfile.example)** (recommended for automatic HTTPS) 
 
 Keep `.env` readable and writable only by its owner (`0600` on Unix, equivalent access controls elsewhere). On an installed VPS, `/etc/tunnelgosha/.env` is owned by the `tunnelgosha` service account.
 
-- **From your browser (no SSH):** The private Zero-JS, CSRF-protected panel (`https://ir.yourdomain.ir/<PANEL_KEY>`, add `?lang=fa` for Persian) is served directly by TunnelGosha, even in hop mode. Use it for settings, **IP Scanner**, **Auto-DPI**, or **Doctor**. Stored secrets are not echoed in the panel HTML or diagnostics. With `PROXY_SECRET` configured, use `node server.mjs --print-link` in a private terminal for the Telegram link. `sudo tunnelgosha link` can also show the panel URL and Telegram links. Never log either command's output.
+- **From your browser (no SSH):** The private CSRF-protected panel (`https://ir.yourdomain.ir/<PANEL_KEY>`, add `?lang=fa` for Persian) is served directly by TunnelGosha, even in hop mode. Navigation, forms, **IP Scanner**, **Auto-DPI**, and **Doctor** work without JavaScript. The only script is a per-response CSP-nonced helper for copying footer wallet addresses; the read-only fields can also be copied manually. Stored secrets are not echoed in the panel HTML or diagnostics. With `PROXY_SECRET` configured, use `node server.mjs --print-link` in a private terminal for the Telegram link. `sudo tunnelgosha link` can also show the panel URL and Telegram links. Never log either command's output.
 - **From SSH (`sudo tunnelgosha`):** Open a numbered menu anytime — no Linux commands to remember.
 - **Live status in ProxyGosha:** Set `RELAY_DOMAIN` in **[ProxyGosha](https://github.com/amirmarandidev/ProxyGosha) → ⚡ Tunnel Mode**. The status bar turns green when the authenticated check succeeds and can show the active relay modes TunnelGosha reports.
 
@@ -140,7 +141,7 @@ Use complete, matching source checkouts of both projects. `RELAY_TRANSPORT` cont
 
 | `RELAY_TRANSPORT` | What it does |
 |---|---|
-| `ws` (default) | Passes the WebSocket through to the Worker without `PROXY_DO`, including over an outbound proxy or Reality. |
+| `ws` (default) | Passes the WebSocket through to the Worker without `PROXY_DO`, including over an outbound proxy, Reality, or Aether. |
 | `auto` | Tries `h2-mux`, `http-relay`, then stateless `ws` before accepting the client WebSocket. Caches verified carrier absence or a `404` marked `no-do` for five minutes and backs off for 30 seconds on transient failures. An active H2 channel can retry over H1 to the same Durable Object, not open a replacement channel. |
 | `h2-mux` / `http-relay` | Both serialize uploads and use downlink long polls. `h2-mux` uses pooled TLS connections with ALPN `h2`; `http-relay` uses HTTPS/1.1. Neither uses a duplex Worker request. Explicit selections fail closed rather than changing carriers. |
 | `hop` | Explicit only; sends AES-GCM envelopes to a fixed `RELAY_HOP_URL` HTTPS POST endpoint. It is not an `auto` fallback. |
@@ -151,16 +152,16 @@ Bind a SQLite Durable Object as `PROXY_DO` to the existing `ProxySessionDO` clas
 
 With `RELAY_TRANSPORT=hop`, `HOP_FULL_PROXY=true` is the default. It seals the public decoy, bridge and session bootstrap, translated WebSocket traffic, and existing HTTPS client routes. Use `HOP_FULL_PROXY=false` only for an older Worker that supports translated envelopes but not full hop: the decoy, bootstrap, and existing HTTPS client paths then go to the Worker without the hop, using the configured outbound route and verified TLS.
 
-- **TunnelGosha to hop:** Set `RELAY_HOP_URL` to a fixed, verified HTTPS endpoint. Do not put credentials or fragments in the URL; keep any query string private. `RELAY_HOP_IP` overrides the hop pool (`RELAY_HOP_IPS`, up to 32). With neither, TunnelGosha resolves the hop using the selected custom DNS/DoH resolver or system DNS. Worker pins and pools do not select the hop address. The URL is write-only in the panel; leave it blank to keep it, or select removal. Active channels keep their original route.
+- **TunnelGosha to hop:** Set `RELAY_HOP_URL` to a fixed, verified HTTPS endpoint. Do not put credentials or fragments in the URL; keep any query string private. `RELAY_HOP_IP` overrides the hop pool (`RELAY_HOP_IPS`, up to 32). With neither, TunnelGosha resolves the hop using the selected custom DNS/DoH resolver or system DNS. If Aether is active, it ignores the hop pool and resolves the hop hostname remotely unless `RELAY_HOP_IP` is set. Worker pins and pools do not select the hop address. The URL is write-only in the panel; leave it blank to keep it, or select removal. Active channels keep their original route.
 - **Hop to Worker:** Run [the reference forwarder](examples/hop-forwarder.mjs) with `HOP_WORKER_URL=https://your-worker.example` (fixed Worker origin), `HOP_LISTEN_PORT=8081`, and `HOP_MAX_REQUESTS=288` (the latter two are defaults). It listens for HTTP on `127.0.0.1` only. Put it behind HTTPS, restrict access by network and rate, and expose only the fixed `POST /envelope` route. It forwards the binary body unchanged to `/_tg_relay/v1/envelope` and returns sealed replies unchanged. It uses the same verified TLS code, with its own optional Worker pin, DNS, or proxy settings. It never needs `RELAY_KEY` and is not a general proxy.
 - **Limits and trust:** Envelopes allow 2 KiB of metadata, 128 KiB translated uploads or 512 KiB existing HTTP uploads, and 2 MiB reply bodies, with a 120-second clock window. AES-GCM protects metadata and payload and binds replies to requests. The hop can observe envelope sizes and timing, drop traffic, or replay it within the window; it cannot read the sealed metadata. An authenticated ping can return sealed clock, IP, and domain check booleans without revealing those values. Admin routes are not exposed and HMAC client token authentication still applies.
 - **Worker policy:** Set `RELAY_DOMAIN` to the operator's public TunnelGosha domain, not the hop hostname. If using `RELAY_IP`, allow the hop's actual Worker-facing egress, not the clean IP used to reach the Worker. In legacy direct-bootstrap mode, also allow the actual egress of the non-hop route.
 
 ## Outbound routing
 
-`OUTBOUND_MODE=auto|direct|proxy|reality` is independent of the relay transport. `auto` (default) selects a configured Reality link, then a configured ordinary proxy, otherwise direct; it does not fall back to a different outbound after a failure. `proxy` uses `UPSTREAM_PROXY` (`socks5://`, `socks5h://`, or `http://` CONNECT). Either proxy or Reality works with `RELAY_TRANSPORT=ws` without a Durable Object.
+`OUTBOUND_MODE=auto|direct|proxy|reality|aether` is independent of `RELAY_TRANSPORT`. `auto` (default) selects by configuration in this order: **Reality > Aether > ordinary proxy > direct**. A failed selected route does not fall back to another outbound. `proxy` uses `UPSTREAM_PROXY` (`socks5://`, `socks5h://`, or `http://` CONNECT). Proxy, Reality, and Aether all work with `RELAY_TRANSPORT=ws` without a Durable Object.
 
-A Worker destination uses `UPSTREAM_IP` if pinned, or the selected system DNS, custom DNS, DoH, or health-adaptive `UPSTREAM_IPS` pool. This is separate from `UPSTREAM_REALITY_CLEAN_IP`, which pins the Reality server's dial address. Without a Reality pin, its own hostname uses the selected custom DNS/DoH or system DNS; the Worker pool is never used for the Reality server.
+A Worker destination uses `UPSTREAM_IP` if pinned, or the selected system DNS, custom DNS, DoH, or health-adaptive `UPSTREAM_IPS` pool, except that an unpinned Aether route always delegates DNS. This is separate from `UPSTREAM_REALITY_CLEAN_IP`, which pins the Reality server's dial address. Without a Reality pin, its own hostname uses the selected custom DNS/DoH or system DNS; the Worker pool is never used for the Reality server.
 
 `UPSTREAM_REALITY_URL` accepts only allowlisted standard VLESS-Reality TCP, XHTTP, or gRPC share links. Set `XRAY_BIN` to an absolute path to an executable you have verified and supplied. With `XRAY_SOCKS_PORT` omitted or empty, Xray runs as a non-root child inside the app sandbox with an ephemeral, authenticated loopback SOCKS listener. On a systemd install, a port from `1024` to `65535` instead uses `tunnelgosha-xray.service`; use the CLI to rotate a managed link.
 
@@ -172,6 +173,28 @@ Supply the URI only at the hidden terminal prompt or via private stdin, never as
 
 `TLS_FRAGMENT_MODE` is independent of both selections. `tcp` paces writes, `tls-record` splits the ClientHello into valid TLS records, and `both` combines them. All carriers honor it for the app's upstream HTTPS/WSS connections with strict certificate and hostname verification. It does not change Xray's own Reality handshake, forge packets, perform native DPI desynchronization, or need raw kernel privileges.
 
+### Optional Aether outbound
+
+Set `OUTBOUND_MODE=aether` to select Aether explicitly, even if Reality is also configured. Use `AETHER_BIN` to specify the absolute path of a verified local Aether executable you supplied and the app or service account can execute. TunnelGosha does not bundle, download, or establish trust in that executable for you.
+
+- `AETHER_PROTOCOL`: `masque` (default), `masque-h2`, `mim`, `gool`, `gool-classic`, or `wg`. These are Aether engine protocols, not `RELAY_TRANSPORT` values. `UPSTREAM_FAMILY=4`, `6`, or `auto` passes `-4`, `-6`, or `--dual` respectively.
+- `AETHER_SCAN`: leave unset or choose `turbo`, `balanced`, `thorough`, `stealth`, or `ironclad`. `AETHER_NOIZE`: leave unset or choose `off`, `light`, `firewall`, `balanced`, `gfw`, or `aggressive`. Unset values leave these choices to the engine; neither option is the TunnelGosha IP Scanner or Auto-DPI.
+- `AETHER_FRAGMENT=true|false` defaults to `false` and controls the Aether engine's fragmentation, not the separate app TLS setting `TLS_FRAGMENT_MODE`.
+- `AETHER_PEER` and `AETHER_GOOL_PEER` are optional Aether endpoint overrides, not Worker pins. Use literal `IPv4:port` or `[IPv6]:port` with port `1` to `65535`; no hostnames, URLs, or IPv6 zone IDs. `AETHER_PEER` is not supported with `mim`; `AETHER_GOOL_PEER` is only for `gool`.
+
+The app connects by `socks5h` to `127.0.0.1` only. Aether resolves the Worker hostname remotely regardless of `UPSTREAM_DNS_MODE` (`system`, `custom`, `doh`, or `pool`). Only an explicit `UPSTREAM_IP` makes the SOCKS request use a Worker IP literal instead; the Worker hostname remains the TLS identity and certificate and hostname verification stay enabled. DNS modes still matter for tools or routes that do not use Aether. Aether's SOCKS listener has no authentication, so keep local access trusted and do not bind or forward the port publicly.
+
+With `AETHER_SOCKS_PORT` unset or empty, TunnelGosha launches an unprivileged child on an ephemeral loopback port. On Linux, launching Aether requires inherited `NoNewPrivileges` or trusted `/usr/bin/setpriv` (util-linux). On systemd installs, a fixed `AETHER_SOCKS_PORT` from `1024` to `65535` is for `tunnelgosha-aether.service`; the relay connects to that listener instead of spawning a child. Use the CLI for managed settings; the panel does not change the binary, port, or live managed profile.
+
+```bash
+sudo tunnelgosha aether set --aether-bin=/absolute/path/to/verified/aether
+sudo tunnelgosha aether test
+sudo tunnelgosha aether status
+sudo tunnelgosha aether remove
+```
+
+`set` explicitly selects Aether. It retains omitted settings; pass `--socks-port=PORT` for a managed instance or `--socks-port=` for child mode. It checks the Worker route before restarting TunnelGosha and attempts to restore prior settings and service state if the change fails. `test` checks Aether even if another outbound is selected; verified Worker TLS is not proof that Telegram works, so use **Doctor** with `PROXY_SECRET` for a protocol round-trip. `remove` clears the configuration and disables the managed unit without deleting the binary; if the mode was `aether`, it returns to `auto`. See the [full CLI options](docs/llms-full.txt).
+
 ## Local mode
 
 On Windows, Linux or macOS, `MITM_MODE=local` (or `--local-mitm`) runs TunnelGosha as a local HTTPS listener rather than a public VPS service.
@@ -179,6 +202,31 @@ On Windows, Linux or macOS, `MITM_MODE=local` (or `--local-mitm`) runs TunnelGos
 1. Set `LISTEN_HOST=127.0.0.1` and `LISTEN_PORT=443` (or leave the port unset). Choose one exact, user-owned `PUBLIC_DOMAIN`, different from the HTTPS ProxyGosha hostname. Map only that local name to `127.0.0.1` in your hosts file. Do not map the Worker hostname or use a wildcard.
 2. Run `node server.mjs --local-mitm --ca-init` explicitly with OpenSSL on your `PATH`. `node server.mjs --local-mitm --ca-print` displays only the public CA certificate. If needed, trust it manually in the intended app or OS trust store. Keep the CA private key private.
 3. Start with `node server.mjs --local-mitm`. No proxy or trust settings are changed automatically, and the local CA is not used to verify upstream Worker TLS.
+
+## Updates
+
+Check the official TunnelGosha GitHub release without installing it:
+
+```bash
+node server.mjs --check-update
+sudo tunnelgosha update --check
+```
+
+Only the second command requires a systemd installation. `UPDATE_CHECK_ROUTE=direct` (the default) contacts GitHub independently of the relay. Set `UPDATE_CHECK_ROUTE=outbound` to check through the selected outbound without reusing Worker pins or IP pools. GitHub TLS verification stays on. The panel checks in the background when enabled; its **Release updates** card in **Overview** also has a **Check for updates** form. Checks have a timeout and a short in-memory cache, so GitHub being offline or blocked does not stop normal startup, the panel, or relaying.
+
+**Hardened systemd installations:** Install a newer release with exactly `sudo tunnelgosha update`. The relay service is not made writable and the panel does not perform privileged updates. `sudo tunnelgosha update --auto-enable` opts into the separate `tunnelgosha-update.timer` and its update service. The timer is disabled by default. Use `sudo tunnelgosha update --auto-disable` to stop future scheduled updates. System installation uses the direct GitHub route; the route setting above is for checks.
+
+The updater accepts releases from the official repository over a fixed GitHub HTTPS allowlist, including redirects. It fetches fresh release metadata before an install, verifies advertised SHA-256 digests, and validates a release archive or uses raw files pinned to the commit resolved from the release tag. It checks the file layout, versions and syntax before activation; there is no downgrade or reinstall of the current version. Installation requires Linux, `/usr/bin/python3` with the standard library and a filesystem supporting atomic directory exchange (`renameat2(RENAME_EXCHANGE)`); there is no non-atomic fallback. Private `.env` and CA data are preserved, and the updater does not rewrite managed systemd units. If activation fails, it attempts to restore the previous install and verify its health; it reports when it cannot verify recovery.
+
+### Optional panel installation
+
+The panel can check versions without installation access. To enable its CSRF-protected **Install update** action, explicitly start an independently managed, **non-root** Linux installation with `--supervise-updates`. This is for a dedicated account that owns a flat app directory (with `server.mjs`, `package.json`, the shell scripts and runtime modules together) and can write both the directory and its parent for atomic exchange. Do not use a Git checkout, Docker container, or hardened systemd installation for this mode. Use a fixed loopback HTTP listener (`127.0.0.1` or `::1`, port `1024` to `65535`) behind an HTTPS reverse proxy, not native listener TLS or local MITM. For a prepared flat install:
+
+```bash
+ENV_FILE=/absolute/path/to/private/.env node /absolute/path/to/flat-app/server.mjs --supervise-updates
+```
+
+The supervisor restarts the relay with the staged release and requires an authenticated health response for the expected version. If activation fails it attempts to restore and verify the prior release. A rollback is only reported as verified if that health check passes. Plan for a brief service interruption; a listener health check does not verify Telegram traffic. See the [technical reference](docs/llms-full.txt) for validation and trust limits.
 
 ---
 
@@ -221,18 +269,22 @@ Only the first three settings are required for the default WebSocket path. Optio
 | `UPSTREAM_IP` | No | — | Optional Worker destination pin (takes priority over the Worker DNS mode). |
 | `UPSTREAM_DNS_MODE` | No | `system` | `system`, `custom` (SmartDNS/custom DNS), `doh` (DNS over HTTPS), or `pool` (Clean IP list). |
 | `UPSTREAM_DNS` / `UPSTREAM_DOH` / `UPSTREAM_IPS` | No | — | Custom DNS IPs, HTTPS DoH URL (+ optional `UPSTREAM_DOH_IP`), or up to 32 Worker IPs. |
-| `OUTBOUND_MODE` | No | `auto` | `auto`, `direct`, `proxy`, or `reality`. Auto prefers configured Reality, then proxy, then direct. |
+| `OUTBOUND_MODE` | No | `auto` | `auto`, `direct`, `proxy`, `reality`, or `aether`. Auto prefers Reality, Aether, proxy, then direct; no outbound fallback. |
 | `UPSTREAM_PROXY` | For `proxy` | none | An ordinary `socks5://`, `socks5h://`, or `http://` CONNECT proxy URL. |
 | `UPSTREAM_REALITY_URL` / `UPSTREAM_REALITY_CLEAN_IP` | URL for `reality`; pin optional | none | Private VLESS-Reality share link and optional Reality endpoint pin. |
 | `XRAY_BIN` / `XRAY_SOCKS_PORT` | Binary for `reality`; port optional | none | Absolute path to verified Xray; empty port selects an app child, `1024` to `65535` selects the installed systemd service. |
+| `AETHER_BIN` / `AETHER_SOCKS_PORT` | Binary for Aether launch; port optional | none | Verified executable's absolute path; empty port selects an app child, `1024` to `65535` selects the managed loopback listener. |
+| `AETHER_PROTOCOL` / `AETHER_SCAN` / `AETHER_NOIZE` / `AETHER_FRAGMENT` | No | `masque` / engine default / engine default / `false` | Aether engine protocol and optional scan, Noize, and fragmentation settings. |
+| `AETHER_PEER` / `AETHER_GOOL_PEER` | No | none | Literal Aether engine endpoints (`IPv4:port` or `[IPv6]:port`), not Worker pins. |
 | `TLS_FRAGMENT_MODE` | No | `off` | `off`, `tcp`, `tls-record`, or `both`; tuned with `TLS_FRAGMENT_LEN` and `TLS_FRAGMENT_DELAY_MS`. |
+| `UPDATE_CHECK_ROUTE` | No | `direct` | `direct` checks GitHub separately; `outbound` uses the configured outbound route without Worker pins/pools. |
 | `LISTEN_HOST` / `LISTEN_PORT` | No | `127.0.0.1` / `8080` | VPS listener behind Caddy/Nginx by default. Local mode uses `127.0.0.1` / `443` and its explicitly initialized certificate, not `TLS_CERT` / `TLS_KEY`. |
 
 ---
 
 ## Troubleshooting
 
-**Doctor stages:** Address resolution; active outbound readiness with verified TLS; direct Worker HTTPS and authenticated capability discovery; an active bridge, session, and protocol round-trip (WebSocket application PONG or PONG with HTTP ACK/cursor checks); and clock, egress, and domain sanity. Set `PROXY_SECRET` for the round-trip. A proxy, Reality, or full hop can pass on the active route even when baseline direct access fails. The Worker's authenticated capability list alone does not prove H2 readiness.
+**Doctor stages:** Address resolution; active outbound readiness with verified TLS; direct Worker HTTPS and authenticated capability discovery; an active bridge, session, and protocol round-trip (WebSocket application PONG or PONG with HTTP ACK/cursor checks); and clock, egress, and domain sanity. Set `PROXY_SECRET` for the round-trip. A proxy, Reality, Aether, or full hop can pass on the active route even when baseline direct access fails. The Worker's authenticated capability list alone does not prove H2 readiness.
 
 | What you see | What to do |
 |---|---|
@@ -277,9 +329,9 @@ TunnelGosha/
 |-- .github/workflows/  GitHub Actions checks
 |-- docs/               Translated guides and technical reference
 |-- examples/           Reverse proxy templates and the reference hop forwarder
-|-- scripts/            Development tooling
-|-- src/                Application modules
-`-- test/               Test suites, helpers and loopback TLS fixtures
+|-- scripts/            Development checks (`check.mjs`) & footer seal generator (`seal-footer.mjs`)
+|-- src/                Application modules & local panel UI assets
+`-- test/               Test suites, helpers, Aether/update/loopback fixtures
 ```
 
 Run `npm start` or `node server.mjs` from the checkout. The root entry point reads `.env` beside it by default, and the installer, CLI, Dockerfile, and Compose file remain at the root.
@@ -293,9 +345,13 @@ npm run check        # JavaScript syntax
 npm run test:local   # Self-contained tests; no Worker checkout required
 ```
 
-Run `npm test` to include the integration suite with a matching ProxyGosha `worker.js` from a sibling checkout, or set `PROXYGOSHA_WORKER` to its path. `npm run test:e2e` runs only that suite. The harness uses real TLS, HTTP/2, HTTP/1.1, and WebSockets on loopback, with a Node Worker/Durable Object shim and an Obfuscated2 mock DC. On Windows it uses a SOCKS fixture rather than real Xray; it does not exercise Linux systemd or the live Cloudflare edge. See the [technical reference](docs/llms-full.txt).
+Run `npm test` to include the integration suite with a matching ProxyGosha `worker.js` from a sibling checkout, or set `PROXYGOSHA_WORKER` to its path. `npm run test:e2e` runs only that suite. The harness uses real TLS, HTTP/2, HTTP/1.1, and WebSockets on loopback, with a Node Worker/Durable Object shim and an Obfuscated2 mock DC. SOCKS fixtures cover the Xray and Aether routes without running the real engines. This does not verify live Aether protocol/peer reachability, live WARP/Cloudflare Edge, Telegram clients, or Linux systemd deployment. See the [technical reference](docs/llms-full.txt).
 
 GitHub Actions runs the standalone checks and validates the Docker build without a Worker checkout.
+
+### Panel footer seal
+
+To regenerate the panel credit and donation footer, pass JSON on stdin to [`node scripts/seal-footer.mjs`](scripts/seal-footer.mjs), for example `node scripts/seal-footer.mjs < footer.json`. Use an object with a `credit` string and a `wallets` array whose entries contain `label` and `address` strings. Replace `BUILD_SEAL` and `BUILD_SEAL_DIGEST` in `src/build-seal.mjs` with the two emitted declarations. The app verifies the digest; both the digest and decoded payload bytes are bound into its panel HMAC keys, so a changed footer invalidates previously issued panel tokens. The seal obfuscates the footer. It is not encryption, a release signature, or protection against someone who controls the source and can regenerate it.
 
 ---
 

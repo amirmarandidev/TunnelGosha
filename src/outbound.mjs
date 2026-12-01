@@ -6,8 +6,12 @@ import path from "node:path";
 import tls from "node:tls";
 import { randomInt } from "node:crypto";
 import { Duplex } from "node:stream";
+import { acquireAetherProxy } from "./aether-runtime.mjs";
+import { loadAetherConfig } from "./outbound-aether.mjs";
 import { parseRealityUrl } from "./outbound-reality.mjs";
 import { managedRealityProxy, startXray } from "./reality-runtime.mjs";
+
+export { launchAether } from "./aether-runtime.mjs";
 
 const DNS_CACHE_MS = 60000;
 const DNS_TIMEOUT_MS = 4000;
@@ -19,7 +23,7 @@ const MAX_PROXY_HEADER_BYTES = 16384;
 
 export const DNS_MODES = ["system", "custom", "doh", "pool"];
 export const TLS_FRAGMENT_MODES = ["off", "tcp", "tls-record", "both"];
-export const OUTBOUND_MODES = ["auto", "direct", "proxy", "reality"];
+export const OUTBOUND_MODES = ["auto", "direct", "proxy", "reality", "aether"];
 const realityRunners = new WeakMap();
 
 export function ipLiteral(value) {
@@ -95,7 +99,7 @@ export function loadOutboundConfig(env, { upstreamIp, upstreamFamily }) {
   if (!DNS_MODES.includes(upstreamDnsMode)) throw new Error("UPSTREAM_DNS_MODE must be system, custom, doh, or pool.");
   if (!TLS_FRAGMENT_MODES.includes(tlsFragmentMode)) throw new Error("TLS_FRAGMENT_MODE must be off, tcp, tls-record, or both.");
   const outboundMode = option(env, "OUTBOUND_MODE", "auto").toLowerCase();
-  if (!OUTBOUND_MODES.includes(outboundMode)) throw new Error("OUTBOUND_MODE must be auto, direct, proxy, or reality.");
+  if (!OUTBOUND_MODES.includes(outboundMode)) throw new Error("OUTBOUND_MODE must be auto, direct, proxy, reality, or aether.");
   const upstreamProxy = readProxy(option(env, "UPSTREAM_PROXY"));
   const upstreamRealityUrl = option(env, "UPSTREAM_REALITY_URL");
   const upstreamReality = upstreamRealityUrl ? parseRealityUrl(upstreamRealityUrl) : null;
@@ -112,6 +116,8 @@ export function loadOutboundConfig(env, { upstreamIp, upstreamFamily }) {
   if ((outboundMode === "proxy" && !upstreamProxy) || (outboundMode === "reality" && !upstreamReality)) {
     throw new Error("The selected OUTBOUND_MODE requires its matching outbound URL.");
   }
+  const aetherConfig = loadAetherConfig(env, upstreamFamily);
+  if (outboundMode === "aether" && !aetherConfig.aether) throw new Error("OUTBOUND_MODE=aether requires AETHER_BIN or AETHER_SOCKS_PORT.");
 
   const upstreamDns = readList(env, "UPSTREAM_DNS", 8, dnsServer);
   const upstreamIps = readList(env, "UPSTREAM_IPS", 32, ipLiteral);
@@ -144,12 +150,13 @@ export function loadOutboundConfig(env, { upstreamIp, upstreamFamily }) {
     upstreamDnsMode, upstreamDns, upstreamDoh, upstreamDohIp, upstreamIps, tlsFragmentMode,
     tlsFragmentLen: readRange(env, "TLS_FRAGMENT_LEN", "4-12", 1, 256),
     tlsFragmentDelayMs: readRange(env, "TLS_FRAGMENT_DELAY_MS", "2-8", 0, 100),
-    outboundMode, upstreamProxy, upstreamRealityUrl, upstreamReality, realityCleanIp, xrayBin, xraySocksPort
+    outboundMode, upstreamProxy, upstreamRealityUrl, upstreamReality, realityCleanIp, xrayBin, xraySocksPort, ...aetherConfig
   };
 }
 
 export function activeOutboundMode(cfg) {
-  return cfg.outboundMode && cfg.outboundMode !== "auto" ? cfg.outboundMode : cfg.upstreamReality ? "reality" : cfg.upstreamProxy ? "proxy" : "direct";
+  if (cfg.outboundMode && cfg.outboundMode !== "auto") return cfg.outboundMode;
+  return cfg.upstreamReality ? "reality" : cfg.aether ? "aether" : cfg.upstreamProxy ? "proxy" : "direct";
 }
 
 function failure(code) {
@@ -725,29 +732,37 @@ export function createOutbound(cfg, { probePool = false, maxSockets = 256 } = {}
   const activeMode = activeOutboundMode(cfg);
   const upstreamProxy = activeMode === "proxy" ? cfg.upstreamProxy : null;
   const reality = activeMode === "reality";
+  const aether = activeMode === "aether";
   const family = Number(cfg.upstreamFamily) || 0;
-  const mode = upstreamIp ? "pinned" : upstreamDnsMode;
+  // Aether resolves destination names inside its tunnel; a Worker pin is still an explicit destination.
+  const mode = upstreamIp ? "pinned" : aether ? "system" : upstreamDnsMode;
   const lookup = mode === "custom" || mode === "doh" ? createDnsLookup(cfg, family) : null;
   const pool = mode === "pool" ? cfg.upstreamIps.filter((ip) => !family || net.isIP(ip) === family)
     .map((ip) => ({ ip, failures: 0, latency: Infinity, availableAt: 0, triedAt: 0 })) : [];
   const closed = new AbortController();
   const sampler = new AbortController();
+  const aetherSockets = new Set();
   let nextSampleAt = 0;
 
   async function dial(host, signal, alpn = "http/1.1") {
     signal.throwIfAborted();
-    const realityRoute = reality ? await realityProxy(cfg, signal) : null;
-    const proxy = realityRoute?.proxy || upstreamProxy;
+    const route = reality ? await realityProxy(cfg, signal) : aether ? await acquireAetherProxy(cfg, signal, closed.signal) : null;
+    const proxy = route?.proxy || upstreamProxy;
     const target = proxy || { host, port: upstreamPort };
-    const raw = net.connect({
-      host: target.host, port: target.port,
-      ...(!proxy && !net.isIP(host) ? { family, autoSelectFamily: !family } : {}),
-      highWaterMark: cfg.tcpBufferBytes
-    });
-    if (realityRoute) raw.once("close", realityRoute.release);
-    raw.setNoDelay(true).setKeepAlive(true, cfg.wsKeepAliveMs);
+    let raw;
     let connected = false;
     try {
+      signal.throwIfAborted();
+      raw = net.connect({
+        host: target.host, port: target.port,
+        ...(!proxy && !net.isIP(host) ? { family, autoSelectFamily: !family } : {}),
+        highWaterMark: cfg.tcpBufferBytes
+      });
+      if (aether) {
+        aetherSockets.add(raw);
+        raw.once("close", () => { aetherSockets.delete(raw); route.release(closed.signal.aborted); });
+      } else if (route) raw.once("close", route.release);
+      raw.setNoDelay(true).setKeepAlive(true, cfg.wsKeepAliveMs);
       await awaitSocket(raw, "connect", signal);
       connected = true;
       if (proxy) await negotiateProxy(raw, proxy, host, upstreamPort, signal);
@@ -765,14 +780,16 @@ export function createOutbound(cfg, { probePool = false, maxSockets = 256 } = {}
       }
       return secure;
     } catch (err) {
-      raw.destroy();
-      if (proxy && !connected) throw failure("ERR_TG_PROXY_UNREACHABLE");
+      if (raw) raw.destroy();
+      else route?.release(aether && closed.signal.aborted);
+      if (proxy && !connected && (!aether || !signal.aborted)) throw failure("ERR_TG_PROXY_UNREACHABLE");
       throw err;
     }
   }
 
   const proxyUnavailable = (err) => typeof err.code === "string" &&
-    (err.code === "ERR_TG_PROXY_AUTH" || err.code === "ERR_TG_PROXY_UNREACHABLE" || err.code.startsWith("ERR_TG_XRAY_"));
+    (err.code === "ERR_TG_PROXY_AUTH" || err.code === "ERR_TG_PROXY_UNREACHABLE" ||
+      err.code.startsWith("ERR_TG_XRAY_") || err.code.startsWith("ERR_TG_AETHER_"));
   const dialBudget = (ms) => Math.min(0x7fffffff, Math.max(1, Math.floor(ms)));
 
   function markHealthy(candidate, started) {
@@ -857,7 +874,7 @@ export function createOutbound(cfg, { probePool = false, maxSockets = 256 } = {}
   agent.createConnection = (options, callback) => {
     connect({ signal: options.tgSignal, timeoutMs: options.tgConnectTimeout }).then((socket) => {
       callback(null, socket);
-      if (!upstreamIsHttps && (upstreamProxy || reality)) process.nextTick(() => socket.resume());
+      if (!upstreamIsHttps && (upstreamProxy || reality || aether)) process.nextTick(() => socket.resume());
     }, callback);
   };
 
@@ -873,6 +890,7 @@ export function createOutbound(cfg, { probePool = false, maxSockets = 256 } = {}
       sampler.abort();
       closed.abort();
       agent.destroy();
+      for (const socket of aetherSockets) socket.destroy();
     }
   };
 }

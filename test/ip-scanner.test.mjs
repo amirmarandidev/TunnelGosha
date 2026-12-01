@@ -58,7 +58,7 @@ function request(port, path, form, headers) {
 }
 
 async function startRelay(t, env) {
-  const { server, shutdown } = createTunnelServer(loadConfig({ ...DEFAULT_ENV, ...env }));
+  const { server, shutdown } = createTunnelServer(loadConfig({ ...DEFAULT_ENV, ...env }), { updateOptions: false });
   server.listen(0, IPV4);
   await once(server, "listening");
   const { port } = server.address();
@@ -120,8 +120,20 @@ function assertPanel(res) {
   assert.match(csp, /(?:^|;\s*)default-src 'none'(?:;|$)/);
   assert.match(csp, /(?:^|;\s*)form-action 'self'(?:;|$)/);
   assert.match(csp, /(?:^|;\s*)frame-ancestors 'none'(?:;|$)/);
-  assert.doesNotMatch(csp, /(?:^|;\s*)script-src(?:-elem|-attr)?(?!\s+'none'(?:;|$))\s/);
-  assert.doesNotMatch(res.html, /<script\b|<[^>]+\son[a-z]+\s*=|javascript:/i);
+  assert.doesNotMatch(csp, /unsafe-inline|script-src-elem/);
+  assert.match(csp, /(?:^|;\s*)script-src-attr 'none'(?:;|$)/);
+  const nonce = /(?:^|;\s*)style-src 'nonce-([A-Za-z0-9_-]{24})'(?:;|$)/.exec(csp)?.[1];
+  assert.ok(nonce);
+  assert.match(res.html, new RegExp(`<style nonce="${nonce}">`));
+  if (res.html.includes('<footer class="credit"')) {
+    assert.match(csp, new RegExp(`(?:^|;\\s*)script-src 'nonce-${nonce}'(?:;|$)`));
+    assert.deepEqual([...res.html.matchAll(/<script\b[^>]*>/gi)].map(([tag]) => tag), [`<script nonce="${nonce}">`]);
+    assert.match(res.html, /navigator\.clipboard\.writeText/);
+  } else {
+    assert.match(csp, /(?:^|;\s*)script-src 'none'(?:;|$)/);
+    assert.doesNotMatch(res.html, /<script\b/i);
+  }
+  assert.doesNotMatch(res.html, /<[^>]+\s(?:on[a-z]+|style)\s*=|javascript:/i);
   for (const secret of [PANEL_KEY, RELAY_KEY]) assert.ok(!res.html.includes(secret));
 }
 
@@ -198,8 +210,13 @@ function runTests() {
       return res.html;
     };
     const overview = await get("");
-    assert.match(overview, /class="panel-page-link" href="\?section=clean"/);
+    assert.match(overview, /class="panel-page-link" aria-label="Clean IP" href="\?section=clean"/);
     assert.doesNotMatch(overview, /<form\b/);
+    for (const page of ["overview", "network", "clean", "dns", "fragment", "relay", "outbound"]) {
+      assert.match(overview, new RegExp(`<span class="panel-nav-icon"><svg[^>]*data-icon="${page}"[^>]*aria-hidden="true"[^>]*focusable="false"`));
+    }
+    assert.doesNotMatch(overview, /<bdi aria-hidden="true">0[1-7]<\/bdi>/);
+    assert.doesNotMatch(overview, /<svg[^>]*(?:onload|onclick)|<use\b/);
     const off = await get("section=fragment&lang=fa");
     assert.match(off, /href="\?section=fragment&amp;lang=fa" aria-current="page"/);
     assert.match(off, /name="tls_fragment_len"[^>]* disabled>/);
@@ -526,7 +543,7 @@ function runTests() {
     assert.equal(decoy.headers.refresh, undefined);
     const main = await send(PANEL);
     assertPanel(main);
-    assert.match(main.html, /class="panel-page-link" href="\?scanner=1"[^>]*>IP Scanner<\/a>/);
+    assert.match(main.html, /class="panel-page-link" aria-label="IP Scanner" href="\?scanner=1"[^>]*><span class="panel-nav-icon"><svg[^>]*data-icon="search"[^>]*aria-hidden="true"[\s\S]*?<\/svg><\/span>IP Scanner<\/a>/);
     assert.match((await send(`${PANEL}?section=clean&lang=fa`)).html, /class="scan-launch"[^>]*href="\?scanner=1&amp;tab=clean&amp;lang=fa"/);
     assert.doesNotMatch(main.html, /id="ip-scanner"/);
 
@@ -644,7 +661,7 @@ function runTests() {
     const cleanPaused = await send(`${CLEAN_SCANNER}&poll=0`);
     assert.equal(cleanPaused.headers.refresh, undefined);
     assert.equal(scanState(cleanPaused.html), "running");
-    assert.match(cleanPaused.html, /href="\?scanner=1&amp;tab=clean&amp;poll=0">Check progress<\/a>/);
+    assert.match(cleanPaused.html, /href="\?scanner=1&amp;tab=clean&amp;poll=0"><svg[^>]*data-icon="refresh"[\s\S]*?<\/svg>Check progress<\/a>/);
     assert.doesNotMatch(cleanPaused.html, /name="scan_pick"|id="scan-resolvers-title"/);
     const cleanCancel = scanForm(cleanPaused.html, "cancel", "clean");
     const cleanRunningJob = field(cleanCancel, "scan_job");
