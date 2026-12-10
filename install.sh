@@ -66,7 +66,8 @@ install -d -m 755 "${APP_DIR}"
 install -d -m 750 /etc/tunnelgosha
 RELAY_MODULES=(server.mjs outbound.mjs outbound-reality.mjs reality-runtime.mjs relay.mjs relay-websocket.mjs
   local-ca.mjs scanner.mjs scanner-panel.mjs panel-icons.mjs vazirmatn.woff2 vazirmatn.OFL.txt
-  build-seal.mjs update.mjs update-network.mjs update-install.mjs update-control.mjs outbound-aether.mjs aether-runtime.mjs)
+  build-seal.mjs update.mjs update-network.mjs update-install.mjs update-control.mjs
+  outbound-aether.mjs aether-runtime.mjs aether-warp.mjs aether-scan.mjs outbound-panel.mjs)
 
 # Checkouts store modules in src/; the installed reconfigurator uses the flat app directory.
 MODULE_DIR=""
@@ -477,6 +478,7 @@ User=tunnelgosha
 Group=tunnelgosha
 WorkingDirectory=${APP_DIR}
 Environment=ENV_FILE=${ENV_PATH}
+Environment=TUNNELGOSHA_MANAGED_SYSTEMD=1
 ExecStart=${NODE_BIN} ${APP_DIR}/server.mjs
 Restart=always
 RestartSec=3

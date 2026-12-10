@@ -1,15 +1,20 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { AETHER_LOOPBACK, buildAetherArgs, validAetherBin, validAetherSocksPort } from "./outbound-aether.mjs";
+import { readWarpStatus, stageWarpConfig } from "./aether-warp.mjs";
+import {
+  AETHER_LOOPBACK, aetherAuxListeners, aetherChildCommand, aetherChildOptions, aetherExecutableIdentity,
+  buildAetherArgs, inspectAetherCli, validAetherBin, validAetherSocksPort
+} from "./outbound-aether.mjs";
 
 const STARTUP_MS = 180000;
 const IDLE_MS = 15000;
-const SETPRIV = "/usr/bin/setpriv";
+const LAST_CONNECTION_BYTES = 4096;
+const quickConnections = new Map();
 const running = new Set();
 const failure = (code) => Object.assign(new Error(code), { code });
 
@@ -22,27 +27,61 @@ function loopbackProxy(port) {
   return Object.freeze({ scheme: "socks5h", host: AETHER_LOOPBACK, port, auth: null });
 }
 
-function needsSetpriv() {
-  if (process.platform !== "linux") return false;
-  try {
-    if (/^NoNewPrivs:[ \t]+1$/m.test(fs.readFileSync("/proc/thread-self/status", "utf8"))) return false;
-  } catch {}
-  try {
-    const stat = fs.lstatSync(SETPRIV);
-    if (!stat.isFile() || stat.uid !== 0 || (stat.mode & 0o6022)) throw new Error();
-    fs.accessSync(SETPRIV, fs.constants.X_OK);
-    return true;
-  } catch {
-    throw failure("ERR_TG_AETHER_SANDBOX");
-  }
+async function reservePort(port) {
+  const reservation = net.createServer((socket) => socket.destroy()).listen({ port, host: AETHER_LOOPBACK, exclusive: true });
+  await once(reservation, "listening");
+  return reservation;
 }
 
-async function reservePort(port) {
-  const reservation = net.createServer((socket) => socket.destroy()).listen(port, AETHER_LOOPBACK);
-  await once(reservation, "listening");
-  const address = reservation.address();
-  await new Promise((resolve, reject) => reservation.close((error) => error ? reject(error) : resolve()));
-  return address.port;
+function warpGeneration(readStatus, dir) {
+  const status = readStatus(dir);
+  if (status.state === "invalid") throw failure("ERR_TG_AETHER_WARP_STATE");
+  return status.generation;
+}
+
+function runtimeKey(cfg, executable, generation) {
+  return JSON.stringify([cfg.aetherBin, executable, cfg.aetherStateDir, generation, cfg.aetherProfile]);
+}
+
+function rememberGateway(file, key) {
+  let fd;
+  try {
+    const lookup = fs.lstatSync(file);
+    if (!lookup.isFile() || lookup.nlink !== 1 || lookup.size > LAST_CONNECTION_BYTES) return;
+    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.dev !== lookup.dev || stat.ino !== lookup.ino) return;
+    const bytes = Buffer.alloc(LAST_CONNECTION_BYTES + 1);
+    let length = 0;
+    while (length < bytes.length) {
+      const n = fs.readSync(fd, bytes, length, bytes.length - length, null);
+      if (!n) break;
+      length += n;
+    }
+    if (!length || length > LAST_CONNECTION_BYTES) return;
+    const text = bytes.toString("utf8", 0, length);
+    const peer = /^peer = "(?:\[([0-9a-f:.]+)\]|([0-9.]+)):([1-9][0-9]{0,4})"$/im.exec(text);
+    if (!peer || Number(peer[3]) > 65535 || (peer[1] ? !net.isIPv6(peer[1]) : !net.isIPv4(peer[2]))) return;
+    const profile = /^profile = "[a-z-]{0,32}"$/m.exec(text)?.[0];
+    const carrier = /^carrier = "(?:masque-h[23]|wireguard)"$/m.exec(text)?.[0];
+    quickConnections.delete(key);
+    if (quickConnections.size >= 32) quickConnections.delete(quickConnections.keys().next().value);
+    quickConnections.set(key, { text: [peer[0], profile, carrier, ""].filter((line) => line !== undefined).join("\n"), expires: Date.now() + 3600000 });
+  } catch { /* Quick reconnect is a hint; the core can rerun its validated discovery. */ }
+  finally { if (fd !== undefined) fs.closeSync(fd); }
+}
+
+async function waitForHelp(help, signal) {
+  let abort;
+  try {
+    return await Promise.race([help, new Promise((_, reject) => {
+      abort = () => reject(signal.reason);
+      signal.addEventListener("abort", abort, { once: true });
+      if (signal.aborted) abort();
+    })]);
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
 }
 
 function socksReady(port, signal) {
@@ -70,66 +109,112 @@ function socksReady(port, signal) {
   });
 }
 
-export async function launchAether(cfg, managed = false, { spawnChild = spawn, signal, startupMs = STARTUP_MS } = {}) {
-  if (!cfg.aetherBin) throw failure("ERR_TG_AETHER_MISSING");
-  if (process.getuid?.() === 0 || process.geteuid?.() === 0) throw failure("ERR_TG_AETHER_ROOT");
+export async function launchAether(cfg, managed = false, {
+  spawnChild = spawn, execHelp, signal, startupMs = STARTUP_MS, readStatus = readWarpStatus, stageConfig = stageWarpConfig,
+  expectedExecutable, expectedGeneration
+} = {}) {
+  signal?.throwIfAborted();
+  const executable = aetherExecutableIdentity(cfg.aetherBin);
+  if (expectedExecutable !== undefined && expectedExecutable !== executable) throw failure("ERR_TG_AETHER_EXECUTABLE");
   if (managed && !validAetherSocksPort(cfg.aetherSocksPort)) throw failure("ERR_TG_AETHER_PORT");
-  signal?.throwIfAborted();
-  try {
-    if (!validAetherBin(cfg.aetherBin)) throw new Error();
-    const stat = fs.statSync(cfg.aetherBin);
-    if (!stat.isFile() || (stat.mode & 0o6000)) throw new Error();
-    fs.accessSync(cfg.aetherBin, fs.constants.X_OK);
-  } catch {
-    throw failure("ERR_TG_AETHER_EXECUTABLE");
-  }
-  const setpriv = needsSetpriv();
+  const { aetherBin, aetherStateDir, aetherProfile } = cfg;
+  const timeout = AbortSignal.timeout(startupMs);
+  const startup = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  const reservations = [];
+  const releasePorts = () => Promise.all(reservations.splice(0).map((server) => new Promise((resolve) => server.close(resolve))));
 
-  let proxy;
-  try {
-    // Refuse a pre-existing listener in managed launch mode, rather than probing it as our child.
-    proxy = loopbackProxy(await reservePort(managed ? cfg.aetherSocksPort : 0));
-  } catch {
-    throw failure("ERR_TG_AETHER_BIND");
-  }
-  signal?.throwIfAborted();
-
-  let directory, child;
+  let directory, child, proxy, group, treeTool, quickPath, quickKey;
   const cleanup = () => {
-    if (directory) try { fs.rmSync(directory, { recursive: true, force: true }); } catch {}
+    if (directory) try { fs.rmSync(directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }); } catch {}
   };
   try {
-    directory = fs.mkdtempSync(join(tmpdir(), "tg-aether-"));
-    const args = buildAetherArgs(cfg.aether, { port: proxy.port, configPath: join(directory, "aether.toml") });
-    const env = { HOME: directory, TMPDIR: directory };
-    if (process.platform === "win32") {
-      Object.assign(env, { USERPROFILE: directory, TEMP: directory, TMP: directory });
-      for (const key of ["SystemRoot", "WINDIR"]) if (process.env[key]) env[key] = process.env[key];
+    // Hold the listener ports during discovery and credential staging, then hand them to the child.
+    try { reservations.push(await reservePort(managed ? cfg.aetherSocksPort : 0)); }
+    catch { throw failure("ERR_TG_AETHER_BIND"); }
+    proxy = loopbackProxy(reservations[0].address().port);
+    startup.throwIfAborted();
+    const cli = await waitForHelp(inspectAetherCli(aetherBin, aetherProfile.cliStyle, { execHelp }), startup);
+    try {
+      for (const _ of aetherAuxListeners(aetherProfile)) reservations.push(await reservePort(0));
+    } catch { throw failure("ERR_TG_AETHER_BIND"); }
+    startup.throwIfAborted();
+    directory = fs.mkdtempSync(join(fs.realpathSync(tmpdir()), "tg-aether-"));
+    const generation = expectedGeneration === undefined ? warpGeneration(readStatus, aetherStateDir) : expectedGeneration;
+    const options = { ...aetherChildOptions(directory), stdio: "ignore" };
+    if (generation) options.env.AETHER_REPROVISION = "0";
+    const runtimeEnv = {};
+    let configPath;
+    try {
+      configPath = stageConfig(aetherStateDir, directory, {
+        protocol: aetherProfile.protocol, style: cli.style, expectedGeneration: generation, runtimeEnv
+      });
+    } catch (error) {
+      const kind = ["CHANGED", "EXPIRED", "SCOPE"].find((key) => error?.code === `ERR_TG_WARP_${key}`) || "STATE";
+      throw failure(`ERR_TG_AETHER_WARP_${kind}`);
     }
-    child = spawnChild(setpriv ? SETPRIV : cfg.aetherBin, setpriv ? ["--no-new-privs", "--", cfg.aetherBin, ...args] : args,
-      { cwd: directory, env, shell: false, stdio: "ignore", windowsHide: true });
-  } catch {
+    const auxPorts = reservations.slice(1).map((server) => server.address().port);
+    const args = buildAetherArgs(aetherProfile, { port: proxy.port, configPath, cli, auxPorts });
+    const [file, childArgs] = aetherChildCommand(aetherBin, args);
+    const assigned = /^([0-9.]+):(443|2408)$/.exec(runtimeEnv.AETHER_TEAM_ENDPOINT);
+    if (generation && assigned && net.isIPv4(assigned[1]) && aetherProfile.family !== "6" && !aetherProfile.peer) {
+      options.env.AETHER_TEAM_ENDPOINT = assigned[0];
+    }
+    if (auxPorts.length > 0 || aetherProfile.exitNode === "custom" || aetherProfile.dialMode || aetherProfile.finalmask) {
+      if (process.platform === "win32") {
+        if (!validAetherBin(options.env.SystemRoot)) throw failure("ERR_TG_AETHER_SANDBOX");
+        treeTool = join(options.env.SystemRoot, "System32", "taskkill.exe");
+        if (!fs.statSync(treeTool, { throwIfNoEntry: false })?.isFile()) throw failure("ERR_TG_AETHER_SANDBOX");
+      } else group = options.detached = true;
+    }
+    const { protocol, peer, quickReconnect } = aetherProfile;
+    if (quickReconnect && !peer && ["wg", "masque", "masque-h2"].includes(protocol)) {
+      // The core still verifies the cached gateway on every new tunnel; no identity files are retained here.
+      quickPath = join(directory, `${basename(configPath, ".toml")}${protocol === "wg" ? "" : "-masque"}-lastconn.toml`);
+      quickKey = runtimeKey(cfg, executable, generation);
+      const cached = quickConnections.get(quickKey);
+      if (cached?.expires > Date.now()) fs.writeFileSync(quickPath, cached.text, { mode: 0o600, flag: "wx" });
+    }
+    await releasePorts();
+    startup.throwIfAborted();
+    if (aetherExecutableIdentity(aetherBin) !== executable) throw failure("ERR_TG_AETHER_EXECUTABLE");
+    if (warpGeneration(readStatus, aetherStateDir) !== generation) throw failure("ERR_TG_AETHER_WARP_CHANGED");
+    child = spawnChild(file, childArgs, options);
+  } catch (error) {
+    await releasePorts();
     cleanup();
+    signal?.throwIfAborted();
+    if (typeof error?.code === "string" && error.code.startsWith("ERR_TG_AETHER_")) throw error;
     throw failure("ERR_TG_AETHER_START");
   }
 
   const ended = new AbortController();
-  let spawned = false;
+  let spawned = false, ready = false;
   let killTimer;
-  const forceStop = () => { child.kill("SIGKILL"); cleanup(); };
+  const kill = (how) => {
+    if (group && child.pid) try { process.kill(-child.pid, how); return; } catch {}
+    if (treeTool && child.pid && child.exitCode === null && child.signalCode === null) {
+      const result = spawnSync(treeTool, ["/PID", String(child.pid), "/T", "/F"],
+        { ...aetherChildOptions(directory), stdio: "ignore", timeout: 1000 });
+      if (result.status === 0) return;
+    }
+    child.kill(how);
+  };
+  const forceStop = () => { kill("SIGKILL"); cleanup(); };
   const runner = {
     proxy, dead: false,
     stop() {
       if (runner.dead) return;
       markDead();
-      child.kill();
-      killTimer = setTimeout(() => child.kill("SIGKILL"), 1000);
+      kill("SIGTERM");
+      killTimer = setTimeout(() => kill("SIGKILL"), 1000);
       killTimer.unref();
     },
     exited: new Promise((resolve) => child.once("close", (code) => {
       markDead();
       clearTimeout(killTimer);
       running.delete(forceStop);
+      if (group && child.pid) try { process.kill(-child.pid, "SIGKILL"); } catch {}
+      if (ready && quickPath) rememberGateway(quickPath, quickKey);
       cleanup();
       resolve(code);
     }))
@@ -142,11 +227,12 @@ export async function launchAether(cfg, managed = false, { spawnChild = spawn, s
   child.once("spawn", () => { spawned = true; });
   child.once("exit", markDead);
   child.on("error", markDead); // Never expose child output, arguments, or OS errors.
-  const deadline = AbortSignal.any([ended.signal, AbortSignal.timeout(startupMs), ...(signal ? [signal] : [])]);
+  const deadline = AbortSignal.any([ended.signal, startup]);
   try {
     while (!deadline.aborted) {
       // Aether can bind its listener before its tunnel is able to speak SOCKS.
       if (spawned && await socksReady(proxy.port, deadline) && !deadline.aborted) {
+        ready = true;
         if (!managed) child.unref();
         return runner;
       }
@@ -159,12 +245,14 @@ export async function launchAether(cfg, managed = false, { spawnChild = spawn, s
   throw failure("ERR_TG_AETHER_START");
 }
 
-export function createAetherRuntime({ spawnChild, startupMs, idleMs = IDLE_MS } = {}) {
+export function createAetherRuntime({ spawnChild, execHelp, startupMs, idleMs = IDLE_MS, readStatus = readWarpStatus, stageConfig } = {}) {
   const states = new Map();
   return async function acquire(cfg, signal, shutdown) {
     signal.throwIfAborted();
     if (cfg.aetherSocksPort) return { proxy: loopbackProxy(cfg.aetherSocksPort), release() {} };
-    const key = JSON.stringify([cfg.aetherBin, cfg.aether]);
+    const executable = aetherExecutableIdentity(cfg.aetherBin);
+    const generation = warpGeneration(readStatus, cfg.aetherStateDir);
+    const key = runtimeKey(cfg, executable, generation);
     let state = states.get(key);
     if (!state) {
       const startup = new AbortController();
@@ -178,7 +266,8 @@ export function createAetherRuntime({ spawnChild, startupMs, idleMs = IDLE_MS } 
         if (entry.runner) entry.runner.stop();
         else startup.abort();
       };
-      entry.ready = launchAether(cfg, false, { spawnChild, startupMs, signal: startup.signal }).then((runner) => {
+      entry.ready = launchAether(cfg, false, { spawnChild, execHelp, startupMs, signal: startup.signal, readStatus, stageConfig,
+        expectedExecutable: executable, expectedGeneration: generation }).then((runner) => {
         entry.runner = runner;
         void runner.exited.then(entry.forget);
         if (startup.signal.aborted) runner.stop();

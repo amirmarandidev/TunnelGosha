@@ -246,21 +246,23 @@ test("the explicit install action uses an authenticated release selection over t
 });
 
 test("the bilingual outbound panel edits child Aether profiles but not managed service settings", async (t) => {
-  const child = await startPanel(t, { updateOptions: false }, { AETHER_BIN: process.execPath, OUTBOUND_MODE: "direct" });
-  const section = `${PANEL}?section=outbound`;
+  const child = await startPanel(t, { updateOptions: false }, { OUTBOUND_MODE: "direct" });
+  const section = `${PANEL}?section=outbound&mode=aether&lang=fa`;
   const editor = await child(section);
-  assert.match(editor.body, /<option value="aether">Aether Core<\/option>/);
-  assert.match(editor.body, /<option value="masque-h2">masque-h2<\/option>/);
+  assert.match(editor.body, /mode=aether&amp;lang=fa" aria-current="true">Aether Core<\/a>/);
+  assert.match(editor.body, /<option value="masque-h2">masque-h2 \(MASQUE HTTP\/2\)<\/option>/);
   assert.ok(!editor.body.includes(process.execPath));
   const save = (get, form) => get(`${section}&save=1`, form);
-  const fields = { _csrf: csrf(editor.body), outbound_mode: "aether", aether_protocol: "masque-h2" };
-  assert.equal((await save(child, { ...fields, aether_peer: "192.0.2.2:443 --bind 0.0.0.0:1080" })).headers.location, "?section=outbound&saved=invalid");
-  assert.equal((await save(child, fields)).headers.location, "?section=outbound&saved=ok_mem");
-  assert.match((await child(`${PANEL}?lang=fa`)).body, /خروجی Aether[\s\S]*?Aether Core \(masque-h2\)/);
+  const fields = { _csrf: csrf(editor.body), outbound_action: "save", aether_protocol: "masque-h2" };
+  const redirect = (state) => `?section=outbound&mode=aether&saved=${state}&lang=fa`;
+  assert.equal((await save(child, { ...fields, aether_address: "192.0.2.2 --bind 0.0.0.0", aether_port: "443" })).headers.location, redirect("invalid"));
+  assert.equal((await save(child, fields)).headers.location, redirect("ok_mem"));
+  assert.match((await child(section)).body, /<option value="masque-h2" selected>/);
 
-  const managed = await startPanel(t, { updateOptions: false }, { AETHER_SOCKS_PORT: "19050", OUTBOUND_MODE: "aether" });
+  const managed = await startPanel(t, { updateOptions: false }, { AETHER_SOCKS_PORT: "19050", OUTBOUND_MODE: "aether", TUNNELGOSHA_MANAGED_SYSTEMD: "1" });
   const status = await managed(section);
   assert.match(status.body, /sudo tunnelgosha aether set/);
-  assert.doesNotMatch(status.body, /name="aether_protocol"/);
-  assert.equal((await save(managed, { ...fields, _csrf: csrf(status.body) })).headers.location, "?section=outbound&saved=invalid");
+  assert.match(status.body, /name="aether_protocol"/);
+  assert.match(status.body, /name="outbound_action" value="save" disabled>/);
+  assert.equal((await save(managed, { ...fields, _csrf: csrf(status.body) })).headers.location, redirect("invalid"));
 });

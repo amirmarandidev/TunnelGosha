@@ -4,7 +4,7 @@ import { once } from "node:events";
 import fs from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { buildRealityConfig } from "./outbound-reality.mjs";
 
@@ -20,10 +20,28 @@ export function managedRealityProxy(cfg) {
   return { scheme: "socks5", host: loopback, port: cfg.xraySocksPort, user: "tg", password, auth: true };
 }
 
+export function validXrayBin(bin) {
+  return typeof bin === "string" && !/[^\x20-\x7e]/.test(bin) && isAbsolute(bin) &&
+    (process.platform !== "win32" || /^[a-z]:[\\/][^:]*$/i.test(bin));
+}
+
+export function xrayExecutable(bin) {
+  if (!validXrayBin(bin)) return false;
+  try {
+    const stat = fs.statSync(bin);
+    if (!stat.isFile() || (stat.mode & 0o6000)) return false;
+    fs.accessSync(bin, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function startXray(cfg, address, managed = false) {
   const failure = (code) => Object.assign(new Error(code), { code });
   if (!cfg.xrayBin) throw failure("ERR_TG_XRAY_MISSING");
   if (process.getuid?.() === 0) throw failure("ERR_TG_XRAY_ROOT");
+  if (!xrayExecutable(cfg.xrayBin)) throw failure("ERR_TG_XRAY_EXECUTABLE");
   let proxy;
   if (managed) {
     proxy = managedRealityProxy(cfg);

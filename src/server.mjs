@@ -30,8 +30,13 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { activeOutboundMode, createOutbound, DNS_MODES, launchAether, launchReality, loadOutboundConfig, OUTBOUND_MODES, resolveOutbound, TLS_FRAGMENT_MODES } from "./outbound.mjs";
-import { AETHER_NOIZE_PROFILES, AETHER_PROTOCOLS, AETHER_SCANS } from "./outbound-aether.mjs";
+import { activeOutboundMode, createOutbound, DNS_MODES, launchAether, launchReality, loadOutboundConfig, OUTBOUND_MODES, readProxy, resolveOutbound, TLS_FRAGMENT_MODES } from "./outbound.mjs";
+import { AETHER_FIELDS, aetherEnv, buildAetherArgs, inspectAetherCli } from "./outbound-aether.mjs";
+import { scanAetherEndpoint } from "./aether-scan.mjs";
+import { clearWarpKeys, enrollWarpKeys, readWarpStatus } from "./aether-warp.mjs";
+import { OUTBOUND_PANEL_CSS, outboundPanelSettings, renderOutboundPanel } from "./outbound-panel.mjs";
+import { parseRealityUrl } from "./outbound-reality.mjs";
+import { xrayExecutable } from "./reality-runtime.mjs";
 import { createRelayCarrier, HOP_HTTP_UP_LIMIT, hopRoute, loadRelayConfig, MAX_RELAY_MESSAGE, parseRelayPing, parseRelayProtocol, RELAY_TRANSPORTS } from "./relay.mjs";
 import { acceptRelayWebSocket, validateRelayWebSocket } from "./relay-websocket.mjs";
 import { initLocalCa, readLocalCa, readLocalTls } from "./local-ca.mjs";
@@ -48,7 +53,7 @@ const MAX_WS_HEADER_BYTES = 16384;
 const RELAY_PING_PATH = "/_tg_relay_ping";
 const DEFAULT_TRANSLATED_WS = 256;
 const UPDATE_INTERVAL_MS = 30 * 60 * 1000;
-const AETHER_FIELDS = ["AETHER_PROTOCOL", "AETHER_SCAN", "AETHER_FRAGMENT", "AETHER_NOIZE", "AETHER_PEER", "AETHER_GOOL_PEER"];
+const CORE_PATH_FIELDS = ["XRAY_BIN", "XRAY_SOCKS_PORT", "AETHER_BIN", "AETHER_SOCKS_PORT", "AETHER_CLI_STYLE", "AETHER_STATE_DIR"];
 const FORWARD_PUBLIC_HEADERS = ["accept", "accept-language", "user-agent", "if-none-match", "if-modified-since"];
 const FORWARD_CARRIER_HEADERS = ["authorization", "content-type", "content-length", "x-up-seq", "x-down-cursor"];
 
@@ -228,7 +233,9 @@ function readSystemUpdateEnv(file) {
  */
 export function updateDotEnvFile(filePath, updates) {
   if (!filePath) return false;
-  const existing = fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf8") : "";
+  const previous = fs.lstatSync(filePath, { throwIfNoEntry: false });
+  if (previous && !previous.isFile()) throw new Error("The environment file must be a regular file.");
+  const existing = previous ? fs.readFileSync(filePath, "utf8") : "";
   const lines = existing ? existing.split(/\r?\n/) : [];
   const handled = new Set();
   const out = [];
@@ -259,8 +266,7 @@ export function updateDotEnvFile(filePath, updates) {
   while (out.length > 0 && out[out.length - 1] === "") out.pop();
   const payload = out.join("\n") + "\n";
   const tmpPath = `${filePath}.tmp.${crypto.randomBytes(8).toString("hex")}`;
-  const previous = fs.statSync(filePath, { throwIfNoEntry: false });
-  const fd = fs.openSync(tmpPath, "wx", previous ? previous.mode & 0o777 : 0o600);
+  const fd = fs.openSync(tmpPath, "wx", 0o600);
   try {
     try {
       fs.writeFileSync(fd, payload);
@@ -462,6 +468,9 @@ export function loadConfig(envInput = process.env, { allowHttpInTests = false } 
     proxySecret,
     panelKey,
     envFile: String(merged.ENV_FILE || "").trim(),
+    managedSystemd: merged.TUNNELGOSHA_MANAGED_SYSTEMD === "1" || (process.platform === "linux" &&
+      path.resolve(String(merged.ENV_FILE || ".env")) === "/etc/tunnelgosha/.env"),
+    allowHttpInTests,
     updateCheckRoute: updateCheckRoute(merged),
     relayKey,
     listenHost,
@@ -793,12 +802,9 @@ function outboundEnv(cfg) {
     UPSTREAM_PROXY: cfg.upstreamProxy?.value || "",
     UPSTREAM_REALITY_URL: cfg.upstreamRealityUrl,
     UPSTREAM_REALITY_CLEAN_IP: cfg.realityCleanIp,
-    AETHER_PROTOCOL: cfg.aether?.protocol || "masque",
-    AETHER_SCAN: cfg.aether?.scan || "",
-    AETHER_FRAGMENT: String(!!cfg.aether?.fragment),
-    AETHER_NOIZE: cfg.aether?.noize || "",
-    AETHER_PEER: cfg.aether?.peer || "",
-    AETHER_GOOL_PEER: cfg.aether?.goolPeer || "",
+    XRAY_BIN: cfg.xrayBin,
+    XRAY_SOCKS_PORT: cfg.xraySocksPort || "",
+    ...aetherEnv(cfg),
     TLS_FRAGMENT_MODE: cfg.tlsFragmentMode,
     TLS_FRAGMENT_LEN: formatRange(cfg.tlsFragmentLen),
     TLS_FRAGMENT_DELAY_MS: formatRange(cfg.tlsFragmentDelayMs)
@@ -1004,32 +1010,197 @@ export async function runDoctor(cfg, opts = {}) {
   }
 }
 
-async function testOutboundConnection(cfg, mode) {
-  const reality = mode === "reality";
-  if (reality ? !cfg.upstreamReality || !cfg.xrayBin : !cfg.aether) return false;
-  const selected = { ...cfg, outboundMode: mode };
-  const route = reality && cfg.relayTransport === "hop" ? hopRoute(selected) : selected;
+async function testOutboundConnection(cfg, mode, { active = false, signal, maxMs = 195000 } = {}) {
+  const started = performance.now();
+  const selected = active ? cfg : { ...cfg, outboundMode: mode };
+  const actual = activeOutboundMode(selected);
+  const result = (ok, tls, reason) => ({ ok, tls, reason, mode: actual, ms: Math.round(performance.now() - started) });
+  if ((actual === "reality" && (!cfg.upstreamReality || (!cfg.xraySocksPort && !cfg.xrayBin))) ||
+      (actual === "aether" && !cfg.aether) || (actual === "proxy" && !cfg.upstreamProxy)) {
+    return result(false, false, "Route is not configured");
+  }
+  const route = (active || mode === "reality") && cfg.relayTransport === "hop" ? hopRoute(selected) : selected;
   const outbound = createOutbound(route);
-  const managed = reality ? cfg.xraySocksPort : cfg.aetherSocksPort;
-  const timeoutMs = !reality && !managed ? 195000 : 10000;
-  const signal = AbortSignal.timeout(timeoutMs);
+  const managed = actual === "reality" ? cfg.xraySocksPort : actual === "aether" && cfg.aetherSocksPort;
+  const timeoutMs = Math.min(maxMs, actual === "aether" && !managed ? 195000 : 10000);
+  const deadline = AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(signal ? [signal] : [])]);
   try {
-    while (!signal.aborted) {
+    while (!deadline.aborted) {
       try {
-        const socket = await outbound.connect({ signal, timeoutMs });
+        const socket = await outbound.connect({ signal: deadline, timeoutMs });
+        const verified = route.upstreamIsHttps && socket.authorized;
         socket.destroy();
-        return true;
+        return result(verified || !route.upstreamIsHttps, verified);
       } catch (error) {
-        if (!managed || error.code !== "ERR_TG_PROXY_UNREACHABLE") return false;
-        await delay(150, undefined, { signal });
+        if (!managed || error.code !== "ERR_TG_PROXY_UNREACHABLE") {
+          return result(false, false, typeof error.code === "string" && /^[A-Z][A-Z0-9_]{1,63}$/.test(error.code) ? error.code : "Connection failed");
+        }
+        await delay(150, undefined, { signal: deadline });
       }
     }
-    return false;
   } catch {
-    return false;
   } finally {
     outbound.destroy();
   }
+  return result(false, false, "Connection timed out");
+}
+
+function outboundPanelPolicy(cfg, mode) {
+  let writable = !cfg.envFile;
+  if (cfg.envFile) {
+    try {
+      const file = fs.lstatSync(cfg.envFile, { throwIfNoEntry: false });
+      if (!file || (file.isFile() && (file.mode & 0o222))) {
+        fs.accessSync(path.dirname(cfg.envFile), fs.constants.W_OK | fs.constants.X_OK);
+        if (file) fs.accessSync(cfg.envFile, fs.constants.W_OK);
+        writable = true;
+      }
+    } catch {}
+  }
+  const managed = mode === "reality" ? cfg.xraySocksPort : mode === "aether" ? cfg.aetherSocksPort : 0;
+  return { writable, coreWritable: writable && !!cfg.envFile && !cfg.managedSystemd && process.getuid?.() !== 0,
+    profileLocked: !writable || (!!managed && cfg.managedSystemd) };
+}
+
+async function probeSocksListener(port, method) {
+  const signal = AbortSignal.timeout(350);
+  const socket = net.connect({ host: "127.0.0.1", port, signal });
+  try {
+    await new Promise((resolve, reject) => {
+      socket.once("connect", resolve).once("error", reject).once("close", reject);
+    });
+    return await new Promise((resolve) => {
+      let first;
+      socket.once("close", () => resolve(false));
+      socket.on("data", (chunk) => {
+        const second = first === undefined ? chunk[1] : chunk[0];
+        first ??= chunk[0];
+        if (second !== undefined) resolve(first === 5 && second === method);
+      });
+      socket.write(Buffer.from([5, 1, method]));
+    });
+  } catch {
+    return false;
+  } finally {
+    socket.destroy();
+  }
+}
+
+function executableFile(bin) {
+  try {
+    const stat = fs.statSync(bin);
+    fs.accessSync(bin, fs.constants.X_OK);
+    return stat.isFile() && !(stat.mode & 0o6000);
+  } catch { return false; }
+}
+
+async function outboundPanelView(cfg, mode, details = {}) {
+  const draft = details.draft || cfg;
+  const view = { mode, readiness: {}, ...outboundPanelPolicy(cfg, mode), ...details };
+  const canLaunch = process.getuid?.() !== 0 && process.geteuid?.() !== 0;
+  if (mode === "auto" || mode === "reality") {
+    const executable = xrayExecutable(draft.xrayBin);
+    view.readiness.reality = { executable, configured: !!cfg.upstreamReality,
+      ready: !!cfg.upstreamReality && (cfg.xraySocksPort ? await probeSocksListener(cfg.xraySocksPort, 2) : executable && canLaunch) };
+    if (!draft.xrayBin && xrayExecutable("/usr/local/bin/xray")) view.binaries = { reality: "/usr/local/bin/xray" };
+  }
+  if (mode === "auto" || mode === "aether") {
+    const executable = executableFile(draft.aetherBin);
+    view.readiness.aether = { executable, configured: !!cfg.aether,
+      ready: !!cfg.aether && (cfg.aetherSocksPort ? await probeSocksListener(cfg.aetherSocksPort, 0) : executable && canLaunch) };
+    if (!draft.aetherBin && executableFile("/usr/local/bin/aether")) view.binaries = { ...view.binaries, aether: "/usr/local/bin/aether" };
+    if (mode === "aether") {
+      view.warp = readWarpStatus(cfg.aetherStateDir);
+      try {
+        if (executable && canLaunch && draft.aetherBin === cfg.aetherBin) {
+          view.cli = { ...await inspectAetherCli(draft.aetherBin, draft.aetherProfile.cliStyle), detected: true };
+        }
+        const state = path.join(draft.aetherStateDir, "aether.toml");
+        const args = buildAetherArgs(draft.aetherProfile, { port: draft.aetherSocksPort || 1819, configPath: state, cli: view.cli });
+        view.command = { text: `aether ${args.map((arg, i) => arg === state ? "<private-state>" : args[i - 1] === "--finalmask" ? "<redacted>" : arg).join(" ")}` };
+      } catch (error) {
+        view.command = { error: error.code === "ERR_TG_AETHER_CAPABILITY" ? error.message : "Could not inspect the executable or build a compatible argument list." };
+      }
+    }
+  }
+  view.readiness.direct = { configured: true, ready: true };
+  view.readiness.proxy = { configured: !!cfg.upstreamProxy, ready: !!cfg.upstreamProxy };
+  return view;
+}
+
+function warpFailureDetail(error) {
+  if (error?.code === "ERR_TG_WARP_TIMEOUT") {
+    return { en: "The enrollment deadline expired before a verified route completed.",
+      fa: "مهلت ثبت‌نام پیش از تکمیل یک مسیر تأییدشده به پایان رسید." };
+  }
+  if (error?.code === "ERR_TG_WARP_HTTP") {
+    if (error.status === 429) {
+      return { en: "Cloudflare rate-limited enrollment (HTTP 429); wait before retrying.",
+        fa: "کلودفلر ثبت‌نام را محدود کرد (HTTP 429)؛ پیش از تلاش دوباره صبر کنید." };
+    }
+    const status = Number.isInteger(error.status) ? ` (HTTP ${error.status})` : "";
+    return { en: `Cloudflare refused the enrollment request${status}; check the route and credentials.`,
+      fa: `کلودفلر درخواست ثبت‌نام را رد کرد${status === "" ? "" : ` (HTTP ${error.status})`}؛ مسیر و اطلاعات ثبت‌نام را بررسی کنید.` };
+  }
+  if (error?.code === "ERR_TG_WARP_NETWORK") {
+    if (error.detail === "dns") {
+      return { en: "No trusted resolver returned a usable API address (DNS/DoH resolution failed).",
+        fa: "هیچ resolver مورد اعتمادی نشانی قابل‌استفادهٔ API را برنگرداند (حل DNS/DoH ناموفق بود)." };
+    }
+    const strategy = typeof error.strategy === "string" && /^[a-z0-9:-]{1,32}$/i.test(error.strategy)
+      ? ` [${error.strategy}]` : "";
+    return { en: `The verified TLS handshake never completed after native anti-DPI escalation${strategy}.`,
+      fa: `دست‌دهی TLS تأییدشده پس از ارتقای ضدِفیلتر داخلی کامل نشد${strategy}.` };
+  }
+  return { en: "Check the registration route or credentials.",
+    fa: "مسیر یا اطلاعات ثبت‌نام را بررسی کنید." };
+}
+
+function enrollAetherWarp(cfg, { via = "direct", team, teamToken, license }, fixture, signal) {
+  if (via !== "direct" && via !== "outbound") throw new Error("Invalid WARP registration route.");
+  const fixtureOptions = cfg.allowHttpInTests && fixture ? { ...fixture, allowHttpInTests: true } : {};
+  const mode = activeOutboundMode(cfg);
+  // Explicit "outbound" stays fail-closed, except when the operator's chosen
+  // outbound mode is itself direct; that path uses the same built-in helper.
+  if (via === "direct" || mode === "direct") {
+    if (cfg.allowHttpInTests && fixture) {
+      return enrollWarpKeys(cfg.aetherStateDir, { ...fixtureOptions, team, teamToken, license, signal });
+    }
+    return enrollWarpKeys(cfg.aetherStateDir, {
+      direct: {
+        host: "api.cloudflareclient.com",
+        family: cfg.upstreamFamily,
+        upstreamDns: cfg.upstreamDns,
+        upstreamDoh: cfg.upstreamDoh?.href ?? "",
+        upstreamDohIp: cfg.upstreamDohIp,
+        upstreamIps: cfg.upstreamIps,
+        upstreamIp: cfg.upstreamIp,
+        tlsFragmentMode: cfg.tlsFragmentMode,
+        tlsFragmentLen: cfg.tlsFragmentLen,
+        tlsFragmentDelayMs: cfg.tlsFragmentDelayMs,
+        tcpBufferBytes: cfg.tcpBufferBytes,
+        allowHttpInTests: cfg.allowHttpInTests
+      },
+      team, teamToken, license, signal
+    });
+  }
+  const connect = async (url, { signal: requestSignal }) => {
+    const host = url.hostname.replace(/^\[|\]$/g, "");
+    const route = createOutbound({ ...cfg, upstreamHost: host, upstreamPort: Number(url.port || 443), upstreamIsHttps: false,
+      upstreamIp: "", upstreamDnsMode: cfg.upstreamDnsMode === "pool" ? "system" : cfg.upstreamDnsMode,
+      tlsFragmentMode: cfg.tlsFragmentMode, outboundMode: mode });
+    try {
+      const socket = await route.connect({ signal: requestSignal });
+      socket.once("close", () => route.destroy());
+      return socket;
+    } catch (error) {
+      route.destroy();
+      throw error;
+    }
+  };
+  return enrollWarpKeys(cfg.aetherStateDir, { ...fixtureOptions, team, teamToken, license, connect, signal,
+    ...(cfg.tlsFragmentMode === "off" ? {} : { antiDpi: { tlsFragmentMode: cfg.tlsFragmentMode,
+      tlsFragmentLen: cfg.tlsFragmentLen, tlsFragmentDelayMs: cfg.tlsFragmentDelayMs, tcpBufferBytes: cfg.tcpBufferBytes } }) });
 }
 
 // ---- Optional server-rendered Web Panel (served ONLY at /<PANEL_KEY>) ----
@@ -1107,8 +1278,7 @@ const PANEL_PAGES = {
     fields: ["TLS_FRAGMENT_MODE", "TLS_FRAGMENT_LEN", "TLS_FRAGMENT_DELAY_MS"] },
   relay: { name: ["Relay", "رله"], hint: ["Choose how the relay connects to ProxyGosha.", "روش اتصال رله به ProxyGosha را انتخاب کنید."],
     fields: ["RELAY_TRANSPORT", "RELAY_HOP_URL", "RELAY_HOP_IP", "RELAY_HOP_IPS", "HOP_FULL_PROXY"] },
-  outbound: { name: ["Outbound connection", "مسیر خروجی"], hint: ["Connect directly, through a proxy, through Reality, or through Aether Core.", "اتصال مستقیم، پروکسی، Reality یا Aether Core را مدیریت کنید."],
-    fields: ["OUTBOUND_MODE", "UPSTREAM_PROXY", "UPSTREAM_REALITY_URL", "UPSTREAM_REALITY_CLEAN_IP", ...AETHER_FIELDS] }
+  outbound: { name: ["Outbound connection", "مسیر خروجی"], hint: ["Edit or test each route without switching away from the active connection.", "هر مسیر را بدون تغییر اتصال فعال ویرایش یا آزمایش کنید."] }
 };
 
 const DOH_PRESETS = {
@@ -1121,7 +1291,7 @@ function panelParams(section, lang, flags = {}) {
   const query = new URLSearchParams();
   if (section !== "overview") query.set("section", section);
   for (const [key, value] of Object.entries(flags)) query.set(key, value);
-  if (lang === "fa") query.set("lang", "fa");
+  if (lang === "fa" || section === "outbound") query.set("lang", lang);
   return query;
 }
 
@@ -1129,7 +1299,7 @@ function fragmentControls(mode) {
   return { length: mode !== "off", delay: mode === "tcp" || mode === "both" };
 }
 
-function renderSettingsFields(cfg, section, lang, { fragment, preset, cleanIpField }) {
+function renderSettingsFields(cfg, section, lang, { fragment, preset, cleanIpField, outboundView, pageHref, csrf }) {
   const fa = lang === "fa";
   const t = (en, persian) => fa ? persian : en;
   const values = { ...outboundEnv(cfg), ...relayEnv(cfg), TUNNEL_PROFILE: cfg.profile, UPSTREAM_FAMILY: cfg.upstreamFamily, TCP_BUFFER_KB: cfg.tcpBufferOverrideKb || "" };
@@ -1201,24 +1371,8 @@ function renderSettingsFields(cfg, section, lang, { fragment, preset, cleanIpFie
       text("RELAY_HOP_IPS", t("Hop address list", "فهرست آی‌پی واسط"), "", 1536),
       clear("relay_hop_url", t("Remove saved hop address", "حذف نشانی ذخیره‌شدهٔ واسط")))}
       ${note(`${cfg.relayHopUrl ? `${privateHint} ` : ""}${t("WebSocket works without a Durable Object; HTTP relay methods require one.", "وب‌سوکت بدون Durable Object کار می‌کند؛ روش‌های HTTP به آن نیاز دارند.")}`)}`;
-    case "outbound": {
-      const aetherSettings = cfg.aetherSocksPort ? note(t("Aether is managed on loopback. Change its settings with sudo tunnelgosha aether set.", "Aether روی نشانی محلی مدیریت می‌شود. برای تغییر تنظیمات از خط فرمان استفاده کنید.")) :
-        cfg.aetherBin ? grid(select("AETHER_PROTOCOL", t("Protocol", "پروتکل"), AETHER_PROTOCOLS, AETHER_PROTOCOLS),
-          select("AETHER_SCAN", t("Endpoint scan", "اسکن مقصد"), ["", ...AETHER_SCANS], [t("Aether default", "پیش‌فرض Aether"), ...AETHER_SCANS]),
-          select("AETHER_FRAGMENT", t("Aether fragmentation", "فرگمنت Aether"), ["false", "true"], t(["Off", "On"], ["خاموش", "روشن"])),
-          select("AETHER_NOIZE", t("Noize profile", "پروفایل Noize"), ["", ...AETHER_NOIZE_PROFILES], [t("Aether default", "پیش‌فرض Aether"), ...AETHER_NOIZE_PROFILES]),
-          text("AETHER_PEER", t("Aether peer", "مقصد Aether"), "IP:port", 54),
-          text("AETHER_GOOL_PEER", t("Gool peer", "مقصد Gool"), "IP:port", 54)) :
-          note(t("Set AETHER_BIN to an operator-verified executable in the CLI or environment first.", "ابتدا مسیر فایل اجرایی تأییدشده را با AETHER_BIN در محیط یا خط فرمان تنظیم کنید."));
-      return `${grid(select("OUTBOUND_MODE", t("Connection type", "نوع اتصال"), OUTBOUND_MODES, t(["Automatic", "Direct", "Proxy", "Reality", "Aether Core"], ["خودکار", "مستقیم", "پروکسی", "Reality", "Aether Core"])),
-        secret("UPSTREAM_PROXY", t("Private proxy address", "نشانی خصوصی پروکسی"), "socks5h://127.0.0.1:1080", 2048),
-        clear("upstream_proxy", t("Remove saved proxy", "حذف پروکسی ذخیره‌شده")),
-        secret("UPSTREAM_REALITY_URL", t("Private Reality link", "پیوند خصوصی Reality"), "vless://...", 4096, !!cfg.xraySocksPort),
-        cfg.xraySocksPort ? "" : text("UPSTREAM_REALITY_CLEAN_IP", t("Reality server IP", "آی‌پی ثابت سرور Reality"), "", 47),
-        cfg.xraySocksPort ? "" : clear("upstream_reality_url", t("Remove saved Reality link", "حذف پیوند ذخیره‌شدهٔ Reality")))}
-        ${note(cfg.xraySocksPort ? t("Use the CLI to change a system-managed Reality link.", "برای تغییر پیوند Reality مدیریت‌شده، از خط فرمان استفاده کنید.") : privateHint)}
-        <h2 class="gsec">Aether Core</h2>${aetherSettings}`;
-    }
+    case "outbound":
+      return renderOutboundPanel(cfg, outboundView, { href: pageHref, lang, csrf, html: escapeHtml });
   }
 }
 
@@ -1268,8 +1422,8 @@ function renderCredit({ credit, wallets }, lang, nonce) {
     ${wallets.length ? `<div class="credit-wallets">${wallets.map(({ label, address }, i) => `<div class="credit-wallet">
       <label for="wallet-${i}"><bdi dir="ltr">${escapeHtml(label)}</bdi></label>
       <div class="credit-wallet-row"><input id="wallet-${i}" type="text" readonly spellcheck="false" dir="ltr" value="${escapeHtml(address)}">
-        <button class="navbtn" type="button" data-copy-wallet hidden>${fa ? "کپی نشانی" : "Click to Copy"}</button></div>
-      <span role="status" aria-live="polite"></span></div>`).join("")}</div><script nonce="${nonce}">${WALLET_COPY_SCRIPT}</script>` : ""}
+        ${nonce ? `<button class="navbtn" type="button" data-copy-wallet hidden>${fa ? "کپی نشانی" : "Click to Copy"}</button>` : ""}</div>
+      ${nonce ? '<span role="status" aria-live="polite"></span>' : ""}</div>`).join("")}</div>${nonce ? `<script nonce="${nonce}">${WALLET_COPY_SCRIPT}</script>` : ""}` : ""}
   </footer>`;
 }
 
@@ -1304,13 +1458,13 @@ function renderUpdateCard(update, csrf, lang) {
 }
 
 function renderPanelHtml(cfg, stats, startedAt, lang, savedState, doctorResult, dpiResult, {
-  runtime, nonce, update, section = "overview", scanner, formCfg = cfg, scanBack, review, fragment, preset
+  runtime, nonce, update, section = "overview", scanner, formCfg = cfg, scanBack, review, fragment, preset, outboundView
 } = {}) {
   const fa = lang === "fa";
   const csrf = issuePanelCsrf(runtime);
   const t = (en, persian) => fa ? persian : en;
   const href = (page, flags, locale = lang) => `?${escapeHtml(panelParams(page, locale, flags))}`;
-  const pageHead = `<!doctype html><html lang="${lang}" dir="${fa ? "rtl" : "ltr"}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${t("TunnelGosha Control Panel", "پنل مدیریت TunnelGosha")}</title><style nonce="${nonce}">${PANEL_CSS}${SCANNER_CSS}${PANEL_WORKSPACE_CSS}${PANEL_ICON_CSS}${fa ? PANEL_FA_CSS : ""}</style></head>`;
+  const pageHead = `<!doctype html><html lang="${lang}" dir="${fa ? "rtl" : "ltr"}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${t("TunnelGosha Control Panel", "پنل مدیریت TunnelGosha")}</title><style nonce="${nonce}">${PANEL_CSS}${SCANNER_CSS}${PANEL_WORKSPACE_CSS}${PANEL_ICON_CSS}${outboundView ? OUTBOUND_PANEL_CSS : ""}${fa ? PANEL_FA_CSS : ""}</style></head>`;
   if (scanner) return `${pageHead}<body>${renderScannerPanel({ ...scanner, lang, csrf })}</body></html>`;
 
   let banner = "";
@@ -1379,7 +1533,7 @@ function renderPanelHtml(cfg, stats, startedAt, lang, savedState, doctorResult, 
     <header><div class="panel-page-kicker">${t("Connection settings", "تنظیمات اتصال")}</div>
       <h1 id="panel-title">${panelIcon(section)}${pageName(section)}</h1><p class="muted">${PANEL_PAGES[section].hint[fa ? 1 : 0]}</p></header>
     ${review ? `<p class="muted" role="status">${t("Selected results are ready to review. Saving replaces the active address selection.", "نتیجه‌های انتخابی آمادهٔ بررسی‌اند. ذخیره، روش انتخاب نشانی فعلی را جایگزین می‌کند.")}</p>` : ""}
-    <form method="POST" action="${href(section, { save: "1", ...(fragment ? { fragment } : {}), ...(preset ? { preset } : {}) })}">
+    ${outboundView ? renderSettingsFields(cfg, section, lang, { outboundView, pageHref: href, csrf }) : `<form method="POST" action="${href(section, { save: "1", ...(fragment ? { fragment } : {}), ...(preset ? { preset } : {}) })}">
       <input type="hidden" name="_csrf" value="${escapeHtml(csrf)}"><input type="hidden" name="lang" value="${lang}">
       ${review ? ["UPSTREAM_FAMILY", section === "clean" ? "UPSTREAM_DNS_MODE" : "UPSTREAM_IP"].map((key) =>
         `<input type="hidden" name="${key.toLowerCase()}" value="${escapeHtml(review.tuning[key])}">`).join("") : ""}
@@ -1389,7 +1543,7 @@ function renderPanelHtml(cfg, stats, startedAt, lang, savedState, doctorResult, 
         ${section === "clean" && !review ? `<button class="navbtn" type="submit" name="activate_pool" value="1">${panelIcon("list")}${t("Save and use list", "ذخیره و استفاده از فهرست")}</button>` : ""}
         ${review || section === "dns" ? `<a class="navbtn" href="${review ? escapeHtml(review.back) : scannerHref}" aria-haspopup="dialog">${panelIcon("search")}${review ? t("Back to results", "بازگشت به نتایج") : t("Compare DNS services", "مقایسهٔ سرویس‌های DNS")}</a>` : ""}
       </div>
-    </form>
+    </form>`}
   </section>`;
 
   const doctorCard = doctorResult
@@ -1430,7 +1584,7 @@ ${doctorCard}
 ${renderDpiReport(dpiResult, csrf)}
 ${doctorResult || dpiResult ? "" : `<div class="gcard"><div class="gsec">${panelIcon("link")}${t("Telegram links", "لینک‌های تلگرام")}</div><p class="muted">${t("Export your Telegram link privately from the CLI.", "لینک تلگرام را به‌صورت خصوصی از خط فرمان دریافت کنید.")}</p></div>`}` : "";
 
-  const languageFlags = fragment ? { fragment } : preset ? { preset } : {};
+  const languageFlags = outboundView ? { mode: outboundView.mode } : fragment ? { fragment } : preset ? { preset } : {};
   return `${pageHead}<body>
 <input type="radio" name="l" id="l-en" hidden${fa ? "" : " checked"}><input type="radio" name="l" id="l-fa" hidden${fa ? " checked" : ""}>
 <div class="shell panel-shell">
@@ -1443,7 +1597,7 @@ ${doctorResult || dpiResult ? "" : `<div class="gcard"><div class="gsec">${panel
       <details class="panel-mobile-menu"><summary>${panelIcon(section)}${t("Sections", "بخش‌ها")} · ${pageName(section)}</summary>
         <nav aria-label="${t("Panel sections", "بخش‌های پنل")}">${menu}</nav></details>
     </aside>
-    <main class="panel-view">${banner}${update && (section === "overview" || update.report?.updateAvailable) ? renderUpdateCard(update, csrf, lang) : ""}${overview}${settings}${renderCredit(runtime.footer, lang, nonce)}</main>
+    <main class="panel-view">${banner}${update && (section === "overview" || (section !== "outbound" && update.report?.updateAvailable)) ? renderUpdateCard(update, csrf, lang) : ""}${overview}${settings}${renderCredit(runtime.footer, lang, outboundView ? null : nonce)}</main>
   </div>
 </div></body></html>`;
 }
@@ -1451,7 +1605,7 @@ ${doctorResult || dpiResult ? "" : `<div class="gcard"><div class="gsec">${panel
 /**
  * Creates a TunnelGosha relay server instance without binding it yet (call server.listen()).
  */
-export function createTunnelServer(config, { updateOptions, updateControl } = {}) {
+export function createTunnelServer(config, { updateOptions, updateControl, warpFixture, aetherScanFixture } = {}) {
   const panelRuntime = buildSealedRuntime(config.panelKey, config.relayKey);
   const updater = config.panelKey && updateOptions !== false ? configuredUpdater(config, updateOptions) : null;
   const update = { canInstall: !!updateControl };
@@ -1510,6 +1664,8 @@ export function createTunnelServer(config, { updateOptions, updateControl } = {}
   let dpiRun;
   let latestDpi;
   const scans = new Map();
+  const outboundDrafts = new Map();
+  let outboundJob;
 
   const carrierPaths = new Set([
     config.sessionPath,
@@ -1521,14 +1677,17 @@ export function createTunnelServer(config, { updateOptions, updateControl } = {}
   ]);
   const wsPaths = new Set([config.wsPath, "/api/v1/ws"]);
 
-  function prepareSettings(updates, forceProfile = false) {
+  function prepareSettings(updates, forceProfile = false, allowManagedDraft = false) {
+    const current = outboundEnv(config);
+    const changes = (keys) => keys.some((key) => Object.hasOwn(updates, key) && String(updates[key]).trim() !== String(current[key]));
+    if (!outboundPanelPolicy(config).coreWritable && changes(CORE_PATH_FIELDS)) throw new Error("Use the operator CLI to configure cores.");
+    if (config.managedSystemd && config.xraySocksPort && changes(["UPSTREAM_REALITY_URL", "UPSTREAM_REALITY_CLEAN_IP"])) {
+      throw new Error("Change managed Reality with the CLI.");
+    }
     const values = {
-      ...outboundEnv(config),
+      ...current,
       ...relayEnv(config),
-      XRAY_BIN: config.xrayBin,
-      XRAY_SOCKS_PORT: config.xraySocksPort || "",
-      AETHER_BIN: config.aetherBin,
-      AETHER_SOCKS_PORT: config.aetherSocksPort || "",
+      ENV_FILE: config.envFile,
       TUNNEL_PROFILE: config.profile,
       UPSTREAM_FAMILY: config.upstreamFamily,
       UPSTREAM_IP: config.upstreamIp,
@@ -1546,8 +1705,8 @@ export function createTunnelServer(config, { updateOptions, updateControl } = {}
     }
     const prof = TUNNEL_PROFILES[profile];
     const route = loadOutboundConfig(values, { upstreamIp, upstreamFamily });
-    if (config.aetherSocksPort && (AETHER_FIELDS.some((key) => Object.hasOwn(updates, key)) ||
-        (upstreamFamily !== config.upstreamFamily && activeOutboundMode(route) === "aether"))) {
+    if (!allowManagedDraft && config.managedSystemd && config.aetherSocksPort &&
+        (changes(AETHER_FIELDS) || upstreamFamily !== config.upstreamFamily)) {
       throw new Error("Change managed Aether settings with the CLI.");
     }
     const tcpBufferKb = tcpBufferOverrideKb || prof.tcpBufferKb;
@@ -1564,7 +1723,7 @@ export function createTunnelServer(config, { updateOptions, updateControl } = {}
     };
   }
 
-  function applySettings(updates, forceProfile = false) {
+  function applySettings(updates, forceProfile = false, requirePersistence = false) {
     const next = prepareSettings(updates, forceProfile);
     const { profile, upstreamFamily, upstreamIp, tcpBufferKb, tcpBufferOverrideKb } = next;
     const replacement = createOutbound(next, { probePool: true });
@@ -1577,8 +1736,12 @@ export function createTunnelServer(config, { updateOptions, updateControl } = {}
         TCP_BUFFER_KB: tcpBufferOverrideKb || ""
       };
       try {
-        persisted = updateDotEnvFile(config.envFile, Object.fromEntries(Object.keys(updates).map((key) => [key, normalized[key]])));
+        persisted = updateDotEnvFile(config.envFile, Object.fromEntries(Object.keys(updates).map((key) => [key, updates[key] === "" ? "" : normalized[key]])));
       } catch (_) {}
+    }
+    if (requirePersistence && config.envFile && !persisted) {
+      replacement.destroy();
+      throw new Error("Cannot persist outbound settings to the environment file.");
     }
     const oldOutbound = outbound;
     const oldRelay = relay;
@@ -1586,6 +1749,7 @@ export function createTunnelServer(config, { updateOptions, updateControl } = {}
     outbound = replacement;
     relay = newRelay(next);
     latestDpi = null;
+    outboundDrafts.clear();
     for (const { job } of scans.values()) if (job.state === "running") job.cancel();
     oldOutbound.retire();
     oldRelay.retire();
@@ -1639,6 +1803,158 @@ export function createTunnelServer(config, { updateOptions, updateControl } = {}
     };
   }
 
+  async function showOutbound(res, mode, lang, details) {
+    const nonce = crypto.randomBytes(18).toString("base64url");
+    const outboundView = await outboundPanelView(config, mode, details);
+    if (res.destroyed) return;
+    const html = renderPanelHtml(config, stats, startedAt, lang, "", null, null,
+      { runtime: panelRuntime, nonce, section: "outbound", outboundView });
+    res.writeHead(200, panelHeaders(nonce, false));
+    res.end(html);
+  }
+
+  async function handleOutboundAction(res, form, panelMode, lang, redirect) {
+    const action = form.get("outbound_action");
+    const print = (details) => showOutbound(res, panelMode, lang, details);
+    const message = (en, fa, details) => print({ ...details, message: [en, fa] });
+    const invalid = () => redirect("invalid", lang);
+    const save = (updates) => {
+      if (!Object.keys(updates).length) return invalid();
+      return redirect(applySettings(updates, false, true) ? "ok" : "ok_mem", lang);
+    };
+    const remember = (kind, value) => {
+      const token = crypto.randomBytes(24).toString("base64url");
+      if (outboundDrafts.size >= 16) outboundDrafts.delete(outboundDrafts.keys().next().value);
+      outboundDrafts.set(token, { kind, value, expiresAt: Date.now() + 10 * 60000 });
+      return token;
+    };
+    const generation = outbound;
+    const policy = outboundPanelPolicy(config, panelMode);
+    if (action === "import" && panelMode === "reality") {
+      const value = form.get("upstream_reality_url")?.trim();
+      const profile = parseRealityUrl(value);
+      const draftToken = remember("reality", value);
+      return print({ draft: { ...config, upstreamReality: profile, upstreamRealityUrl: value }, imported: true, draftToken });
+    }
+    if (action === "clear" && ["proxy", "reality", "aether"].includes(panelMode)) {
+      if (policy.profileLocked) return invalid();
+      const updates = panelMode === "proxy" ? { UPSTREAM_PROXY: "" } : panelMode === "reality" ?
+        { UPSTREAM_REALITY_URL: "", UPSTREAM_REALITY_CLEAN_IP: "" } : Object.fromEntries(AETHER_FIELDS
+          .filter((key) => key !== "AETHER_STATE_DIR" && (policy.coreWritable || !CORE_PATH_FIELDS.includes(key))).map((key) => [key, ""]));
+      if (config.outboundMode === panelMode) updates.OUTBOUND_MODE = panelMode === "aether" && !policy.coreWritable ? "direct" : "auto";
+      return save(updates);
+    }
+    const draftToken = form.get("outbound_draft");
+    const entry = draftToken && outboundDrafts.get(draftToken);
+    if (draftToken && (!entry || entry.kind !== panelMode || entry.expiresAt <= Date.now())) return invalid();
+    const imported = entry && panelMode === "reality" ? parseRealityUrl(entry.value) : undefined;
+    const base = entry && panelMode === "proxy" ? { ...config, upstreamProxy: readProxy(entry.value) } : config;
+    if ((action === "enroll" || action === "clear-warp") && panelMode !== "aether") return invalid();
+    if (action === "clear-warp") {
+      if (outboundJob) return message("Another outbound action is running.", "یک عملیات خروجی دیگر در حال اجراست.");
+      try {
+        clearWarpKeys(config.aetherStateDir);
+        return message("Local WARP keys cleared.", "کلیدهای محلی WARP پاک شدند.");
+      } catch (error) {
+        const code = typeof error.code === "string" && /^ERR_TG_WARP_[A-Z_]{1,32}$/.test(error.code) ? ` (${error.code})` : "";
+        return message(`WARP keys could not be cleared. Check the private state directory permissions.${code}`,
+          `کلیدهای WARP پاک نشدند. دسترسی پوشهٔ خصوصی وضعیت را بررسی کنید.${code}`);
+      }
+    }
+    const longAction = action === "test" || action === "scan" || action === "enroll" || (action === "activate" && panelMode === "reality");
+    if (longAction && outboundJob) return message("Another outbound action is running.", "یک عملیات خروجی دیگر در حال اجراست.");
+    const controller = new AbortController();
+    const disconnect = () => controller.abort();
+    if (longAction) {
+      outboundJob = controller;
+      res.once("close", disconnect);
+    }
+    try {
+      if (action === "enroll") {
+        try {
+          const inputs = { via: form.get("warp_via") ?? "direct", team: form.get("warp_team") || undefined,
+            teamToken: form.get("warp_team_token") || undefined, license: form.get("warp_license") || undefined };
+          await enrollAetherWarp({ ...config }, inputs, warpFixture, controller.signal);
+          return await message("WARP registration completed. Neither key nor token is shown.", "ثبت‌نام WARP تکمیل شد. کلید و توکن نمایش داده نمی‌شوند.");
+        } catch (error) {
+          const code = typeof error.code === "string" && /^ERR_TG_WARP_[A-Z_]{1,32}$/.test(error.code) ? ` (${error.code})` : "";
+          const detail = warpFailureDetail(error);
+          return await message(`WARP registration failed. ${detail.en}${code}`,
+            `ثبت‌نام WARP ناموفق بود. ${detail.fa}${code}`);
+        }
+      }
+      if (action === "scan" || action === "preview") {
+        if (panelMode !== "aether") return invalid();
+        const updates = outboundPanelSettings(panelMode, form, config, policy);
+        const draft = prepareSettings(updates, false, true);
+        if (action === "preview") return await print({ draft });
+        // Probe only the operator's already configured executable, never a submitted path.
+        const scanCfg = { ...draft, aetherBin: config.aetherBin };
+        let scan;
+        try {
+          scan = await scanAetherEndpoint(scanCfg, { signal: controller.signal, fixture: config.allowHttpInTests ? aetherScanFixture : undefined });
+        } catch (error) {
+          const code = typeof error.code === "string" && /^ERR_TG_AETHER_[A-Z_]{1,32}$/.test(error.code) ? ` (${error.code})` : "";
+          return await message(`Endpoint scan failed. Check the configured core and its state directory.${code}`,
+            `اسکن مقصد ناموفق بود. هستهٔ تنظیم‌شده و پوشهٔ وضعیت را بررسی کنید.${code}`, { draft });
+        }
+        if (!scan) return await message("No verified endpoint found. WireGuard requires a working enrolled Aether core to test UDP.",
+          "مقصد تأییدشده‌ای یافت نشد. آزمون UDP در WireGuard به هستهٔ فعال و ثبت‌شده نیاز دارد.", { draft });
+        const result = prepareSettings({ ...updates, AETHER_PEER: scan.peer }, false, true);
+        return await message(scan.evidence === "warp" ? `WARP tunnel verified (${scan.ms} ms). Review the address and port before saving.` :
+          `Cloudflare TLS / HTTP/2 ingress verified (${scan.ms} ms). UDP and WARP were not tested. Review before saving.`,
+        scan.evidence === "warp" ? `تونل WARP تأیید شد (${scan.ms} ms). نشانی و درگاه را قبل از ذخیره بررسی کنید.` :
+          `ورودی TLS / HTTP/2 کلودفلر تأیید شد (${scan.ms} ms). UDP و WARP آزموده نشدند.`, { draft: result });
+      }
+      if (!["save", "activate", "test", "export"].includes(action)) return invalid();
+      if (action === "export" && panelMode !== "reality") return invalid();
+      if ((action === "save" && policy.profileLocked) || (action === "activate" && !policy.writable)) return invalid();
+      const updates = policy.profileLocked ? {} : outboundPanelSettings(panelMode, form, base, { ...policy, imported });
+      if (entry && panelMode === "proxy" && !policy.profileLocked) updates.UPSTREAM_PROXY ??= entry.value;
+      if (action === "activate") updates.OUTBOUND_MODE = panelMode;
+      const current = { ...outboundEnv(config), UPSTREAM_FAMILY: config.upstreamFamily };
+      const draft = Object.entries(updates).some(([key, value]) => String(value).trim() !== String(current[key])) ? prepareSettings(updates) : config;
+      if (action === "export") {
+        const uri = policy.profileLocked && entry ? entry.value : draft.upstreamRealityUrl;
+        if (!uri) return invalid();
+        res.writeHead(200, { ...panelHeaders(crypto.randomBytes(18).toString("base64url"), false), "Content-Type": "text/plain; charset=utf-8",
+          "Content-Disposition": 'attachment; filename="reality.vless.txt"' });
+        return res.end(`${uri}\n`);
+      }
+      const showDraft = () => {
+        if (panelMode === "reality" && draft.upstreamRealityUrl !== config.upstreamRealityUrl) {
+          return { draft, imported: true, draftToken: remember("reality", draft.upstreamRealityUrl) };
+        }
+        if (panelMode === "proxy" && draft.upstreamProxy?.value && draft.upstreamProxy.value !== config.upstreamProxy?.value) {
+          return { draft, draftToken: remember("proxy", draft.upstreamProxy.value) };
+        }
+        return draft !== config ? { draft } : {};
+      };
+      if (action === "test" || (action === "activate" && panelMode === "reality")) {
+        // Running a draft never grants permission to execute an uncommitted core path.
+        if ((panelMode === "aether" && draft.aetherBin !== config.aetherBin) || (panelMode === "reality" && draft.xrayBin !== config.xrayBin)) {
+          if (action === "test") return await message("Save the verified core path before testing it.", "قبل از آزمون، مسیر هستهٔ تأییدشده را ذخیره کنید.", showDraft());
+          return invalid();
+        }
+        const report = await testOutboundConnection(draft, panelMode, { active: panelMode === "auto", signal: controller.signal, maxMs: 35000 });
+        if (generation !== outbound || res.destroyed) return res.destroyed ? undefined : invalid();
+        if (action === "test" || !report.ok) return await print({ ...showDraft(), report });
+      }
+      if (panelMode === "aether" && draft.aetherBin && !draft.aetherSocksPort && executableFile(draft.aetherBin) &&
+          process.getuid?.() !== 0 && process.geteuid?.() !== 0 && policy.writable) {
+        const cli = await inspectAetherCli(draft.aetherBin, draft.aetherProfile.cliStyle);
+        buildAetherArgs(draft.aetherProfile, { port: 1819, configPath: path.join(draft.aetherStateDir, "aether.toml"), cli });
+      }
+      if (generation !== outbound || res.destroyed) return res.destroyed ? undefined : invalid();
+      return save(updates);
+    } finally {
+      if (longAction) {
+        res.off("close", disconnect);
+        outboundJob = undefined;
+      }
+    }
+  }
+
   function canImportScan(run) {
     return run?.job.state === "done" && run.route === outbound && Date.now() - run.job.finishedAt <= 30 * 60000;
   }
@@ -1663,6 +1979,8 @@ export function createTunnelServer(config, { updateOptions, updateControl } = {}
     const lang = parsed.searchParams.get("lang") === "fa" ? "fa" : "en";
     const requestedSection = parsed.searchParams.get("section");
     const section = Object.hasOwn(PANEL_PAGES, requestedSection) ? requestedSection : "overview";
+    const requestedMode = parsed.searchParams.get("mode");
+    const panelMode = section === "outbound" ? (OUTBOUND_MODES.includes(requestedMode) ? requestedMode : config.outboundMode) : undefined;
     const modeDraft = parsed.searchParams.get("fragment");
     const fragment = section === "fragment" && TLS_FRAGMENT_MODES.includes(modeDraft) ? modeDraft : undefined;
     const presetDraft = parsed.searchParams.get("preset");
@@ -1675,7 +1993,8 @@ export function createTunnelServer(config, { updateOptions, updateControl } = {}
     const redirect = (saved, redirLang) => {
       const retry = saved === "invalid" || saved === "csrf";
       const qs = scannerRequested ? scannerParams({ tab: scannerTab, poll, sort, lang: redirLang, message: saved }) :
-        panelParams(section, redirLang, { ...(retry && fragment ? { fragment } : {}), ...(retry && preset ? { preset } : {}), ...(saved ? { saved } : {}) });
+        panelParams(section, redirLang, { ...(retry && fragment ? { fragment } : {}), ...(retry && preset ? { preset } : {}),
+          ...(panelMode ? { mode: panelMode } : {}), ...(saved ? { saved } : {}) });
       const base = route === "save" ? (parsed.pathname.endsWith("/") ? "../" : "./") : "";
       res.writeHead(303, {
         Location: `${base}?${qs}`,
@@ -1705,7 +2024,7 @@ export function createTunnelServer(config, { updateOptions, updateControl } = {}
           return;
         }
         const form = new URLSearchParams(Buffer.concat(chunks).toString("utf8"));
-        const formLang = form.get("lang") === "fa" ? "fa" : "en";
+        const formLang = form.has("lang") ? (form.get("lang") === "fa" ? "fa" : "en") : lang;
         if (!verifyPanelCsrf(panelRuntime, form.get("_csrf"))) {
           redirect("csrf", formLang);
           return;
@@ -1758,6 +2077,7 @@ export function createTunnelServer(config, { updateOptions, updateControl } = {}
             res.writeHead(200, panelHeaders(nonce, kind !== "pin" && panelRuntime.footer.wallets.length > 0));
             return res.end(html);
           }
+          if (panelMode) return await handleOutboundAction(res, form, panelMode, formLang, redirect);
           let updates = {};
           if (form.has("dpi_ticket")) {
             if (section !== "overview" || !latestDpi || latestDpi.expiresAt <= Date.now() || !safeEqual(latestDpi.ticket, form.get("dpi_ticket"))) {
@@ -1768,6 +2088,7 @@ export function createTunnelServer(config, { updateOptions, updateControl } = {}
             const fields = requestedSection === null ? ["TUNNEL_PROFILE", "UPSTREAM_FAMILY", "UPSTREAM_IP", "TCP_BUFFER_KB", ...Object.keys(relayEnv(config)), ...Object.keys(outboundEnv(config))] :
               PANEL_PAGES[section].fields || [];
             for (const key of fields) {
+              if (CORE_PATH_FIELDS.includes(key)) continue;
               const field = key.toLowerCase();
               if (form.has(field)) updates[key] = form.get(field);
             }
@@ -1786,16 +2107,13 @@ export function createTunnelServer(config, { updateOptions, updateControl } = {}
                 delete updates[key];
               }
             }
-            if (config.xraySocksPort && (Object.hasOwn(updates, "UPSTREAM_REALITY_URL") || Object.hasOwn(updates, "UPSTREAM_REALITY_CLEAN_IP"))) {
-              throw new Error("Rotate managed Reality with the CLI.");
-            }
             if ((Object.hasOwn(updates, "UPSTREAM_REALITY_URL") && updates.UPSTREAM_REALITY_URL !== config.upstreamRealityUrl) ||
                 (Object.hasOwn(updates, "UPSTREAM_REALITY_CLEAN_IP") && updates.UPSTREAM_REALITY_CLEAN_IP !== config.realityCleanIp) ||
                 (updates.OUTBOUND_MODE && updates.OUTBOUND_MODE !== config.outboundMode)) {
               const next = prepareSettings(updates);
               if (activeOutboundMode(next) === "reality") {
                 const generation = outbound;
-                 if (!await testOutboundConnection(next, "reality") || generation !== outbound || res.destroyed) throw new Error("Reality probe failed.");
+                if (!(await testOutboundConnection(next, "reality")).ok || generation !== outbound || res.destroyed) throw new Error("Reality probe failed.");
               }
             }
           }
@@ -1806,7 +2124,7 @@ export function createTunnelServer(config, { updateOptions, updateControl } = {}
           const persisted = applySettings(updates);
           redirect(persisted ? "ok" : "ok_mem", formLang);
         } catch (_) {
-          redirect("invalid", formLang);
+          if (!res.destroyed) redirect("invalid", formLang);
         }
       });
       return;
@@ -1820,7 +2138,7 @@ export function createTunnelServer(config, { updateOptions, updateControl } = {}
     if (route === "panel" && (method === "GET" || method === "HEAD")) {
       const live = method === "GET";
       const nonce = crypto.randomBytes(18).toString("base64url");
-      const headers = panelHeaders(nonce, !scannerRequested && panelRuntime.footer.wallets.length > 0);
+      const headers = panelHeaders(nonce, !scannerRequested && !panelMode && panelRuntime.footer.wallets.length > 0);
       if (scannerRequested) {
         const run = scans.get(scannerTab);
         if (live && poll && run?.job.state === "running") {
@@ -1841,7 +2159,8 @@ export function createTunnelServer(config, { updateOptions, updateControl } = {}
         live && section === "overview" && parsed.searchParams.get("autodpi") === "1" ? benchmarkPanel() : null
       ]);
       const html = live ? renderPanelHtml(config, stats, startedAt, lang, parsed.searchParams.get("saved") || "", doctorResult, dpiResult, {
-        runtime: panelRuntime, nonce, update: updater && { ...update, install: updateControl?.status() }, section, fragment, preset
+        runtime: panelRuntime, nonce, update: updater && { ...update, install: updateControl?.status() }, section, fragment, preset,
+        outboundView: panelMode ? await outboundPanelView(config, panelMode) : undefined
       }) : undefined;
       res.writeHead(200, headers);
       res.end(html);
@@ -2431,6 +2750,8 @@ export function createTunnelServer(config, { updateOptions, updateControl } = {}
   }
 
   const shutdown = () => new Promise((resolve) => {
+    outboundJob?.abort();
+    outboundDrafts.clear();
     const jobs = [...scans.values()].map(({ job }) => job);
     for (const job of jobs) if (job.state === "running") job.cancel();
     for (const sock of Array.from(openWsSockets)) {
@@ -2556,6 +2877,40 @@ export async function runCli(defaultEnvFile = fileURLToPath(new URL(".env", impo
     process.exit(0);
   }
 
+  const getWarpKeys = process.argv.includes("--aether-get-warp-keys");
+  const clearWarp = process.argv.includes("--aether-clear-warp-keys");
+  if (getWarpKeys || clearWarp) {
+    try {
+      if (getWarpKeys === clearWarp || process.getuid?.() === 0 || process.geteuid?.() === 0) throw new Error();
+      if (clearWarp) {
+        clearWarpKeys(config.aetherStateDir);
+        process.stdout.write("Local WARP keys cleared.\n");
+      } else {
+        const chunks = [];
+        let size = 0;
+        if (!process.stdin.isTTY) {
+          for await (const chunk of process.stdin) {
+            size += chunk.length;
+            if (size > 10240) throw new Error();
+            chunks.push(chunk);
+          }
+        }
+        const fields = size ? Buffer.concat(chunks).toString("utf8").split("\0") : ["direct", "", "", "", ""];
+        if (fields.length !== 5 || fields[4] !== "") throw new Error();
+        const [via, team, teamToken, license] = fields;
+        await enrollAetherWarp(config, { via, team, teamToken, license });
+        process.stdout.write("WARP keys enrolled (MASQUE P-256 and WireGuard X25519).\n");
+      }
+    } catch (error) {
+      const code = typeof error?.code === "string" && /^ERR_TG_WARP_[A-Z_]{1,32}$/.test(error.code) ? ` (${error.code})` : "";
+      const detail = code ? `${warpFailureDetail(error).en}${code}` :
+        "Run as the relay account and check state permissions, the registration route and credentials.";
+      process.stderr.write(`Could not update WARP keys. ${detail}\n`);
+      process.exitCode = 1;
+    }
+    return;
+  }
+
   if (process.argv.includes("--reality-run") || process.argv.includes("--aether-run")) {
     const aether = process.argv.includes("--aether-run");
     const binary = aether ? "Aether" : "Xray";
@@ -2591,17 +2946,20 @@ export async function runCli(defaultEnvFile = fileURLToPath(new URL(".env", impo
   if (process.argv.includes("--reality-test") || process.argv.includes("--aether-test")) {
     const aether = process.argv.includes("--aether-test");
     const mode = aether ? "Aether" : "Reality";
-    const ok = await testOutboundConnection(config, mode.toLowerCase());
-    process.stdout.write(ok ? `Verified HTTPS over the ${mode} SOCKS route.\n` : `${mode} test failed. Check the verified executable, loopback listener, and outbound connectivity.\n`);
-    process.exit(ok ? 0 : 1);
+    const result = await testOutboundConnection(config, mode.toLowerCase());
+    process.stdout.write(result.ok ? `Verified HTTPS over the ${mode} SOCKS route (${result.ms} ms).\n` : `${mode} test failed. Check the verified executable, loopback listener, and outbound connectivity.\n`);
+    process.exit(result.ok ? 0 : 1);
   }
 
   if (process.argv.includes("--reality-status") || process.argv.includes("--aether-status")) {
     const aether = process.argv.includes("--aether-status");
-    let executable = false;
-    try { fs.accessSync(aether ? config.aetherBin : config.xrayBin, fs.constants.X_OK); executable = true; } catch {}
+    const executable = aether ? executableFile(config.aetherBin) : xrayExecutable(config.xrayBin);
     process.stdout.write(`${aether ? "Aether Core" : "Reality"}: ${(aether ? config.aether : config.upstreamReality) ? "configured" : "not configured"}; outbound: ${activeOutboundMode(config)}; ` +
       `${aether ? "Aether" : "Xray"}: ${executable ? "executable" : "unavailable"}; driver: ${(aether ? config.aetherSocksPort : config.xraySocksPort) ? "managed loopback" : "app child"}.\n`);
+    if (aether) {
+      const warp = readWarpStatus(config.aetherStateDir);
+      process.stdout.write(`WARP keys: ${warp.enrolled ? "enrolled (MASQUE P-256 and WireGuard X25519)" : warp.state === "invalid" ? "invalid or inaccessible" : "not enrolled"}.\n`);
+    }
     process.exit(0);
   }
 

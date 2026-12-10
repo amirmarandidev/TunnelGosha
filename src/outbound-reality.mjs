@@ -4,7 +4,9 @@ const SHARE_LINK = /^vless:\/\/([^@/?#]+)@([^@/?#]+)\?([^#]+)(?:#([A-Za-z0-9._~!
 const UUID = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
 const AUTHORITY = /^(\[[a-f0-9:.]+\]|[a-z0-9.-]+)(?::([1-9][0-9]{0,4}))?$/i;
 const DNS_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
-const FINGERPRINTS = new Set(["chrome", "firefox", "safari"]);
+export const REALITY_FINGERPRINTS = Object.freeze(["chrome", "firefox", "safari", "ios", "android", "edge", "360", "qq", "random", "randomized"]);
+export const REALITY_XHTTP_MODES = Object.freeze(["auto", "packet-up", "stream-up", "stream-one"]);
+export const REALITY_GRPC_MODES = Object.freeze(["gun", "multi"]);
 const VISION = "xtls-rprx-vision";
 const COMMON_PARAMS = new Set(["type", "security", "encryption", "sni", "fp", "pbk", "sid", "spx", "flow"]);
 const TRANSPORT_PARAMS = new Map([
@@ -12,7 +14,8 @@ const TRANSPORT_PARAMS = new Map([
   ["xhttp", new Set(["path", "host", "mode"])],
   ["grpc", new Set(["serviceName", "authority", "mode"])]
 ]);
-const XHTTP_MODES = new Set(["auto", "packet-up", "stream-up", "stream-one"]);
+export const REALITY_TRANSPORTS = Object.freeze([...TRANSPORT_PARAMS.keys()]);
+export const REALITY_FLOWS = Object.freeze(["none", VISION]);
 const SOCKS_TOKEN = /^[A-Za-z0-9._~-]{1,255}$/;
 const parsedProfiles = new WeakSet();
 
@@ -96,7 +99,7 @@ export function parseRealityUrl(raw) {
   const serverName = params.get("sni") ?? host;
   if (!validDnsName(serverName)) throw invalidUri("SNI must be a DNS name");
   const fingerprint = params.get("fp");
-  if (!FINGERPRINTS.has(fingerprint)) throw invalidUri("unsupported or missing fingerprint");
+  if (!REALITY_FINGERPRINTS.includes(fingerprint)) throw invalidUri("unsupported or missing fingerprint");
   const publicKey = params.get("pbk");
   if (!publicKey || !/^[A-Za-z0-9_-]{43}$/.test(publicKey) ||
       Buffer.from(publicKey, "base64url").toString("base64url") !== publicKey) {
@@ -106,7 +109,7 @@ export function parseRealityUrl(raw) {
   if (!/^(?:[a-f0-9]{2}){0,8}$/i.test(shortId)) throw invalidUri("invalid short ID");
   const spiderX = params.get("spx") || "/";
   if (!validPath(spiderX)) throw invalidUri("invalid spider path");
-  const flow = params.get("flow") ?? "";
+  const flow = params.get("flow") === "none" ? "" : params.get("flow") ?? "";
   if (flow !== "" && (type !== "tcp" || flow !== VISION)) throw invalidUri("unsupported flow for this transport");
 
   let transportSettings;
@@ -117,7 +120,7 @@ export function parseRealityUrl(raw) {
     const mode = params.get("mode") ?? "auto";
     const httpHost = params.get("host");
     if (!validPath(path)) throw invalidUri("invalid XHTTP path");
-    if (!XHTTP_MODES.has(mode)) throw invalidUri("unsupported XHTTP mode");
+    if (!REALITY_XHTTP_MODES.includes(mode)) throw invalidUri("unsupported XHTTP mode");
     if (httpHost && !parseAuthority(httpHost)) throw invalidUri("invalid XHTTP host");
     transportSettings = Object.freeze({ path, mode, ...(httpHost ? { host: httpHost } : {}) });
   } else {
@@ -130,7 +133,7 @@ export function parseRealityUrl(raw) {
           (validPath(serviceName) && serviceName.indexOf("/", 1) > 1 && !serviceName.endsWith("/")))) {
       throw invalidUri("invalid gRPC service name");
     }
-    if (mode !== "gun" && mode !== "multi") throw invalidUri("unsupported gRPC mode");
+    if (!REALITY_GRPC_MODES.includes(mode)) throw invalidUri("unsupported gRPC mode");
     if (!parseAuthority(grpcAuthority)) throw invalidUri("invalid gRPC authority");
     transportSettings = Object.freeze({ serviceName, multiMode: mode === "multi", authority: grpcAuthority });
   }
@@ -140,6 +143,50 @@ export function parseRealityUrl(raw) {
     ...(transportSettings ? { transportSettings } : {}) });
   parsedProfiles.add(profile);
   return profile;
+}
+
+export function realityFields(profile) {
+  return {
+    host: profile?.host || "", port: profile?.port || 443, id: profile?.id || "", flow: profile?.flow || "none",
+    network: !profile || profile.network === "raw" ? "tcp" : profile.network,
+    serverName: profile?.serverName || "", fingerprint: profile?.fingerprint || "chrome", publicKey: profile?.publicKey || "",
+    shortId: profile?.shortId || "", spiderX: profile?.spiderX || "/",
+    xhttpPath: profile?.transportSettings?.path || "/", xhttpHost: profile?.transportSettings?.host || "",
+    xhttpMode: profile?.network === "xhttp" ? profile.transportSettings.mode : "auto",
+    grpcServiceName: profile?.transportSettings?.serviceName || "", grpcAuthority: profile?.transportSettings?.authority || "",
+    grpcMode: profile?.transportSettings?.multiMode ? "multi" : "gun"
+  };
+}
+
+export function buildRealityUrl(fields) {
+  const { host, port, id, network, flow, serverName, fingerprint, publicKey, shortId, spiderX } = fields;
+  const address = typeof host === "string" ? host.replace(/^\[([^\]]+)\]$/, "$1") : "";
+  const family = isIP(address);
+  if (!validDialAddress(address) || (address !== host && family !== 6) || !/^[1-9][0-9]{0,4}$/.test(String(port)) || !validPort(Number(port))) {
+    throw invalidUri("invalid dial address or port");
+  }
+  if (typeof id !== "string" || !UUID.test(id)) throw invalidUri("invalid UUID");
+  if (!REALITY_TRANSPORTS.includes(network) || !REALITY_FLOWS.includes(flow)) throw invalidUri("unsupported transport or flow");
+  const endpoint = family === 6 ? new URL(`http://[${address}]/`).hostname : address.toLowerCase();
+  const query = new URLSearchParams({ type: network, encryption: "none", security: "reality" });
+  if (flow !== "none") query.set("flow", flow);
+  query.set("sni", (serverName || address).toLowerCase());
+  query.set("fp", fingerprint);
+  query.set("pbk", publicKey);
+  if (shortId) query.set("sid", shortId.toLowerCase());
+  query.set("spx", spiderX || "/");
+  if (network === "xhttp") {
+    query.set("path", fields.xhttpPath || "/");
+    if (fields.xhttpHost) query.set("host", fields.xhttpHost);
+    query.set("mode", fields.xhttpMode);
+  } else if (network === "grpc") {
+    query.set("serviceName", fields.grpcServiceName || "");
+    query.set("authority", fields.grpcAuthority || `${endpoint}:${Number(port)}`);
+    query.set("mode", fields.grpcMode);
+  }
+  const uri = `vless://${id.toLowerCase()}@${endpoint}:${Number(port)}?${query}`;
+  parseRealityUrl(uri);
+  return uri;
 }
 
 // Accept a validated profile from parseRealityUrl, not caller-supplied Xray settings.

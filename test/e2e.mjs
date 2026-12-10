@@ -1168,7 +1168,7 @@ async function runRelayTransportCases(workerMod, env, getCfIp, domain, dcWrites,
   }
 
   async function startTunnel(host, overrides, clientTls) {
-    const tunnel = createTunnelServer(loadConfig(tunnelEnv(host, overrides)));
+    const tunnel = createTunnelServer(loadConfig(tunnelEnv(host, overrides)), { updateOptions: false });
     tunnel.server.listen(0, loopback);
     resources.push(tunnel.shutdown);
     await once(tunnel.server, "listening");
@@ -1183,6 +1183,26 @@ async function runRelayTransportCases(workerMod, env, getCfIp, domain, dcWrites,
         return ws;
       }
     };
+  }
+
+  async function testPanelRoute(tunnel, panelKey, mode, fields, secrets, verdict = /Verified TLS/) {
+    const url = `/${panelKey}?section=outbound&mode=${mode}`;
+    const page = await tunnel.request("GET", `${url}&lang=en`);
+    assert.equal(page.status, 200);
+    const html = page.body.toString();
+    assert.match(html, /Managed SOCKS/);
+    assert.match(html, /name="outbound_action" value="test"/);
+    assertNoSecrets(html, secrets, `${mode} settings HTML`);
+    const csrf = /name="_csrf" value="([^"]+)"/.exec(html)?.[1];
+    assert.ok(csrf);
+    const tested = await tunnel.request("POST", `${url}&save=1&lang=en`, { "Content-Type": "application/x-www-form-urlencoded" },
+      new URLSearchParams({ _csrf: csrf, lang: "en", outbound_action: "test", ...fields }).toString());
+    assert.equal(tested.status, 200);
+    assert.equal(tested.headers["cache-control"], "no-store");
+    const result = tested.body.toString();
+    assert.match(result, /Outbound test result/);
+    assert.match(result, verdict);
+    assertNoSecrets(result, secrets, `${mode} test result HTML`);
   }
 
   function workerRequest(host, method, reqPath, headers, body) {
@@ -1659,7 +1679,7 @@ async function runRelayTransportCases(workerMod, env, getCfIp, domain, dcWrites,
     const realitySettings = {
       UPSTREAM_REALITY_URL: realityUri, UPSTREAM_REALITY_CLEAN_IP: "192.0.2.31", OUTBOUND_MODE: "reality",
       UPSTREAM_DNS_MODE: "pool", UPSTREAM_IP: "", UPSTREAM_IPS: "127.0.0.9", TLS_FRAGMENT_MODE: "tls-record", PANEL_KEY: panelKey,
-      PROXY_SECRET: `dd${env.SECRET}`
+      PROXY_SECRET: `dd${env.SECRET}`, TUNNELGOSHA_MANAGED_SYSTEMD: "1"
     };
     const socksCredentials = managedRealityProxy(loadConfig(tunnelEnv(stateless, realitySettings)));
     const realitySocks = await startMockProxy("socks5", stateless.port, socksCredentials.user, socksCredentials.password);
@@ -1670,12 +1690,20 @@ async function runRelayTransportCases(workerMod, env, getCfIp, domain, dcWrites,
     assert.ok(realitySocks.requests.length >= 2 && realitySocks.requests.every(({ host, port }) => host === "127.0.0.9" && port === stateless.port));
     const realityPanel = await realityTunnel.request("GET", `/${panelKey}`);
     assert.ok(realityPanel.body.includes("Clean IP pool + Reality + TLS: tls-record + WS"));
-    assertNoSecrets(realityPanel.body.toString(), [uuid, pbk, sid, realityUri, socksCredentials.password, ...hopSecrets], "Reality panel HTML");
+    const realitySecrets = [uuid, pbk, sid, realityUri, socksCredentials.user, socksCredentials.password, ...hopSecrets];
+    assertNoSecrets(realityPanel.body.toString(), realitySecrets, "Reality panel HTML");
+    const realityDials = realitySocks.requests.length;
+    const realityHttp = stateless.requests.length;
+    await testPanelRoute(realityTunnel, panelKey, "reality", { reality_network: "grpc", reality_host: "not-applied.test",
+      upstream_reality_clean_ip: "192.0.2.254", xray_socks_port: "1" }, realitySecrets);
+    assert.ok(realitySocks.requests.length > realityDials, "Panel Reality test must use the saved port-only SOCKS service");
+    for (const dial of realitySocks.requests.slice(realityDials)) assert.deepEqual(dial, { host: "127.0.0.9", port: stateless.port, authorized: true });
+    assert.equal(stateless.requests.length, realityHttp, "A verified Reality route test must not send Worker requests");
     const realityHealth = JSON.parse((await realityTunnel.request("GET", "/_tg_relay_ping", workerAuth)).body);
     assert.equal(realityHealth.realityDriver, "managed");
     assertNoSecrets(JSON.stringify(realityHealth), [uuid, pbk, sid, socksCredentials.password], "Reality health");
     realityWs.close();
-    console.log("PASS Reality routing: authenticated loopback SOCKS to verified WSS with a destination pool and no PROXY_DO (Xray mocked)");
+    console.log("PASS Reality routing: authenticated loopback SOCKS to verified WSS and panel TLS test (Xray mocked)");
 
     // ---- Aether: HTTPS long polling and native WSS must both use loopback SOCKS5h ----
     {
@@ -1693,7 +1721,7 @@ async function runRelayTransportCases(workerMod, env, getCfIp, domain, dcWrites,
         UPSTREAM_URL: `https://${name}:${direct.port}`, UPSTREAM_IP: "", UPSTREAM_FAMILY: "4",
         UPSTREAM_DNS_MODE: "pool", UPSTREAM_IPS: loopback,
         OUTBOUND_MODE: "aether", AETHER_SOCKS_PORT: String(socks.port), AETHER_PEER: "192.0.2.81:2408",
-        RELAY_TRANSPORT: "ws", PROXY_SECRET: `dd${env.SECRET}`
+        RELAY_TRANSPORT: "ws", PROXY_SECRET: `dd${env.SECRET}`, PANEL_KEY: panelKey, TUNNELGOSHA_MANAGED_SYSTEMD: "1"
       };
       let previousDial = 0;
       function checkSocksDials(host = name) {
@@ -1728,6 +1756,11 @@ async function runRelayTransportCases(workerMod, env, getCfIp, domain, dcWrites,
       assert.ok(worker.requests.every((request) => request.host === `${name}:${direct.port}` && request.servername === name &&
         request.headers["x-tunnelgosha-auth"] === relayKey && request.headers["x-tunnelgosha-host"] === domain && !request.proxyAuthorization),
         "Aether must preserve verified TLS SNI, upstream Host and relay authentication");
+      const beforePanelTest = worker.requests.length;
+      await testPanelRoute(tunnel, panelKey, "aether", { aether_protocol: "wg", aether_socks_port: "1" }, hopSecrets);
+      checkSocksDials();
+      assert.equal(worker.requests.length, beforePanelTest, "A verified Aether route test must not send Worker requests");
+      assert.equal(directDials, 0, "Aether panel test must use the saved port-only SOCKS service");
 
       const wrongName = "wrong-name.test";
       const invalid = await startTunnel(worker, { ...settings, UPSTREAM_URL: `https://${wrongName}:${direct.port}` });
@@ -1736,6 +1769,8 @@ async function runRelayTransportCases(workerMod, env, getCfIp, domain, dcWrites,
         "Aether HTTPS must reject a mismatched certificate hostname");
       checkSocksDials(wrongName);
       await assert.rejects(invalid.open(wsSession.token, 1), rejectedUpgrade);
+      checkSocksDials(wrongName);
+      await testPanelRoute(invalid, panelKey, "aether", {}, hopSecrets, /Route test failed[\s\S]*ERR_TLS_CERT_ALTNAME_INVALID/);
       checkSocksDials(wrongName);
       assert.equal(worker.requests.length, beforeInvalid, "Aether must reject invalid TLS before sending HTTP or WebSocket requests");
       assert.equal(directDials, 0, "Aether TLS verification failure must not fall back to a direct dial");
@@ -1753,7 +1788,7 @@ async function runRelayTransportCases(workerMod, env, getCfIp, domain, dcWrites,
       assert.ok(doctorRequests.some(({ path: route, upgrade }) => upgrade && route === "/api/v1/ws"));
       assert.ok(directDials > 0, "Doctor must attempt the independent direct baseline");
       checkSocksDials();
-      console.log("PASS Aether routing: verified HTTPS and WSS Obfuscated2 echoes via loopback SOCKS5h, TLS rejection, and direct vs active Doctor");
+      console.log("PASS Aether routing: HTTPS and WSS echoes via loopback SOCKS5h, verified panel Test, TLS rejection, and direct vs active Doctor");
     }
 
     // ---- E2E 23: Opt-in local TLS with a per-test CA and exact hostname ----

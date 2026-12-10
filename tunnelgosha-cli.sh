@@ -315,17 +315,12 @@ disable_managed_reality() {
 }
 
 read_settings() {
-  local -a runner=("${NODE_BIN}")
-  if [[ "$1" == "--as-relay" ]]; then
-    runner=(run_relay_node)
-    shift
-  fi
-  "${runner[@]}" --input-type=module -e '
+  run_relay_node --input-type=module -e '
     import { parseDotEnv } from "/opt/tunnelgosha/server.mjs";
     const [file, ...keys] = process.argv.slice(1);
     const settings = parseDotEnv(file);
     for (const key of keys) process.stdout.write((settings[key] ?? "") + "\0");
-  ' "${ENV_PATH}" "$@" 2>/dev/null
+  ' "${ENV_PATH}" "$@" </dev/null 2>/dev/null
 }
 
 run_relay_node() (
@@ -340,6 +335,15 @@ run_relay_node() (
 )
 
 run_as_relay() { run_relay_node "${SERVER_JS}" "$@" </dev/null; }
+
+relay_executable() {
+  run_relay_node -e '
+    const { accessSync, constants, statSync } = require("node:fs");
+    const file = process.argv[1];
+    if (!statSync(file).isFile()) process.exit(1);
+    accessSync(file, constants.X_OK);
+  ' "$1" </dev/null >/dev/null 2>&1
+}
 
 run_reality() { run_as_relay "$@" 2>/dev/null; }
 
@@ -525,13 +529,239 @@ update() {
   fi
 }
 
+core_install_usage() {
+  echo "       sudo tunnelgosha $1 install-core {--file=PATH|--url=PINNED_GITHUB_RELEASE_URL} --sha256=TRUSTED_SHA256" >&2
+  echo "Use an absolute local path or --file=- for stdin. The checksum must match the complete binary or archive." >&2
+}
+
+install_core() (
+  local target="$1" arg kind='' source='' digest='' binary release url_pattern response redirect
+  local destination=/usr/local/bin stage dir permissions installed
+  local max_size=$((256 * 1024 * 1024)) uid="${SUDO_UID:-}" gid="${SUDO_GID:-}"
+  local LC_ALL=C
+  shift
+  for arg in "$@"; do
+    case "${arg}" in
+      --file=*|--url=*)
+        if [[ -n "${kind}" ]]; then core_install_usage "${target}"; return 2; fi
+        kind="${arg%%=*}"
+        source="${arg#*=}"
+        ;;
+      --sha256=*)
+        if [[ -n "${digest}" ]]; then core_install_usage "${target}"; return 2; fi
+        digest="${arg#*=}"
+        ;;
+      *) core_install_usage "${target}"; return 2 ;;
+    esac
+  done
+  if [[ ! "${digest}" =~ ^[0-9A-Fa-f]{64}$ || -z "${source}" || "${source}" == *[[:cntrl:]]* ]]; then
+    core_install_usage "${target}"
+    return 2
+  fi
+  digest="${digest,,}"
+  release='v?[0-9]+\.[0-9]+\.[0-9]+([-._][A-Za-z0-9]+)*'
+  case "${target}" in
+    aether)
+      binary=aether
+      url_pattern="((CluvexStudio|patterniha)/Aether/releases/download/${release}/aether-linux-[A-Za-z0-9_-]+[.]tar[.]gz|patterniha/PattN/releases/download/${release}/PattN-linux-(64|arm64)(-aot|-WebAPI)?[.]zip)"
+      ;;
+    reality)
+      binary=xray
+      url_pattern="XTLS/Xray-core/releases/download/${release}/Xray-linux-[A-Za-z0-9_-]+[.]zip"
+      ;;
+    *) return 2 ;;
+  esac
+  if [[ "${kind}" == --url ]] &&
+     [[ "${#source}" -gt 512 || ! "${source}" =~ ^https://github\.com/${url_pattern}$ ]]; then
+    echo "[!] Use a pinned Linux release asset URL from the official GitHub repositories, or use --file." >&2
+    return 2
+  fi
+  if [[ "${kind}" == --file && "${source}" != /* && "${source}" != '-' ]]; then
+    echo "[!] Provide an absolute local path, or provide the asset on stdin with --file=-." >&2
+    return 2
+  fi
+  if [[ ! -x /usr/bin/python3 ]]; then
+    echo "[!] Core installation requires the python3 package." >&2
+    return 1
+  fi
+
+  for dir in /usr /usr/local "${destination}"; do
+    if [[ "${dir}" == "${destination}" && ! -e "${dir}" && ! -L "${dir}" ]]; then
+      /usr/bin/install -d -m 0755 -- "${dir}" || return
+    fi
+    if [[ ! -d "${dir}" || -L "${dir}" ]] ||
+       ! permissions="$(/usr/bin/stat -c '%u:%a' -- "${dir}")" ||
+       [[ "${permissions}" != 0:* ]] || (( 8#${permissions#*:} & 8#022 )); then
+      echo "[!] Refusing to install under a directory that is not root-controlled." >&2
+      return 1
+    fi
+  done
+  umask 077
+  ulimit -c 0 || return
+  ulimit -f 262145 || return
+  stage="$(/usr/bin/mktemp -d -- "${destination}/.tunnelgosha-core.XXXXXX")" || return
+  trap '/usr/bin/rm -rf -- '"${stage}" EXIT
+  cd / || return
+
+  if [[ "${kind}" == --url ]]; then
+    if [[ ! -x /usr/bin/curl ]]; then
+      echo "[!] GitHub downloads require the curl package. Local core files do not." >&2
+      return 1
+    fi
+    local -a fetch=(/usr/bin/env -i /usr/bin/curl -q --fail --silent --proto '=https' --globoff
+      --connect-timeout 15 --max-time 180 --max-filesize "${max_size}" --output "${stage}/asset"
+      --write-out '%{http_code} %{redirect_url}' --)
+    response="$("${fetch[@]}" "${source}")" || response=''
+    case "${response%% *}" in
+      301|302|303|307|308)
+        redirect="${response#* }"
+        if [[ ! "${redirect}" =~ ^https://release-assets\.githubusercontent\.com/[A-Za-z0-9._/-]+\?[^[:space:][:cntrl:]#]+$ ]]; then
+          echo "[!] Refusing an unexpected GitHub download redirect." >&2
+          return 1
+        fi
+        response="$("${fetch[@]}" "${redirect}")" || response=''
+        ;;
+    esac
+    if [[ "${response%% *}" != 200 ]]; then
+      echo "[!] Could not fetch the pinned GitHub release asset. Use a local verified asset if GitHub is unavailable." >&2
+      return 1
+    fi
+  elif [[ "${source}" == '-' ]]; then
+    if [[ -t 0 ]] || ! /usr/bin/timeout 120s /usr/bin/head -c "$((max_size + 1))" > "${stage}/asset"; then
+      echo "[!] Provide the binary or archive on stdin with --file=-." >&2
+      return 1
+    fi
+  else
+    # The privileged shell never opens an operator-supplied path for reading.
+    if [[ ! "${uid}" =~ ^[1-9][0-9]{0,9}$ || ! "${gid}" =~ ^[0-9]{1,10}$ ]]; then
+      uid=nobody
+      gid="$(/usr/bin/id -g nobody)" || return
+    fi
+    if ! (
+      if [[ -n "${ADMIN_LOCK_FD}" ]]; then exec {ADMIN_LOCK_FD}>&-; fi
+      exec /usr/bin/env -i PATH="${SYSTEM_PATH}" /usr/bin/timeout 120s \
+        /usr/bin/setpriv --reuid="${uid}" --regid="${gid}" --init-groups --no-new-privs \
+        /usr/bin/python3 -I -c '
+import os, stat, sys
+try:
+    if os.geteuid() == 0:
+        sys.exit(1)
+    maximum = int(sys.argv[2])
+    fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as src:
+        info = os.fstat(src.fileno())
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= maximum:
+            sys.exit(1)
+        while maximum >= 0:
+            chunk = src.read(min(maximum + 1, 1024 * 1024))
+            if not chunk:
+                break
+            sys.stdout.buffer.write(chunk)
+            maximum -= len(chunk)
+except OSError:
+    sys.exit(1)
+' "${source}" "${max_size}"
+    ) > "${stage}/asset" 2>/dev/null; then
+      echo "[!] Cannot read the local asset as the invoking user. Use a readable regular file or --file=- with stdin." >&2
+      return 1
+    fi
+  fi
+
+  # Verify the private snapshot before opening any archive. Stream only the chosen file to a fixed path.
+  /usr/bin/env -i /usr/bin/timeout 120s /usr/bin/python3 -I -c '
+import hashlib, os, resource, shutil, stat, sys, tarfile, zipfile
+
+asset, staged, binary, expected, maximum = sys.argv[1:]
+maximum = int(maximum)
+resource.setrlimit(resource.RLIMIT_AS, (512 * 1024**2, 512 * 1024**2))
+
+def is_core(name):
+    if name.startswith("./"):
+        name = name[2:]
+    if name in ("", "."):
+        return False
+    parts = name.rstrip("/").split("/")
+    if "\\" in name or ":" in parts[0] or any(ord(char) < 32 for char in name) or any(p in ("", ".", "..") for p in parts):
+        raise ValueError()
+    return parts[-1] == binary
+
+def stage(src, size):
+    if not 20 <= size <= maximum:
+        raise ValueError()
+    header = src.read(20)
+    if (len(header) != 20 or header[:4] != b"\x7fELF" or header[4] not in (1, 2) or
+            header[5] not in (1, 2) or header[6] != 1 or
+            int.from_bytes(header[16:18], "little" if header[5] == 1 else "big") not in (2, 3)):
+        raise ValueError()
+    with open(staged, "xb") as output:
+        output.write(header)
+        shutil.copyfileobj(src, output, 1024 * 1024)
+
+try:
+    with open(asset, "rb") as src:
+        size = os.fstat(src.fileno()).st_size
+        if not 0 < size <= maximum:
+            sys.exit("[!] Core asset is empty or exceeds 256 MiB.")
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: src.read(1024 * 1024), b""):
+            digest.update(chunk)
+        if digest.hexdigest() != expected:
+            sys.exit("[!] Core SHA-256 mismatch; nothing was installed.")
+        src.seek(0)
+        signature = src.read(4)
+        src.seek(0)
+        if signature == b"\x7fELF":
+            stage(src, size)
+        elif zipfile.is_zipfile(src):
+            with zipfile.ZipFile(src) as archive:
+                members = [item for item in archive.infolist() if is_core(item.orig_filename) and not item.is_dir()]
+                if len(members) != 1 or stat.S_IFMT(members[0].external_attr >> 16) not in (0, stat.S_IFREG):
+                    raise ValueError()
+                with archive.open(members[0]) as member:
+                    stage(member, members[0].file_size)
+        else:
+            src.seek(0)
+            selected = None
+            with tarfile.open(fileobj=src, mode="r:*") as archive:
+                for index, item in enumerate(archive):
+                    if index >= 16384 or item.offset_data + item.size > 4 * maximum:
+                        raise ValueError()
+                    if is_core(item.name) and not item.isdir():
+                        if selected or not item.isreg() or item.sparse is not None:
+                            raise ValueError()
+                        selected = item
+                if not selected:
+                    raise ValueError()
+                with archive.extractfile(selected) as member:
+                    stage(member, selected.size)
+except (EOFError, MemoryError, OSError, RuntimeError, ValueError, tarfile.TarError, zipfile.BadZipFile):
+    sys.exit("[!] Expected a Linux ELF binary or a safe ZIP/tar archive with exactly one matching core.")
+' "${stage}/asset" "${stage}/core" "${binary}" "${digest}" "${max_size}" || return
+
+  installed="${destination}/${binary}-${digest}"
+  if [[ -e "${installed}" || -L "${installed}" ]]; then
+    if [[ ! -f "${installed}" || -L "${installed}" ]] ||
+       [[ "$(/usr/bin/stat -c '%u:%a' -- "${installed}")" != 0:755 ]] ||
+       ! /usr/bin/cmp -s -- "${stage}/core" "${installed}"; then
+      echo "[!] Refusing to replace an existing core at ${installed}." >&2
+      return 1
+    fi
+  else
+    /usr/bin/chmod 0755 -- "${stage}/core" && /usr/bin/ln -T -- "${stage}/core" "${installed}" || return
+  fi
+  echo "[ok] Verified ${binary} executable: ${installed}"
+  echo "No configuration or services were changed. Select it using: sudo tunnelgosha ${target} set --${binary}-bin=${installed}"
+)
+
 reality_usage() {
-  echo "Usage: sudo tunnelgosha reality set [--xray-bin=/absolute/path] [--socks-port=PORT] | test | remove | status" >&2
-  echo "Enter the URI at the hidden prompt or pipe it on stdin. Use --socks-port= for app child mode." >&2
+  echo "Usage: sudo tunnelgosha reality set [--xray-bin=/absolute/path] [--socks-port=PORT] [--clean-ip=IP]" >&2
+  echo "       sudo tunnelgosha reality test | remove | status" >&2
+  core_install_usage reality
+  echo "Enter the URI at the hidden prompt or pipe it on stdin. Use --socks-port= for app child mode and --clean-ip= to clear the pin." >&2
 }
 
 set_reality() {
-  local -a keys=(OUTBOUND_MODE UPSTREAM_REALITY_URL XRAY_BIN XRAY_SOCKS_PORT)
+  local -a keys=(OUTBOUND_MODE UPSTREAM_REALITY_URL XRAY_BIN XRAY_SOCKS_PORT UPSTREAM_REALITY_CLEAN_IP)
   local -a before=() next=() changes=() undo=()
   local arg i was_active=0 was_enabled=0 xray_changed=0 relay_restarted=0 failed=0
   mapfile -d '' -t before < <(read_settings "${keys[@]}")
@@ -545,11 +775,12 @@ set_reality() {
     case "${arg}" in
       --xray-bin=*) next[2]="${arg#--xray-bin=}" ;;
       --socks-port=*) next[3]="${arg#--socks-port=}" ;;
+      --clean-ip=*) next[4]="${arg#--clean-ip=}" ;;
       *) reality_usage; return 2 ;;
     esac
   done
-  if [[ "${next[2]}" != /* || "${next[2]}" == *[[:space:]] || "${next[2]}" == *[$'\r\n']* ||
-        ! -f "${next[2]}" || ! -x "${next[2]}" ]]; then
+  if [[ "${next[2]}" != /* || "${next[2]}" == *[[:space:]] || "${next[2]}" == *[[:cntrl:]]* ]] ||
+     ! relay_executable "${next[2]}"; then
     echo "[!] Set XRAY_BIN or use --xray-bin with an absolute path to an operator-verified Xray executable." >&2
     return 1
   fi
@@ -582,8 +813,8 @@ set_reality() {
 
   for i in "${!keys[@]}"; do
     if [[ "${next[i]}" != "${before[i]}" ]]; then
-      changes+=("${keys[i]}" "${next[i]}")
-      undo+=("${keys[i]}" "${before[i]}")
+      changes+=("${keys[i]}" "${next[i]}" "${before[i]}")
+      undo+=("${keys[i]}" "${before[i]}" "${next[i]}")
     fi
   done
   if [[ -f "${XRAY_UNIT}" ]]; then
@@ -591,7 +822,7 @@ set_reality() {
     systemctl is-enabled --quiet "${XRAY_SERVICE}" && was_enabled=1
   fi
   if (( ${#changes[@]} )); then
-    write_settings "${changes[@]}" || return
+    write_settings --if-current "${changes[@]}" || return
   fi
 
   if [[ -n "${next[3]}" ]]; then
@@ -617,7 +848,7 @@ set_reality() {
   fi
 
   echo "[!] Reality could not be tested or activated." >&2
-  if (( ${#undo[@]} )) && ! write_settings "${undo[@]}"; then
+  if (( ${#undo[@]} )) && ! write_settings --if-current "${undo[@]}"; then
     echo "[!] Could not restore the previous Reality settings." >&2
     if (( xray_changed )); then disable_managed_reality || true; fi
     return 1
@@ -648,19 +879,33 @@ set_reality() {
 }
 
 reality() {
-  local action="${1:-}" active=inactive enabled=disabled
+  set +x
+  set +a
+  local action="${1:-}"
   case "${action}" in
-    set) ;;
+    set|install-core) ;;
     test|remove|status) if [[ $# -ne 1 ]]; then reality_usage; return 2; fi ;;
+    -h|--help) reality_usage; return 0 ;;
     *) reality_usage; return 2 ;;
   esac
   require_root reality "${action}"
+  with_admin_lock reality_locked "$@"
+}
+
+reality_locked() {
+  local action="$1" active=inactive enabled=disabled NODE_BIN
+  shift
+  if [[ "${action}" == install-core ]]; then
+    install_core reality "$@"
+    return
+  fi
   if ! installed_private_env; then
     echo "[!] Reality management requires the installed, private ${DEFAULT_ENV_PATH} (0600, owned by tunnelgosha)." >&2
     return 1
   fi
+  NODE_BIN="$(system_node)" || return
   case "${action}" in
-    set) set_reality "${@:2}" ;;
+    set) set_reality "$@" ;;
     test)
       if ! run_reality --reality-test >/dev/null; then
         echo "[!] Reality test failed. For managed mode, the configured Xray unit must be running." >&2
@@ -669,14 +914,15 @@ reality() {
       echo "[ok] Reality test passed."
       ;;
     remove)
-      local -a current=() settings=(UPSTREAM_REALITY_URL '' UPSTREAM_REALITY_CLEAN_IP '' XRAY_SOCKS_PORT '')
-      mapfile -d '' -t current < <(read_settings OUTBOUND_MODE)
-      if [[ "${#current[@]}" -ne 1 ]]; then
+      local -a current=() settings=()
+      mapfile -d '' -t current < <(read_settings OUTBOUND_MODE UPSTREAM_REALITY_URL UPSTREAM_REALITY_CLEAN_IP XRAY_SOCKS_PORT)
+      if [[ "${#current[@]}" -ne 4 ]]; then
         echo "[!] Could not read the current outbound mode." >&2
         return 1
       fi
-      [[ "${current[0],,}" =~ ^[[:space:]]*reality[[:space:]]*$ ]] && settings+=(OUTBOUND_MODE auto)
-      write_settings "${settings[@]}" || return
+      settings=(UPSTREAM_REALITY_URL '' "${current[1]}" UPSTREAM_REALITY_CLEAN_IP '' "${current[2]}" XRAY_SOCKS_PORT '' "${current[3]}")
+      [[ "${current[0],,}" =~ ^[[:space:]]*reality[[:space:]]*$ ]] && settings+=(OUTBOUND_MODE auto "${current[0]}")
+      write_settings --if-current "${settings[@]}" || return
       disable_managed_reality || return
       systemctl restart tunnelgosha || return
       echo "[ok] Reality removed and TunnelGosha restarted. The Xray executable was left installed."
@@ -699,15 +945,20 @@ reality() {
 
 aether_usage() {
   echo "Usage: sudo tunnelgosha aether set [--aether-bin=/absolute/path] [--socks-port=PORT]" >&2
+  echo "       [--cli-style=auto|pattng|cluvex] [--state-dir=/absolute/path]" >&2
   echo "       [--protocol=MODE] [--scan=MODE] [--noize=PROFILE] [--fragment=true|false]" >&2
   echo "       [--peer=IP:PORT] [--gool-peer=IP:PORT] [--family=4|6|auto]" >&2
-  echo "       sudo tunnelgosha aether test | remove | status" >&2
+  echo "       [--quick-reconnect=true|false] [--exit-node=freedom|psiphon|tor|custom]" >&2
+  echo "       [--psiphon=off|auto|US|DE|NL|GB|FR|CA|JP|SG] [--tor=true|false] [--dial-mode=oob.0] [--finalmask=JSON_OBJECT]" >&2
+  echo "       sudo tunnelgosha aether get-warp-keys [--via=direct|outbound] | clear-warp-keys | test | remove | status" >&2
+  core_install_usage aether
   echo "Omitted options keep saved values. Use --socks-port= for app child mode." >&2
+  echo "WARP credentials are optional: hidden prompts on a terminal, or up to three stdin lines (team, token, license). Empty stdin enrolls regular WARP." >&2
 }
 
 test_aether() {
   local -a settings=()
-  mapfile -d '' -t settings < <(read_settings --as-relay AETHER_BIN AETHER_SOCKS_PORT)
+  mapfile -d '' -t settings < <(read_settings AETHER_BIN AETHER_SOCKS_PORT)
   if [[ "${#settings[@]}" -ne 2 ]]; then return 1; fi
   if [[ -n "${settings[0]}" && -n "${settings[1]}" ]] &&
      { ! managed_support_unit "${AETHER_SERVICE}" || ! systemctl is-active --quiet "${AETHER_SERVICE}"; }; then
@@ -727,10 +978,13 @@ change_aether() {
   local action="$1"
   shift
   local -a keys=(OUTBOUND_MODE AETHER_BIN AETHER_SOCKS_PORT AETHER_PROTOCOL AETHER_SCAN AETHER_NOIZE
-    AETHER_FRAGMENT AETHER_PEER AETHER_GOOL_PEER UPSTREAM_FAMILY)
+    AETHER_FRAGMENT AETHER_PEER AETHER_GOOL_PEER AETHER_CLI_STYLE AETHER_STATE_DIR AETHER_QUICK_RECONNECT
+    AETHER_EXIT_NODE AETHER_PSIPHON AETHER_TOR AETHER_DIAL_MODE AETHER_FINALMASK UPSTREAM_FAMILY)
+  local -a options=('' aether-bin socks-port protocol scan noize fragment peer gool-peer cli-style state-dir
+    quick-reconnect exit-node psiphon tor dial-mode finalmask family)
   local -a before=() next=() changes=() undo=()
   local arg value i was_active=0 was_enabled=0 aether_changed=0 relay_changed=0 failed=0 restored=1
-  mapfile -d '' -t before < <(read_settings --as-relay "${keys[@]}")
+  mapfile -d '' -t before < <(read_settings "${keys[@]}")
   if [[ "${#before[@]}" -ne "${#keys[@]}" ]]; then
     echo "[!] Could not read the current Aether settings." >&2
     return 1
@@ -740,24 +994,20 @@ change_aether() {
     next[0]=aether
     for arg in "$@"; do
       value="${arg#*=}"
-      if [[ "${value}" == *[[:cntrl:]]* || "${value}" == [[:space:]]* || "${value}" == *[[:space:]] ]]; then
+      if [[ "${arg}" != --*=* || "${value}" == *[[:cntrl:]]* || "${value}" == [[:space:]]* ||
+            "${value}" == *[[:space:]] || ( "${arg}" == --family=* && ! "${value}" =~ ^(4|6|auto)$ ) ]]; then
         aether_usage
         return 2
       fi
-      case "${arg}" in
-        --aether-bin=*) next[1]="${value}" ;;
-        --socks-port=*) next[2]="${value}" ;;
-        --protocol=*) next[3]="${value}" ;;
-        --scan=*) next[4]="${value}" ;;
-        --noize=*) next[5]="${value}" ;;
-        --fragment=*) next[6]="${value}" ;;
-        --peer=*) next[7]="${value}" ;;
-        --gool-peer=*) next[8]="${value}" ;;
-        --family=4|--family=6|--family=auto) next[9]="${value}" ;;
-        *) aether_usage; return 2 ;;
-      esac
+      for (( i=1; i<${#options[@]}; i++ )); do
+        if [[ "${arg%%=*}" == "--${options[i]}" ]]; then
+          next[i]="${value}"
+          break
+        fi
+      done
+      if (( i == ${#options[@]} )); then aether_usage; return 2; fi
     done
-    if [[ "${next[1]}" != /* || "${next[1]}" == *[[:cntrl:]]* || ! -f "${next[1]}" || ! -x "${next[1]}" ]]; then
+    if [[ "${next[1]}" != /* || "${next[1]}" == *[[:cntrl:]]* ]] || ! relay_executable "${next[1]}"; then
       echo "[!] Set AETHER_BIN or use --aether-bin with an absolute path to an operator-verified Aether executable." >&2
       return 1
     fi
@@ -772,7 +1022,12 @@ change_aether() {
     if [[ "${before[0],,}" =~ ^[[:space:]]*aether[[:space:]]*$ ]]; then
       next[0]=auto
     fi
-    for i in {1..8}; do next[i]=''; done
+    for i in "${!keys[@]}"; do
+      case "${keys[i]}" in
+        AETHER_STATE_DIR) ;; # Keep the configured location available to explicit WARP management.
+        AETHER_*) next[i]='' ;;
+      esac
+    done
   fi
 
   if managed_support_unit "${AETHER_SERVICE}"; then
@@ -812,7 +1067,7 @@ change_aether() {
       if [[ "${action}" == set ]]; then
         echo "[ok] Aether test passed. Configuration saved and TunnelGosha restarted."
       else
-        echo "[ok] Aether removed and TunnelGosha restarted. The executable was left installed."
+        echo "[ok] Aether removed and TunnelGosha restarted. The executable and WARP enrollment were left in place."
       fi
       return 0
     fi
@@ -848,14 +1103,77 @@ change_aether() {
   return 1
 }
 
+change_warp_keys() {
+  set +x
+  set +a
+  unset -v input team team_token license
+  local action="$1" via="${2#--via=}" field label input='' team='' team_token='' license='' LC_ALL=C
+  if [[ "${action}" == clear-warp-keys ]]; then
+    run_as_relay --aether-clear-warp-keys || return
+  else
+    if [[ -t 0 ]]; then
+      echo "Leave all three fields blank for regular WARP. Teams needs a team slug and its enrollment token; WARP+ needs only a license." >&2
+      for field in team team_token license; do
+        case "${field}" in
+          team) label='Cloudflare Teams slug' ;;
+          team_token) label='Cloudflare Teams enrollment token' ;;
+          license) label='WARP+ license' ;;
+        esac
+        if ! IFS= read -rsp "${label} (hidden): " "${field}"; then
+          printf '\n' >&2
+          return 1
+        fi
+        printf '\n' >&2
+      done
+    else
+      # A successful read finds a NUL or reaches the size cap instead of EOF.
+      if IFS= read -rn 16385 -d '' input; then
+        echo "[!] WARP stdin is too large or contains a NUL byte." >&2
+        return 1
+      fi
+      input="${input%$'\n'}"
+      if [[ "${input}" == *$'\n'*$'\n'*$'\n'* ]]; then
+        echo "[!] Use at most three stdin lines: team, token, license; keep empty placeholders." >&2
+        return 1
+      fi
+      for field in team team_token license; do
+        builtin printf -v "${field}" '%s' "${input%%$'\n'*}"
+        if [[ "${input}" != *$'\n'* ]]; then break; fi
+        input="${input#*$'\n'}"
+      done
+      team="${team%$'\r'}"
+      team_token="${team_token%$'\r'}"
+      license="${license%$'\r'}"
+    fi
+    if [[ "${team}${team_token}${license}" == *[[:cntrl:]]* ]] ||
+       (( ${#team} + ${#team_token} + ${#license} > 16384 )); then
+      echo "[!] Invalid WARP credentials input." >&2
+      return 1
+    fi
+    builtin printf '%s\0' "${via}" "${team}" "${team_token}" "${license}" |
+      run_relay_node "${SERVER_JS}" --aether-get-warp-keys || return
+  fi
+  if managed_support_unit "${AETHER_SERVICE}" && systemctl is-active --quiet "${AETHER_SERVICE}"; then
+    echo "[info] Running managed Aether keeps its current identity until restarted. Run: sudo systemctl restart ${AETHER_SERVICE}"
+  fi
+}
+
 aether() {
   local action="${1:-}" active=inactive enabled=disabled NODE_BIN
   case "${action}" in
-    set) ;;
-    test|remove|status) if [[ $# -ne 1 ]]; then aether_usage; return 2; fi ;;
+    set|install-core) ;;
+    get-warp-keys)
+      if [[ $# -gt 2 || ( $# -eq 2 && ! "${2}" =~ ^--via=(direct|outbound)$ ) ]]; then aether_usage; return 2; fi
+      ;;
+    clear-warp-keys|test|remove|status) if [[ $# -ne 1 ]]; then aether_usage; return 2; fi ;;
+    -h|--help) aether_usage; return 0 ;;
     *) aether_usage; return 2 ;;
   esac
   require_root aether "${action}"
+  if [[ "${action}" == install-core ]]; then
+    with_admin_lock install_core aether "${@:2}"
+    return
+  fi
   if ! installed_private_env; then
     echo "[!] Aether management requires the installed, private ${DEFAULT_ENV_PATH} (0600, owned by tunnelgosha)." >&2
     return 1
@@ -863,6 +1181,8 @@ aether() {
   NODE_BIN="$(system_node)" || return
   case "${action}" in
     set|remove) with_admin_lock change_aether "$@" ;;
+    get-warp-keys) with_admin_lock change_warp_keys "${action}" "${2:---via=direct}" ;;
+    clear-warp-keys) with_admin_lock change_warp_keys "${action}" '' ;;
     test)
       if ! with_admin_lock test_aether; then
         echo "[!] Aether test failed. For managed mode, verify the Aether unit is running." >&2
@@ -1070,16 +1390,27 @@ byedpi() {
   esac
 }
 
+core_install_menu() {
+  local target="$1" source digest option=--file
+  read -rp "Absolute local asset path or pinned official GitHub Linux release URL (blank cancels): " source || return
+  if [[ -z "${source}" ]]; then return 0; fi
+  if [[ "${source}" == https://* ]]; then option=--url; fi
+  read -rp "Trusted SHA-256 of the complete asset: " digest || return
+  "${target}" install-core "${option}=${source}" "--sha256=${digest}"
+}
+
 aether_menu() {
-  local opt binary port protocol
+  local opt binary port protocol style advanced field value via confirm
   local -a options=()
-  echo "1) Configure Aether  2) Test  3) Remove  4) Status  0) Back"
-  read -rp "Select [0-4]: " opt || return
+  echo "1) Configure Aether  2) Test  3) Remove  4) Status"
+  echo "5) Get WARP keys  6) Clear WARP keys  7) Install verified Aether core  0) Back"
+  read -rp "Select [0-7]: " opt || return
   case "${opt}" in
     1)
       read -rp "Verified Aether executable (absolute path; blank keeps saved): " binary || return
       read -rp "Managed SOCKS port (blank keeps saved, '-' uses app child mode): " port || return
       read -rp "Protocol (masque/masque-h2/wg/gool/gool-classic/mim; blank keeps saved): " protocol || return
+      read -rp "CLI dialect (auto/pattng/cluvex; blank keeps saved): " style || return
       if [[ -n "${binary}" ]]; then options+=("--aether-bin=${binary}"); fi
       if [[ "${port}" == '-' ]]; then
         options+=(--socks-port=)
@@ -1087,11 +1418,67 @@ aether_menu() {
         options+=("--socks-port=${port}")
       fi
       if [[ -n "${protocol}" ]]; then options+=("--protocol=${protocol}"); fi
+      if [[ -n "${style}" ]]; then options+=("--cli-style=${style}"); fi
+      read -rp "Configure advanced Aether settings? [y/N]: " advanced || return
+      if [[ "${advanced}" == [Yy] ]]; then
+        echo "Blank keeps saved values; '-' resets a field to its default. Optional features depend on core capabilities."
+        for field in 'state-dir|Private WARP state directory (absolute path)' 'scan|Scan (default/turbo/balanced/thorough/stealth/ironclad)' 'noize|Noize profile' \
+          'fragment|Fragment (true/false)' 'peer|Peer (IP:port)' 'gool-peer|Gool peer (IP:port)' \
+          'quick-reconnect|Quick reconnect (true/false)' 'exit-node|Exit node (freedom/psiphon/tor/custom)' \
+          'psiphon|Psiphon (off/auto/US/DE/NL/GB/FR/CA/JP/SG)' 'tor|Tor (true/false)' 'dial-mode|Dial mode (oob.0)' 'finalmask|Final mask (JSON object)'; do
+          IFS= read -rp "${field#*|}: " value || return
+          if [[ -n "${value}" ]]; then
+            if [[ "${value}" == '-' ]]; then value=''; fi
+            options+=("--${field%%|*}=${value}")
+          fi
+        done
+        read -rp "Shared upstream IP family (4/6/auto; blank keeps saved): " value || return
+        if [[ -n "${value}" ]]; then options+=("--family=${value}"); fi
+      fi
       aether set "${options[@]}"
       ;;
     2) aether test ;;
     3) aether remove ;;
     4) aether status ;;
+    5)
+      read -rp "Enrollment route (direct/outbound, default direct): " via || return
+      aether get-warp-keys "--via=${via:-direct}"
+      ;;
+    6)
+      read -rp "Clear the saved local WARP enrollment? [y/N]: " confirm || return
+      if [[ "${confirm}" == [Yy] ]]; then aether clear-warp-keys; fi
+      ;;
+    7) core_install_menu aether ;;
+    0) return 0 ;;
+    *) echo "Invalid option."; return 1 ;;
+  esac
+}
+
+reality_menu() {
+  local opt binary port pin
+  local -a options=()
+  echo "1) Configure Reality  2) Test  3) Remove  4) Status  5) Install verified Xray core  0) Back"
+  read -rp "Select [0-5]: " opt || return
+  case "${opt}" in
+    1)
+      read -rp "Verified Xray executable (absolute path; blank keeps saved): " binary || return
+      read -rp "Managed SOCKS port (blank keeps saved, '-' uses app child mode): " port || return
+      read -rp "Reality endpoint IP (blank keeps saved, '-' clears): " pin || return
+      if [[ -n "${binary}" ]]; then options+=("--xray-bin=${binary}"); fi
+      if [[ -n "${port}" ]]; then
+        if [[ "${port}" == '-' ]]; then port=''; fi
+        options+=("--socks-port=${port}")
+      fi
+      if [[ -n "${pin}" ]]; then
+        if [[ "${pin}" == '-' ]]; then pin=''; fi
+        options+=("--clean-ip=${pin}")
+      fi
+      reality set "${options[@]}"
+      ;;
+    2) reality test ;;
+    3) reality remove ;;
+    4) reality status ;;
+    5) core_install_menu reality ;;
     0) return 0 ;;
     *) echo "Invalid option."; return 1 ;;
   esac
@@ -1119,8 +1506,8 @@ update_menu() {
 dpi_menu() {
   local opt preset port
   echo "1) DNS / IP pool  2) TLS fragmentation  3) Outbound proxy"
-  echo "4) Auto-DPI report  5) Auto-DPI test and apply  6) Configure ByeDPI  7) Remove ByeDPI  8) Aether  0) Back"
-  read -rp "Select [0-8]: " opt || return
+  echo "4) Auto-DPI report  5) Auto-DPI test and apply  6) Configure ByeDPI  7) Remove ByeDPI  8) Aether  9) Reality  0) Back"
+  read -rp "Select [0-9]: " opt || return
   case "${opt}" in
     1) change_dns ;;
     2) change_fragmentation ;;
@@ -1134,6 +1521,7 @@ dpi_menu() {
       ;;
     7) byedpi remove ;;
     8) aether_menu ;;
+    9) reality_menu ;;
     0) return 0 ;;
     *) echo "Invalid option."; return 1 ;;
   esac
@@ -1209,8 +1597,7 @@ if [[ $# -gt 0 ]]; then
       set +x
       set +a
       shift
-      require_root reality "$@"
-      with_admin_lock reality "$@"
+      reality "$@"
       exit $?
       ;;
     aether)
@@ -1238,8 +1625,8 @@ if [[ $# -gt 0 ]]; then
     *)
       echo "Usage: tunnelgosha [link|panel|doctor|ca|ips|profile|family|bbr|restart|logs|status]"
       echo "Outbound settings: tunnelgosha dns | fragment | proxy | auto-dpi [--apply] | byedpi [install|remove|status]"
-      echo "Reality lifecycle: sudo tunnelgosha reality set | test | remove | status"
-      echo "Aether lifecycle: sudo tunnelgosha aether set | test | remove | status"
+      echo "Reality lifecycle: sudo tunnelgosha reality set | test | remove | status | install-core"
+      echo "Aether lifecycle: sudo tunnelgosha aether set | test | remove | status | get-warp-keys | clear-warp-keys | install-core"
       echo "Release updates: sudo tunnelgosha update [--check|--auto-enable|--auto-disable]"
       exit 1
       ;;

@@ -3,6 +3,8 @@
 .env.*
 !.env.example
 /local-ca/
+/.aether/
+**/.aether/
 
 # Generated files and local tooling
 node_modules/

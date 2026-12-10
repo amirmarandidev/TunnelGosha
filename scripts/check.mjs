@@ -25,6 +25,10 @@ function* modulesIn(dir) {
 }
 
 const files = ["server.mjs", ...["src", "examples", "scripts", "test"].flatMap((dir) => [...modulesIn(dir)])];
+const localTests = JSON.parse(read("package.json")).scripts["test:local"].split(/\s+/);
+for (const file of files.map((name) => name.replaceAll("\\", "/")).filter((name) => /^test\/[^/]+\.test\.mjs$/.test(name))) {
+  assert.ok(localTests.includes(file), `${file} must run under npm run test:local`);
+}
 for (const file of files) {
   const { error, status } = spawnSync(process.execPath, ["--check", file], { cwd: root, stdio: "inherit" });
   if (error) throw error;

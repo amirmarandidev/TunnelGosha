@@ -29,7 +29,7 @@ const CLOUDFLARE_SNAPSHOT = {
 };
 
 // Public recursive services, not CDN ranges. Entries are candidates, not endorsements.
-const CATALOG = [
+export const CATALOG = [
   ["Cloudflare", "1.1.1.1 1.0.0.1 2606:4700:4700::1111 2606:4700:4700::1001", "https://cloudflare-dns.com/dns-query", "1.1.1.1 2606:4700:4700::1111"],
   ["Google Public DNS", "8.8.8.8 8.8.4.4 2001:4860:4860::8888 2001:4860:4860::8844", "https://dns.google/dns-query", "8.8.8.8 2001:4860:4860::8888"],
   ["Quad9", "9.9.9.9 149.112.112.112 2620:fe::fe 2620:fe::9", "https://dns.quad9.net/dns-query", "9.9.9.9 2620:fe::fe"],
@@ -78,7 +78,7 @@ function publicRange(family, start, end) {
   return !NON_PUBLIC_RANGES[family].some((range) => start <= range.end && range.start <= end);
 }
 
-function publicIp(address) {
+export function publicIp(address) {
   const family = net.isIP(address);
   if (!family) return false;
   const value = ipNumber(address, family);

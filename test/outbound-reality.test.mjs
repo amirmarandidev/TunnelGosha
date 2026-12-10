@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildRealityConfig, parseRealityUrl } from "../src/outbound-reality.mjs";
+import { buildRealityConfig, buildRealityUrl, parseRealityUrl, realityFields, REALITY_FINGERPRINTS } from "../src/outbound-reality.mjs";
 
 const ID = "99c80931-f3f1-4f84-bffd-6eed6030f53d";
 const PUBLIC_KEY = "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo";
@@ -88,6 +88,28 @@ test("maps XHTTP modes, decoded paths and host, and gRPC names, authority and mu
   const ipv6Grpc = parseRealityUrl(uri({ endpoint: "[2001:db8::17]:9443",
     params: { type: "grpc", serviceName: "relay", sni: "origin.test", authority: "" } }));
   assert.deepEqual(ipv6Grpc.transportSettings, { serviceName: "relay", multiMode: false, authority: "[2001:db8::17]:9443" });
+});
+
+test("structured Reality profiles canonicalize deterministically and round-trip every transport and fingerprint", () => {
+  const base = { ...realityFields(), host: "[2001:0db8::17]", port: "8443", id: ID.toUpperCase(), serverName: "sni.test",
+    publicKey: PUBLIC_KEY, shortId: "AB77", spiderX: "/private/test" };
+  for (const fingerprint of REALITY_FINGERPRINTS) {
+    for (const fields of [{ network: "tcp", flow: "xtls-rprx-vision" },
+      { network: "xhttp", xhttpHost: "http.test", xhttpPath: "/relay/path", xhttpMode: "stream-one" },
+      { network: "grpc", grpcServiceName: "relay.Service", grpcAuthority: "grpc.test:443", grpcMode: "multi" }]) {
+      const link = buildRealityUrl({ ...base, ...fields, fingerprint });
+      assert.match(link, /^vless:\/\/[a-f0-9-]+@\[2001:db8::17\]:8443\?type=/);
+      const parsed = parseRealityUrl(link);
+      assert.equal(parsed.fingerprint, fingerprint);
+      assert.equal(parsed.shortId, "ab77");
+      assert.equal(buildRealityUrl(realityFields(parsed)), link);
+    }
+  }
+  for (const fields of [{ host: "target.test@wrong.test" }, { host: "[192.0.2.1]" }, { port: "1e3" }, { port: 65536 },
+    { publicKey: `${PUBLIC_KEY}&fp=safari` }, { network: "grpc", flow: "xtls-rprx-vision" },
+    { network: "xhttp", xhttpHost: "target.test\r\nsecret" }]) {
+    assert.throws(() => buildRealityUrl({ ...base, ...fields }), /^Error: Invalid VLESS-REALITY URI:/);
+  }
 });
 
 test("a Clean IP changes only the VLESS address, not SNI or transport settings", () => {

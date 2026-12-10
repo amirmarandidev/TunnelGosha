@@ -112,7 +112,7 @@ function assertTabs(html, selected, lang = null) {
   assert.deepEqual(tabs.sort(), ["clean", "dns"]);
 }
 
-function assertPanel(res) {
+function assertPanel(res, { scripts = res.html.includes('<footer class="credit"') } = {}) {
   assert.equal(res.status, 200);
   assert.equal(res.headers["cache-control"], "no-store");
   assert.equal(res.headers["referrer-policy"], "no-referrer");
@@ -125,7 +125,7 @@ function assertPanel(res) {
   const nonce = /(?:^|;\s*)style-src 'nonce-([A-Za-z0-9_-]{24})'(?:;|$)/.exec(csp)?.[1];
   assert.ok(nonce);
   assert.match(res.html, new RegExp(`<style nonce="${nonce}">`));
-  if (res.html.includes('<footer class="credit"')) {
+  if (scripts) {
     assert.match(csp, new RegExp(`(?:^|;\\s*)script-src 'nonce-${nonce}'(?:;|$)`));
     assert.deepEqual([...res.html.matchAll(/<script\b[^>]*>/gi)].map(([tag]) => tag), [`<script nonce="${nonce}">`]);
     assert.match(res.html, /navigator\.clipboard\.writeText/);
@@ -206,7 +206,7 @@ function runTests() {
     const send = await startRelay(t, { ...env, ENV_FILE: file });
     const get = async (query) => {
       const res = await send(`${PANEL}?${query}`);
-      assertPanel(res);
+      assertPanel(res, { scripts: !query.startsWith("section=outbound&") });
       return res.html;
     };
     const overview = await get("");
@@ -217,6 +217,16 @@ function runTests() {
     }
     assert.doesNotMatch(overview, /<bdi aria-hidden="true">0[1-7]<\/bdi>/);
     assert.doesNotMatch(overview, /<svg[^>]*(?:onload|onclick)|<use\b/);
+    const direct = await get("section=outbound&mode=direct&lang=fa");
+    for (const [section, control] of [["clean", "upstream_ip"], ["fragment", "tls_fragment_len"]]) {
+      const link = direct.match(new RegExp(`<a class="navbtn" href="(\\?section=${section}&amp;lang=fa)">`))?.[1];
+      assert.ok(link, `Outbound Direct must link to ${section} in the selected language`);
+      const destination = await get(link.slice(1).replaceAll("&amp;", "&"));
+      assert.match(destination, /<html lang="fa" dir="rtl">/);
+      assert.match(destination, new RegExp(`name="${control}"`));
+      assert.equal(field(destination, "lang"), "fa");
+      if (section === "clean") assert.match(destination, /class="scan-launch" href="\?scanner=1&amp;tab=clean&amp;lang=fa"/);
+    }
     const off = await get("section=fragment&lang=fa");
     assert.match(off, /href="\?section=fragment&amp;lang=fa" aria-current="page"/);
     assert.match(off, /name="tls_fragment_len"[^>]* disabled>/);

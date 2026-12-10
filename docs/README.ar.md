@@ -15,7 +15,8 @@
   <a href="README.fa.md"><b>فارسی</b></a> •
   <a href="README.ru.md"><b>Русский</b></a> •
   <a href="README.zh.md"><b>简体中文</b></a> •
-  <a href="llms.txt"><b>llms.txt</b></a>
+  <a href="llms.txt"><b>llms.txt</b></a> •
+  <a href="llms-full.txt"><b>المرجع التقني</b></a>
 </p>
 
 ---
@@ -35,7 +36,7 @@
 ## أبرز المزايا
 
 - 🔎 **ماسح IP وDNS متقدّم داخل لوحة الويب:** افتح **IP Scanner** من صفحة **Clean IP** أو **DNS settings** أو القائمة الجانبية لفحص خوادم DNS/DoH ونطاقات Cloudflare من خادمك، مع ترتيب النتائج حسب زمن الاستجابة (`Fastest`/`Slowest`)، ومعاينة مسودة لـ IP واحد، أو اختيار متعدد حتى 32 عنوان IP نظيف / 8 خوادم DNS متوافقة — ولا يُطبَّق أي تغيير إلا بعد **الحفظ**.
-- **إعدادات مستقلة لمسار الخروج:** أبقِ نقل WebSocket الافتراضي واختر الاتصال المباشر، أو بروكسي SOCKS5/HTTP CONNECT، أو مسار VLESS-Reality عبر Xray، أو **Aether Core** (`MASQUE`، `MASQUE-in-MASQUE` / `mim`، `gool`، `gool-classic`، `wg`). توفّر أنت الملف التنفيذي لأي من المحرّكين. يمكنك ضبط DNS وعناوين الوجهة وتجزئة ClientHello في TLS بشكل مستقل. تقارن أداة **Auto-DPI** عدداً محدوداً من المسارات قبل التطبيق.
+- **إعدادات مستقلة لمسار الخروج:** أبقِ نقل WebSocket الافتراضي واختر الاتصال المباشر، أو بروكسي SOCKS5/HTTP CONNECT، أو VLESS-Reality عبر Xray، أو **Aether Core**. تتيح اللوحة اختبار المسار دون تفعيله، وفحص نقاط Aether والتسجيل في WARP اختيارياً. تُضبط عناوين الوجهة وDNS وتجزئة ClientHello بصورة مستقلة.
 - 🎨 **لوحة ويب زجاجية مقسّمة ومتجاوبة (`/<PANEL_KEY>`):** باللغتين الإنجليزية والفارسية، مع قائمة جانبية لسبعة أقسام (`Overview`، `Network`، `Clean IP`، `DNS settings`، `TLS fragmentation`، `Relay`، `Outbound connection`) وحفظ معزول لكل قسم وإعدادات DoH جاهزة (`Cloudflare`، `Google`، `AdGuard`) وتذييل مختوم مع زر **Click to Copy** لعناوين الدعم. لا يُستخدم JavaScript إلا للنسخ الاختياري إلى الحافظة.
 - ⚡ **تزامن مباشر مع [ProxyGosha v1.7.0+](https://github.com/amirmarandidev/ProxyGosha):** يعرض شريط الحالة أعلى لوحة ProxyGosha اتصال TunnelGosha مباشرة باللون الأخضر مع الإصدار وزمن الاستجابة، ويتيح تشغيل أو إيقاف النفق بنقرة واحدة.
 - 🚀 **تثبيت بأمر اقتران (`--pair=`) وقائمة تفاعلية:** نزّل أمر الاقتران الخاص من **ProxyGosha → ⚡ Tunnel Mode** لإعداد Node.js وHTTPS عبر Caddy وTCP BBR وقائمة `sudo tunnelgosha`.
@@ -57,47 +58,63 @@
 - **لا يفك تشفير المحادثات:** ينقل TunnelGosha بيانات بروتوكول تيليجرام المشفرة ولا يغيّر طريقة تشفير تيليجرام.
 - **لوحة الإدارة معزولة تماماً:** يحجب ProxyGosha جميع مسارات لوحة الإدارة عن حركة النفق.
 - **يكفي خادم VPS واحد:** لا يحتاج WebSocket الافتراضي إلى VPS ثانٍ أو إلى `PROXY_DO` في الـ Worker، حتى مع بروكسي صادر عادي أو Reality أو Aether.
-- **بلا حزم npm:** يعمل المسار الافتراضي بـ Node.js (`>= 18.18`) فقط. Xray وAether اختياريان؛ لا يأتيان مع المشروع ولا ينزّلهما المثبّت.
+- **بلا حزم npm:** يعمل المسار الافتراضي بـ Node.js (`>= 18.18`) فقط. Xray وAether اختياريان؛ لا يأتيان مع المشروع ولا يُثبَّتان تلقائياً.
 
 ---
 
 ## قبل البدء
 
-1. **خادم [ProxyGosha](https://github.com/amirmarandidev/ProxyGosha) يعمل على Cloudflare.** استخدم نسختين متوافقتين من المصدر للتنزيلات الخاصة ووسائل النقل الجديدة.
-2. **خادم VPS واحد (Ubuntu / Debian أو Docker)** لديه مسار يعمل إلى الـ Worker. البروكسي المنفصل وخادم Reality ووسيط HTTPS خيارات إضافية وليست متطلبات.
-3. **نطاق موجه إلى IP الخادم (إلزامي):** بروكسي WEB الرسمي في تيليجرام يرفض عناوين IP الخام ويتطلب شهادة HTTPS صالحة على المنفذ `443` — اربط سجل DNS من نوع **`A`** على وضع **DNS-only (سحابة رمادية)** وافتح المنفذين `80` و`443`.
+1. **خادم [ProxyGosha](https://github.com/amirmarandidev/ProxyGosha) يعمل على Cloudflare:** اربط `ADMIN_KEY` ونطاقاً مخصصاً، ويُفضَّل ربط مساحة `SETTINGS_KV` المجانية للتحكم المباشر، مع استخدام نسختين متوافقتين من المصدر. (لا حاجة إلى `PROXY_DO` مع `ws` الافتراضي).
+2. **خادم VPS واحد (Ubuntu / Debian أو Docker):** افتح المنفذين `80` و`443` (`sudo ufw allow 22,80,443/tcp`) وتأكد من توفر اتصال يعمل إلى Cloudflare والـ Worker. البروكسي المنفصل وخادم Reality وAether ووسيط HTTPS خيارات إضافية وليست متطلبات.
+3. **نطاق فرعي أو نطاق خاص موجه إلى IP الخادم (إلزامي):** يرفض بروكسي WEB الرسمي في تيليجرام عناوين IP الخام ويتطلب شهادة HTTPS صالحة على المنفذ `443` — أنشئ سجل DNS من نوع **`A`** على وضع **DNS-only (سحابة رمادية — وليست برتقالية!)** وتأكد عبر `getent ahostsv4 ir.yourdomain.ir` أنه يعيد IP خادمك وليس IP تابعاً لـ Cloudflare.
 
 ---
 
-## الإعداد — ثلاث خطوات بسيطة
+## الإعداد الكامل خطوة بخطوة (من 0 إلى 100)
+
+> للدليل التفصيلي الموسّع (بما في ذلك جميع الخيارات التفاعلية الـ 7 وأقسام اللوحة وقائمة `sudo tunnelgosha` وإستراتيجية التدرج عند الحجب)، راجع [الدليل الإنجليزي الكامل](../README.md) أو [الدليل الفارسي](README.fa.md).
 
 ### الخطوة 1 — صدّر إعدادات الاقتران من ProxyGosha
-1. افتح لوحة **[ProxyGosha](https://github.com/amirmarandidev/ProxyGosha)** (`https://your-cf-domain.com/<ADMIN_KEY>`).
+1. افتح لوحة **[ProxyGosha](https://github.com/amirmarandidev/ProxyGosha)** مباشرةً عبر الشبكة المفتوحة (`https://your-cf-domain.com/<ADMIN_KEY>` — لا تمرّ عبر النفق).
 2. اضغط **⚡ Tunnel Mode** في الشريط العلوي.
-3. نزّل **أمر الاقتران (`--pair=...`)** أو ملف **TunnelGosha `.env`**. احفظ التنزيل الخاص بعيداً عن السجلات.
+3. اختر **Download TunnelGosha `.env`** *(المُفضّل والأكثر أماناً لتجنب وضع الرمز في سطر الأوامر)* أو **Download Pairing Command** (`--pair=...`). احفظ التنزيل الخاص بعيداً عن السجلات وGit.
 
-### الخطوة 2 — شغّل TunnelGosha على خادمك
-
-**من مجلد مصدر TunnelGosha على Ubuntu أو Debian، شغّل أمر الاقتران الذي نزّلته:**
+### الخطوة 2 — ثبّت وشغّل TunnelGosha على خادمك
+- **الطريقة أ1 — التثبيت الآمن عبر `.env` (المُوصى به لـ Ubuntu / Debian):**
 ```bash
+git clone https://github.com/amirmarandidev/TunnelGosha.git
+cd TunnelGosha
+# انسخ ملف tunnelgosha.env المنزّل إلى .env وتحقق من PUBLIC_DOMAIN
+chmod 600 .env
+sudo bash install.sh --from-env
+```
+- **الطريقة أ2 — التثبيت السريع بسطر واحد (`--pair=`):**
+```bash
+git clone https://github.com/amirmarandidev/TunnelGosha.git
+cd TunnelGosha
 sudo bash install.sh --pair=<YOUR_PAIR_TOKEN>
 ```
+*(أو شغّل `sudo bash install.sh` بلا وسائط للإدخال التفاعلي الكامل؛ ويدعم المثبّت `--domain=` و`--profile=video|balanced|mobile` و`--family=4|6|auto` و`--bbr`/`--no-bbr` و`--reset` ويعدّ Node.js 22 وCaddy Auto-HTTPS بلا HTTP/3 وخدمة `tunnelgosha`.)*
 
-**أو باستخدام Docker Compose:**
+- **الطريقة ب — باستخدام Docker Compose:**
 ```bash
 git clone https://github.com/amirmarandidev/TunnelGosha.git
 cd TunnelGosha && cp .env.example .env
 # أدخل الإعدادات من تنزيل .env الخاص في ProxyGosha
+chmod 600 .env
 docker compose up -d --build
 ```
 
-### الخطوة 3 — الإدارة السهلة والاتصال
+- **الطريقة ج — التشغيل اليدوي (`node server.mjs` خلف Caddy أو Nginx):** انسخ `.env.example` إلى `.env`، عبّئ `PUBLIC_DOMAIN` و`UPSTREAM_URL` و`RELAY_KEY`، ثم شغّل `node server.mjs` وضع [Caddy](../examples/Caddyfile.example) أو [Nginx](../examples/nginx.conf.example) أمام `127.0.0.1:8080`.
 
-اجعل قراءة `.env` والكتابة فيه للمالك فقط (الصلاحية `0600` على Unix أو تحكم مكافئ في الوصول). في تثبيت الخدمة، يملك حساب `tunnelgosha` الملف `/etc/tunnelgosha/.env`.
+### الخطوة 3 — الربط المتبادل في ProxyGosha والتشخيص والاتصال
+اجعل قراءة `.env` والكتابة فيه للمالك فقط (`0600` على Unix أو تحكم مكافئ في الوصول). في تثبيت الخدمة، يملك حساب `tunnelgosha` الملف `/etc/tunnelgosha/.env`.
 
-- **لوحة المتصفح:** يقدّم TunnelGosha اللوحة الخاصة مباشرة على `https://ir.yourdomain.ir/<PANEL_KEY>`، حتى في وضع `hop`، مع حماية CSRF. يعمل التنقل والنماذج والأدوات دون JavaScript. السكربت الوحيد مسموح به عبر `nonce` في سياسة CSP، ومخصص للنسخ إلى الحافظة؛ يمكنك أيضاً نسخ النص يدوياً. لا تظهر قيم الأسرار المخزّنة في HTML أو التشخيص. بعد ضبط `PROXY_SECRET`، صدّر رابط تيليجرام في طرفية خاصة بالأمر `node server.mjs --print-link`. يمكن أن يعرض `sudo tunnelgosha link` عنوان اللوحة وروابط تيليجرام أيضاً؛ لا تسجّل مخرجات هذين الأمرين.
-- **القائمة التفاعلية:** شغّل `sudo tunnelgosha` في أي وقت دون حفظ أوامر Linux.
-- **المراقبة الحية من ProxyGosha:** اضبط `RELAY_DOMAIN`. يظهر الاتصال باللون الأخضر عند نجاح فحص الحالة المصادَق عليه، وقد يعرض الشريط وسائل النقل النشطة التي أبلغ عنها TunnelGosha.
+1. **استخراج الروابط وعناوين الخروج:** في طرفية خاصة شغّل `sudo tunnelgosha link` للحصول على رابط `tg://webproxy` (مع QR عند توفر `qrencode`) وعنوان اللوحة الخاصة (`https://ir.yourdomain.ir/<PANEL_KEY>` أو `?lang=fa`)، وشغّل `sudo tunnelgosha ips` لمعرفة IP الخروج الاختياري لـ `RELAY_IP`. (للتشغيل اليدوي: `node server.mjs --print-link`). لا تسجّل المخرجات.
+2. **إكمال الربط في ProxyGosha:** في **ProxyGosha → ⚡ Tunnel Mode** أدخل `RELAY_DOMAIN` (و`RELAY_IP` اختيارياً)، وتأكد من تشغيل مفتاح Tunnel Mode (الأخضر)، وانتظر تحوّل شريط الحالة الحي إلى **الأخضر (متصل)**.
+3. **الفحص والإدارة:** شغّل `sudo tunnelgosha doctor` (أو افتح اللوحة بدون JavaScript عبر `?section=overview|network|clean|dns|fragment|relay|outbound` وماسح `?scanner=1`)، أو افتح القائمة التفاعلية الكاملة عبر `sudo tunnelgosha`.
+
+> في حالة تعثّر اتصال الخادم بـ Cloudflare، استخدم **IP Scanner** من اللوحة لاختيار IP نظيف وDoH متوافق، وجرّب `TLS fragmentation` و`Auto-DPI`، أو فعّل مسارات **Proxy / Reality / Aether Core (مع Get WARP keys المدمج)** دون الحاجة إلى `PROXY_DO`، أو `h2-mux`/`http-relay`/`hop` مع `PROXY_DO`.
 
 ---
 
@@ -119,31 +136,68 @@ docker compose up -d --build
 
 ## مسار الاتصال الصادر
 
-`OUTBOUND_MODE` مستقل عن `RELAY_TRANSPORT`. يختار `auto` (الافتراضي) Reality إن كان مُعدّاً، ثم Aether المُعدّ، ثم البروكسي المُعدّ، وإلا `direct`، ولا يبدّل المسار عند الفشل. يَستخدم `proxy` رابط `UPSTREAM_PROXY` من نوع `socks5://` أو `socks5h://` أو `http://` CONNECT. يعمل البروكسي وReality وAether مع `ws` بلا `PROXY_DO`.
+`OUTBOUND_MODE` مستقل عن `RELAY_TRANSPORT`. يختار `auto` (الافتراضي) أول مسار مُعدّ وفق ترتيب **Reality > Aether > Proxy > Direct**. لا ينتقل إلى مسار آخر عند فشل الاختيار. تعمل المسارات كلها مع `ws` دون `PROXY_DO`.
 
-عنوان الـ Worker الثابت (`UPSTREAM_IP`) أو قائمة `UPSTREAM_IPS` التي تتكيف مع حالة الاتصال أو DNS المخصص/DoH مستقلة عن `UPSTREAM_REALITY_CLEAN_IP`، الذي يحدد عنوان خادم Reality وحده. بدونه يُحل اسم خادم Reality الخاص به عبر DNS المخصص أو DoH المختار، وإلا عبر DNS النظام؛ لا تُستخدم قائمة عناوين الـ Worker لخادم Reality.
+### تبويبات الاتصال الصادر
 
-يقبل `UPSTREAM_REALITY_URL` روابط VLESS-Reality القياسية فقط عبر TCP أو XHTTP أو gRPC، وفق قائمة معاملات مسموح بها. اجعل `XRAY_BIN` مساراً مطلقاً لملف Xray التنفيذي الذي وفّرته وتحققت منه. عندما يكون `XRAY_SOCKS_PORT` فارغاً أو غير مضبوط، يعمل Xray كعملية فرعية غير جذرية ضمن القيود الأمنية للتطبيق، مع منفذ SOCKS محلي مؤقت يتطلب المصادقة. في تثبيت systemd، يُستخدم المنفذ `1024` إلى `65535` مع خدمة `tunnelgosha-xray.service`؛ غيّر رابطها من سطر الأوامر.
+افتح **Outbound connection** في اللوحة الخاصة عند `https://ir.yourdomain.ir/<PANEL_KEY>?section=outbound`. تبويبات **Automatic** و**Direct** و**Proxy** و**Reality** و**Aether Core** روابط `GET` تعمل دون JavaScript؛ فتح أحدها لا يفعّله. يعرض التبويب التلقائي الأولوية والجاهزية والمسار النشط. يظهر Aether دائماً حتى دون ملف تنفيذي.
+
+- **Test Active Outbound** يختبر المسار النشط، بينما يختبر كل تبويب مساره بإعدادات المسودة عند الإمكان. يدل النجاح على TLS متحقق منه إلى الـ Worker أو وسيط HTTPS المختبَر، لا على نجاح جلسة تيليجرام. لا يحفظ الاختبار شيئاً ولا يغيّر المسار النشط ولا يعيد تشغيل خدمة؛ تستخدم اختبارات النمط المُدار المستمع المحفوظ. استخدم **Doctor** مع `PROXY_SECRET` لاختبار البروتوكول.
+- **Save settings** يحفظ الملف دون تغيير `OUTBOUND_MODE`؛ قد تتأثر الاتصالات الجديدة إذا كان هذا الملف نشطاً أو اختاره `auto`. اختر **Use this route** أو **Save and use** لتفعيل المسار صراحةً. يعيد **Discard draft** فتح التبويب نفسه بالقيم المحفوظة؛ مغادرة القسم لا تحفظ شيئاً. قد تستمر الجلسات الحالية على مسارها السابق.
+- **Direct** يعرض الإعدادات ويتيح الانتقال إلى **DNS settings** و**Clean IP** و**TLS fragmentation**. يتقدم `UPSTREAM_IP` على DNS النظام أو DNS المخصص أو DoH أو قائمة `UPSTREAM_IPS` الخاصة بالـ Worker. يُطبّق `TLS_FRAGMENT_MODE=off|tcp|tls-record|both` بصورة مستقلة، مع التحقق من شهادة التطبيق واسم المضيف، ولا يغيّر مصافحة Xray.
+- **Proxy** يتضمن حقول النوع (`socks5://` أو `socks5h://` أو `http://` لـ CONNECT)، والمضيف والمنفذ واسم المستخدم وكلمة المرور الاختياريين. للرابط الملصق (`UPSTREAM_PROXY`) أولوية، وهو وبيانات الاعتماد للكتابة فقط. اتركها فارغة للإبقاء عليها مع العنوان نفسه، وأعد إدخالها أو اختر **Use no authentication** عند تغيير العنوان. يزيل **Remove saved proxy** الملف المحفوظ. لا يُفوّض `socks5h` أو CONNECT حلَّ اسم الـ Worker للبروكسي إلا في وضع DNS النظام ودون IP ثابت.
+
+### Reality عبر Xray
+
+أدخل عنوان الخادم ومنفذه وUUID وFlow (`none` أو `xtls-rprx-vision` مع TCP فقط) ونوع النقل وSNI وبصمة uTLS والمفتاح العام (`pbk`) والمعرّف القصير الاختياري (`sid`) وSpiderX (`spx`). يعمل TCP دون ترويسة؛ يتيح XHTTP المسار والمضيف الاختياري ووضع `auto|packet-up|stream-up|stream-one`، ويتيح gRPC اسم الخدمة وAuthority اختيارية ووضع `gun|multi`. البصمات المقبولة: `chrome`، `firefox`، `safari`، `ios`، `android`، `edge`، `360`، `qq`، `random`، `randomized`.
+
+الرابط الكامل وUUID والمفتاح العام والمعرّف القصير حقول للكتابة فقط. ينشئ **Import as draft** مسودة خاصة على الخادم بعد التحقق من رابط `vless://` دون حفظه أو تفعيله. اترك الحقول الحساسة فارغة للاحتفاظ بقيمها، أو امسح المعرّف القصير أو إعداد Reality صراحةً. يتطلب **Export vless:// link** طلب `POST` محمياً من CSRF، وينزّل المسودة الصالحة أو الملف المحفوظ كمرفق نصي خاص دون عرض الرابط في HTML. يثبّت `UPSTREAM_REALITY_CLEAN_IP` عنوان الاتصال بخادم Reality وحده، لا هوية الاتصال أو وجهة الـ Worker. في غيابه يُستخدم DNS المخصص/DoH المختار أو DNS النظام، لا قائمة عناوين الـ Worker.
+
+`XRAY_BIN` مسار مطلق لملف تنفيذي موثوق. مع `XRAY_SOCKS_PORT` فارغ، يعمل Xray كعملية فرعية غير جذرية بمنفذ SOCKS محلي مؤقت ومصادَق عليه. المنفذ `1024` إلى `65535` في systemd يخص `tunnelgosha-xray.service`. استخدم CLI لتغيير مسار الملف المثبّت أو إعدادات الخدمة المُدارة؛ يمكن ضبط ملف العملية الفرعية من اللوحة.
 
 ```bash
-sudo tunnelgosha reality set [--xray-bin=/absolute/verified/xray] [--socks-port=PORT]
+sudo tunnelgosha reality set --xray-bin=/usr/local/bin/xray --socks-port=1080
+sudo tunnelgosha reality test
 ```
 
-أدخل الرابط فقط في المطالبة المخفية في الطرفية أو عبر stdin خاص، لا في وسائط الأمر. غياب أحد الخيارين يُبقي قيمته السابقة؛ استخدم `--socks-port=` لاختيار العملية الفرعية. الأوامر الفرعية `test` و`remove` و`status` في `sudo tunnelgosha reality` تختبر المسار أو تحذف الإعداد أو تعرض الحالة دون كشف الرابط. في وضع الخدمة، يعيد `set` تشغيل Xray ويختبر المسار قبل إعادة تشغيل TunnelGosha، ويحاول استعادة الإعدادات وحالة الخدمة عند الفشل. لا يُنزّل TunnelGosha برنامج Xray.
+أضف `--clean-ip=IP` لتثبيت العنوان، أو `--clean-ip=` لمسحه، أو `--socks-port=` للعملية الفرعية. أدخل الرابط فقط في المطالبة المخفية أو عبر stdin خاص، لا في وسائط الأمر. يختار `set` مسار Reality صراحةً، ويعيد تشغيل خدمة Xray المُدارة ويختبرها قبل إعادة تشغيل TunnelGosha مع محاولة التراجع عند الفشل. يعرض `status` الحالة دون الرابط، ويمسح `remove` الملف دون حذف البرنامج.
 
-`TLS_FRAGMENT_MODE` مستقل: يباعد `tcp` بين عمليات الكتابة، ويقسّم `tls-record` رسالة ClientHello إلى سجلات TLS صالحة، ويجمع `both` بينهما. تحترم كل وسائل النقل الإعداد لاتصالات HTTPS/WSS الصادرة من التطبيق مع تحقق صارم من الشهادة واسم المضيف. لا يعدّل مصافحة Reality التي ينفّذها Xray، ولا يزوّر الحزم أو ينفّذ إرباك DPI على مستوى الحزم، ولا يتطلب صلاحيات شبكية منخفضة المستوى في النواة.
+### Aether Core
 
-### مسار Aether الاختياري
+`AETHER_BIN` هو المسار المطلق للملف التنفيذي المتحقق منه. مع `AETHER_SOCKS_PORT` فارغ يعمل Aether كعملية فرعية غير جذرية على منفذ محلي مؤقت؛ وفي systemd يُستخدم منفذ ثابت من `1024` إلى `65535` مع `tunnelgosha-aether.service`. غيّر ملف المحرك المثبّت والإعدادات المُدارة من CLI؛ يبقى ضبط العملية الفرعية متاحاً في اللوحة. SOCKS5h على `127.0.0.1` دون مصادقة؛ لا تكشفه للشبكة. يحل Aether أسماء الـ Worker والوسيط ما لم يُضبط `UPSTREAM_IP` أو `RELAY_HOP_IP` صراحةً مع استمرار التحقق من TLS في التطبيق.
 
-يختار `OUTBOUND_MODE=aether` هذا المسار صراحةً حتى مع ضبط Reality. اضبط `AETHER_BIN` على المسار المطلق لملف Aether تنفيذي محلي تتحقق منه وتوفّره بنفسك ويمكن لحساب التطبيق أو الخدمة تشغيله. لا يرفقه TunnelGosha ولا ينزّله.
+- **صيغة CLI:** `AETHER_CLI_STYLE=auto|pattng|cluvex`. يفحص TunnelGosha خيارات الملف التنفيذي عبر `--help`. يستخدم MASQUE الافتراضي المتوافق على IPv4 الخيارين `--masque -4` أو `--protocol masque --ip v4`، مع إعداد خاص ومستمع محلي وHTTP/3 والتحقق من TLS والمسح `balanced`. لا يُستبدل خيار غير مدعوم بصمت.
+- **البروتوكول والنقاط:** `AETHER_PROTOCOL=masque|masque-h2|mim|gool|gool-classic|wg` (الافتراضي `masque`) ليس وسيلة نقل للنفق. يحدد `UPSTREAM_FAMILY=4|6|auto` استخدام IPv4 أو IPv6 أو كليهما. `AETHER_PEER` للمحرك لا للـ Worker؛ و`AETHER_GOOL_PEER` نظير داخلي لـ `gool` فقط. استخدم `IPv4:port` أو `[IPv6]:port`؛ يتطلب تثبيت النظير الخارجي خياراً معلناً يدعمه البروتوكول.
+- **المسح والتمويه وإعادة الاتصال:** `AETHER_SCAN=default|turbo|balanced|thorough|stealth|ironclad`؛ يستخدم `default` القيمة `balanced`، وتقابل `stealth` قيمة `verified` في Cluvex حين تعلنها المساعدة. `AETHER_NOIZE=auto|off|light|firewall|balanced|gfw|aggressive`، و`auto` يعني إعداد المحرك الافتراضي. `AETHER_FRAGMENT=false|true` لتجزئة المحرك لا التطبيق، و`AETHER_QUICK_RECONNECT=false|true` لإعادة الاتصال السريعة.
+- **عقدة الخروج:** `AETHER_EXIT_NODE=freedom|psiphon|tor|custom`، و`AETHER_PSIPHON=off|auto|US|DE|NL|GB|FR|CA|JP|SG`، و`AETHER_TOR=false|true`. يمكن ترك `AETHER_DIAL_MODE` فارغاً أو ضبطه على `oob.0`، و`AETHER_FINALMASK` فارغ أو كائن JSON محدود ومتحقق منه. لا توفر إصدارات Aether الأصلية من Cluvex وPattN/PattNG خيارات أصلية للخروج المخصص أو `dialMode` أو `finalMask`؛ تستخدم واجهة PattN محرك Xray لها. لا تُرسل الخيارات غير المعلنة وتُرفض الإعدادات غير المدعومة.
+- **المعاينة والمسح:** يُحدّث طلب `POST` محمي من CSRF معاينة الأمر دون إظهار المفاتيح أو مسار الحالة الخاصة أو قيمة القناع. يفحص مسح النقطة أثر WARP من Cloudflare عبر محرك محلي معزول عندما يتوفر محرك متوافق وتسجيل WARP. وإلا فبديل MASQUE لا يثبت إلا شهادة TLS واسم مضيف Cloudflare والتفاوض على ALPN `h2`، ولا يختبر WARP أو QUIC أو UDP. لا يُعتد بنتيجة TCP مع WireGuard. تبقى النقطة الناتجة مسودة غير محفوظة.
 
-- يقبل `AETHER_PROTOCOL` القيم `masque` (الافتراضي) أو `masque-h2` أو `mim` أو `gool` أو `gool-classic` أو `wg`. هذه بروتوكولات محرك Aether وليست وسائل نقل للنفق. تمرّر قيم `UPSTREAM_FAMILY` وهي `4` و`6` و`auto` الخيارات `-4` و`-6` و`--dual` بالترتيب.
-- `AETHER_SCAN` اختياري: `turbo` أو `balanced` أو `thorough` أو `stealth` أو `ironclad`. و`AETHER_NOIZE` اختياري: `off` أو `light` أو `firewall` أو `balanced` أو `gfw` أو `aggressive`. تركهما فارغين يبقي الاختيار للمحرك. `AETHER_FRAGMENT` إما `true` أو `false` (الافتراضي)، وهو مستقل عن `TLS_FRAGMENT_MODE`.
-- يقبل `AETHER_PEER` و`AETHER_GOOL_PEER` عنوان IP حرفياً فقط: `IPv4:port` أو `[IPv6]:port`، والمنفذ من `1` إلى `65535`. لا أسماء مضيفين ولا عناوين URL. لا يُقبل `AETHER_PEER` مع `mim`، ولا يُقبل `AETHER_GOOL_PEER` إلا مع `gool`. العنوانان يخصان المحرك لا وجهة الـ Worker.
+```bash
+sudo tunnelgosha aether set --aether-bin=/usr/local/bin/aether --cli-style=auto --socks-port=
+sudo tunnelgosha aether test
+sudo tunnelgosha aether status
+```
 
-يتصل التطبيق بـ `socks5h` على `127.0.0.1` فقط. يحل Aether اسم الـ Worker عبر النفق مهما كان `UPSTREAM_DNS_MODE`، إلا عند تحديد `UPSTREAM_IP` صراحةً؛ حتى عند تثبيت العنوان تبقى شهادة TLS واسم مضيف الـ Worker قيد التحقق. يحل Aether اسم وسيط HTTPS بالطريقة نفسها ما لم يُضبط `RELAY_HOP_IP`. لا يطلب المستمع مصادقة محلية؛ لا تكشف منفذ SOCKS للشبكة. مع `AETHER_SOCKS_PORT` فارغ يعمل المحرك كعملية فرعية بلا صلاحيات الجذر على منفذ محلي مؤقت. في تثبيت systemd يخصّص المنفذ الثابت من `1024` إلى `65535` لخدمة `tunnelgosha-aether.service`؛ اضبطها من CLI.
+يختار `set` مسار Aether صراحةً ويختبره قبل إعادة تشغيل النفق. يزيل `sudo tunnelgosha aether remove` الملف ويعطّل الخدمة المُدارة، ولا يحذف الملف التنفيذي أو تسجيل WARP. [خيارات CLI الكاملة](llms-full.txt)
 
-يضبط `sudo tunnelgosha aether set --aether-bin=/absolute/path/to/verified/aether` الإعدادات ويختار Aether صراحةً، ثم يفحص المسار قبل إعادة تشغيل النفق. تبقى الخيارات غير المذكورة على قيمها؛ استخدم `--socks-port=` للعملية الفرعية. يفحص `sudo tunnelgosha aether test` اتصال TLS الموثّق بالـ Worker، ويعرض `sudo tunnelgosha aether status` الحالة. يمسح `sudo tunnelgosha aether remove` الإعدادات ويعطّل الخدمة دون حذف الملف التنفيذي، ويعيد الوضع `aether` إلى `auto`. فحص TLS ليس اختباراً كاملاً لبروتوكول تيليجرام. [خيارات CLI الكاملة](llms-full.txt)
+### التسجيل في WARP وتثبيت المحرّكات
+
+يتصل **Get WARP keys** حصراً بـ `api.cloudflareclient.com` عبر TLS مع التحقق من الشهادة واسم المضيف. الوضع الافتراضي مباشر مع محلّل DoH مدمج وتجزئة TLS ClientHello التلقائية لتجاوز DPI، ولا يلجأ إلى عناوين التجمع المثبّتة من المستخدم إلا كملاذ أخير؛ ويمكن اختيار المسار الصادر النشط. تُخزَّن هويتا WireGuard X25519 وMASQUE P-256 منفصلتين في مجلد `.aether` الخاص بجانب `ENV_FILE` افتراضياً. إن عيّنت `AETHER_STATE_DIR` فليكن مساراً مطلقاً للمالك فقط. تعرض الشارات حالة الجاهزية لا المفاتيح أو الرموز.
+
+اترك الحقول فارغة لـ WARP العادي. في Zero Trust سجّل الدخول في المتصفح بحساب مخوّل على `https://<team>.cloudflareaccess.com/warp` وقدّم معرّف الفريق وJWT التسجيل قصير العمر من `token` في استدعاء تطبيق WARP؛ لا يكفي اسم الفريق وحده. تعمل هوية الفريق مع `wg` و`masque` و`masque-h2` فقط؛ لا تُستبدل بهوية شخصية في الأنفاق المتداخلة. ترخيص WARP+ الشخصي اختياري ولا يُستخدم مع الفريق. لا يُحفظ JWT ولا الترخيص.
+
+```bash
+sudo tunnelgosha aether get-warp-keys --via=direct
+```
+
+يستخدم `--via=outbound` المسار الصادر النشط. أدخل معرّف الفريق ثم JWT ثم الترخيص في المطالبات المخفية، أو عبر 0 إلى 3 أسطر stdin خاصة مع إبقاء الأسطر الفارغة قبل القيم اللاحقة. يمسح **Clear WARP keys** أو `sudo tunnelgosha aether clear-warp-keys` الحالة المحلية فقط. بعد التسجيل أو المسح، نفّذ `sudo systemctl restart tunnelgosha-aether.service` للخدمة المُدارة؛ قد تنتهي الجلسات القائمة باستخدام هويتها السابقة.
+
+```bash
+sudo tunnelgosha reality install-core --file=/path/to/asset --sha256="$TRUSTED_SHA256"
+sudo tunnelgosha aether install-core --file=/path/to/asset --sha256="$TRUSTED_SHA256"
+```
+
+قدّم ملفاً تنفيذياً أو أرشيفاً محلياً موثوقاً (أو `--file=-` من stdin) وبصمة SHA-256 من مصدر موثوق. يقبل CLI صراحةً `--url=` لملف إصدار محدد ومسموح به على GitHub. يُفحص SHA-256 للنسخة المرحلية قبل قراءة الأرشيف، ولا يُثبَّت سوى الملف التنفيذي بصلاحية `0755` تحت `/usr/local/bin/`. استعمل المسار المطبوع في `set`. لا يُفعّل المثبّت المسار أو يعيد تشغيل الخدمات، ولا تنزيل للمحرّكات من اللوحة.
 
 **الوضع المحلي:** استخدم `MITM_MODE=local` أو `--local-mitm` على Windows أو Linux أو macOS. اضبط `LISTEN_HOST=127.0.0.1` واختر `LISTEN_PORT=443` (الافتراضي محلياً) واسماً واحداً تملكه لـ `PUBLIC_DOMAIN`، مختلفاً عن اسم الـ Worker ودون محارف بدل. اربط هذا الاسم وحده بـ `127.0.0.1` في ملف `hosts`. شغّل `node server.mjs --local-mitm --ca-init` للتهيئة الصريحة عبر OpenSSL و`node server.mjs --local-mitm --ca-print` لعرض الشهادة العامة فقط. أضف الثقة يدوياً في التطبيق أو النظام؛ لا يتغير البروكسي أو مخزن الثقة تلقائياً ولا تُستخدم الشهادة المحلية للتحقق من TLS الصادر.
 
@@ -182,8 +236,11 @@ sudo tunnelgosha reality set [--xray-bin=/absolute/verified/xray] [--socks-port=
 | `UPSTREAM_REALITY_URL` / `UPSTREAM_REALITY_CLEAN_IP` | الرابط مع `reality`، والعنوان اختياري | — | رابط VLESS-Reality الخاص وعنوان ثابت اختياري لخادم Reality. |
 | `XRAY_BIN` / `XRAY_SOCKS_PORT` | الملف التنفيذي مع `reality`، والمنفذ اختياري | — | مسار Xray المطلق؛ منفذ فارغ للعملية الفرعية أو من `1024` إلى `65535` لخدمة systemd. |
 | `AETHER_BIN` / `AETHER_SOCKS_PORT` | الملف التنفيذي لتشغيل Aether، والمنفذ اختياري | — | المسار المطلق للملف الموثوق؛ منفذ فارغ للعملية الفرعية أو من `1024` إلى `65535` لخدمة systemd. |
-| `AETHER_PROTOCOL` / `AETHER_SCAN` / `AETHER_NOIZE` / `AETHER_FRAGMENT` | لا | `masque` / الافتراضي / الافتراضي / `false` | بروتوكول Aether (`masque`، `masque-h2`، `mim`، `gool`، `gool-classic`، `wg`) وخيارات المسح وNoize والتجزئة الاختيارية. |
+| `AETHER_STATE_DIR` / `AETHER_CLI_STYLE` | لا | `.aether` بجانب `ENV_FILE` / `auto` | مجلد تسجيل خاص (مسار مطلق عند تخصيصه) وصيغة `auto` أو `pattng` أو `cluvex`. |
+| `AETHER_PROTOCOL` / `AETHER_SCAN` / `AETHER_NOIZE` / `AETHER_FRAGMENT` | لا | `masque` / `default` / `auto` / `false` | بروتوكول محرك Aether والمسح والتمويه والتجزئة. |
 | `AETHER_PEER` / `AETHER_GOOL_PEER` | لا | — | نقاط اتصال محرك Aether الحرفية (`IPv4:port` أو `[IPv6]:port`)، مستقلة عن عنوان الـ Worker. |
+| `AETHER_QUICK_RECONNECT` / `AETHER_EXIT_NODE` / `AETHER_PSIPHON` / `AETHER_TOR` | لا | `false` / `freedom` / `off` / `false` | إعدادات إعادة الاتصال وتسلسل الخروج بحسب دعم المحرك. |
+| `AETHER_DIAL_MODE` / `AETHER_FINALMASK` | لا | فارغ / فارغ | `oob.0` أو قناع JSON محدود؛ لا خيارات أصلية لهما في Aether القياسي. |
 | `TLS_FRAGMENT_MODE` | لا | `off` | `off` أو `tcp` أو `tls-record` أو `both`، مع `TLS_FRAGMENT_LEN` و`TLS_FRAGMENT_DELAY_MS`. |
 | `UPDATE_CHECK_ROUTE` | لا | `direct` | `direct` لفحص GitHub مباشرةً أو `outbound` للفحص عبر المسار الصادر المختار. |
 

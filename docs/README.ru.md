@@ -15,7 +15,8 @@
   <a href="README.fa.md"><b>فارسی</b></a> •
   <a href="README.ru.md"><b>Русский</b></a> •
   <a href="README.zh.md"><b>简体中文</b></a> •
-  <a href="llms.txt"><b>llms.txt</b></a>
+  <a href="llms.txt"><b>llms.txt</b></a> •
+  <a href="llms-full.txt"><b>Технический справочник</b></a>
 </p>
 
 ---
@@ -35,7 +36,7 @@
 ## Основные возможности
 
 - 🔎 **Встроенный сканер IP и DNS прямо в веб-панели:** Запускайте **IP Scanner** со страниц **Clean IP**, **DNS settings** или из бокового меню для проверки DNS/DoH и диапазонов Cloudflare прямо с вашего сервера. Доступна сортировка по задержке (`Fastest`/`Slowest`), черновик одного чистого IP и выбор до 32 чистых IP или до 8 совместимых DNS — изменения вступают в силу только после **Save**.
-- **Независимый выбор исходящего маршрута:** Оставьте WebSocket по умолчанию и подключайтесь напрямую, через SOCKS5/HTTP CONNECT, через VLESS-Reality на предоставленном вами Xray или через предоставленный вами **Aether Core** (`MASQUE`, `MASQUE-in-MASQUE` / `mim`, `gool`, `gool-classic`, `wg`). DNS, IP назначения и фрагментация TLS ClientHello настраиваются отдельно. **Auto-DPI** сравнивает ограниченный набор маршрутов перед применением.
+- **Независимый выбор исходящего маршрута:** Оставьте WebSocket по умолчанию и подключайтесь напрямую, через SOCKS5/HTTP CONNECT, через VLESS-Reality на Xray или через **Aether Core**. В панели можно проверить маршрут без его активации, просканировать конечные точки Aether и зарегистрировать WARP. DNS, IP назначения и фрагментация TLS ClientHello настраиваются отдельно.
 - 🎨 **Разделённая адаптивная веб-панель (`/<PANEL_KEY>`):** На английском и персидском, с боковой навигацией по 7 разделам (`Overview`, `Network`, `Clean IP`, `DNS settings`, `TLS fragmentation`, `Relay`, `Outbound connection`), изолированным сохранением каждого раздела, готовыми пресетами DoH (`Cloudflare`, `Google`, `AdGuard`), 5-этапной проверкой и запечатанным подвалом с копированием адресов в один клик (**Click to Copy**). JavaScript используется только для необязательного копирования в буфер обмена.
 - ⚡ **Живая синхронизация с [ProxyGosha v1.7.0+](https://github.com/amirmarandidev/ProxyGosha):** Верхняя полоса статуса в ProxyGosha автоматически показывает зелёный статус подключения TunnelGosha (версию, пинг, профиль) и позволяет включать/выключать туннель одним кликом.
 - 🚀 **Установка командой сопряжения (`--pair=`) и меню `sudo tunnelgosha`:** Закрытая команда из **ProxyGosha → ⚡ Tunnel Mode** настраивает Node.js, Caddy с авто-HTTPS, TCP BBR и веб-панель.
@@ -57,47 +58,63 @@ Telegram  ──(HTTPS/WSS :443)──▶  TunnelGosha (Ваш VPS)  ──(TLS 
 - **Не расшифровывает переписку:** ретранслятор передаёт зашифрованные данные транспортного протокола Telegram и не меняет его схему шифрования.
 - **Админ-панель защищена:** ProxyGosha полностью блокирует доступ к админским маршрутам через туннель.
 - **Достаточно одного VPS:** WebSocket по умолчанию не требует второго VPS или привязки `PROXY_DO` на Worker. Обычный исходящий прокси, Reality и Aether работают с этим же транспортом без `PROXY_DO`.
-- **Без пакетов npm:** для стандартного маршрута достаточно Node.js (`>= 18.18`). Xray и Aether необязательны, не входят в комплект и не загружаются установщиком.
+- **Без пакетов npm:** для стандартного маршрута достаточно Node.js (`>= 18.18`). Xray и Aether необязательны, не входят в комплект и не устанавливаются автоматически.
 
 ---
 
 ## Перед началом
 
-1. **Настроенный [ProxyGosha](https://github.com/amirmarandidev/ProxyGosha) на Cloudflare.** Для приватных файлов и новых транспортов нужны совместимые исходные сборки.
-2. **Один VPS (Ubuntu / Debian или Docker)** с рабочим маршрутом к Worker. Отдельный прокси, сервер Reality или HTTPS-посредник необязательны.
-3. **Домен, направленный на IP вашего VPS (обязательно):** официальный Telegram WEB Proxy не принимает голый IP и требует валидный HTTPS на порту `443`. Создайте `A`-запись в режиме **DNS-only (серое облако)** и откройте порты `80` и `443`.
+1. **Настроенный [ProxyGosha](https://github.com/amirmarandidev/ProxyGosha) на Cloudflare:** задайте `ADMIN_KEY`, привяжите свой домен (и по желанию бесплатный `SETTINGS_KV` для живого переключения). Используйте совместимые исходные сборки. Для транспорта `ws` по умолчанию `PROXY_DO` не требуется.
+2. **Один VPS (Ubuntu / Debian или Docker):** откройте порты `80` и `443` (`sudo ufw allow 22,80,443/tcp`) и убедитесь в наличии рабочего маршрута до Cloudflare / Worker. Отдельный прокси, сервер Reality, Aether или HTTPS-посредник необязательны.
+3. **Отдельный домен/поддомен на IP вашего VPS (обязательно):** официальный Telegram WEB Proxy не принимает голый IP и требует валидный HTTPS на порту `443`. Создайте **`A`-запись** в режиме **DNS-only (серое облако, не оранжевое!)** и проверьте через `getent ahostsv4 ir.yourdomain.ir`, что возвращается именно IP вашего VPS, а не адрес Cloudflare.
 
 ---
 
-## Установка — три простых шага
+## Полная пошаговая установка (от 0 до 100)
+
+> Подробное руководство со всеми 7 интерактивными шагами установщика, таблицей разделов панели, пунктами меню `sudo tunnelgosha` и пошаговым планом обхода блокировок см. в [английской документации](../README.md) или [персидской версии](README.fa.md).
 
 ### Шаг 1 — Экспортируйте настройки сопряжения из ProxyGosha
-1. Откройте панель **[ProxyGosha](https://github.com/amirmarandidev/ProxyGosha)** (`https://your-cf-domain.com/<ADMIN_KEY>`).
+1. Откройте панель **[ProxyGosha](https://github.com/amirmarandidev/ProxyGosha)** напрямую по открытому соединению (`https://your-cf-domain.com/<ADMIN_KEY>`, не через ретранслятор).
 2. Нажмите **⚡ Tunnel Mode** в верхней панели.
-3. Скачайте **команду сопряжения (`--pair=...`)** или **файл `.env` для TunnelGosha**. Не публикуйте скачанные данные и не сохраняйте их в журнал.
+3. Скачайте **файл TunnelGosha `.env`** *(предпочтительнее и безопаснее, так как не передаёт секрет в аргументах процесса)* или **команду сопряжения (`--pair=...`)**. Не публикуйте эти файлы и не записывайте их в журналы или Git.
 
-### Шаг 2 — Запустите на VPS
-
-**В каталоге исходников TunnelGosha на Ubuntu или Debian выполните скачанную команду:**
+### Шаг 2 — Установите и запустите TunnelGosha на VPS
+- **Вариант А1 — Установка из приватного `.env` (рекомендуется для Ubuntu / Debian):**
 ```bash
+git clone https://github.com/amirmarandidev/TunnelGosha.git
+cd TunnelGosha
+# Сохраните скачанный tunnelgosha.env как .env и проверьте PUBLIC_DOMAIN
+chmod 600 .env
+sudo bash install.sh --from-env
+```
+- **Вариант А2 — Быстрая установка одной командой (`--pair=`):**
+```bash
+git clone https://github.com/amirmarandidev/TunnelGosha.git
+cd TunnelGosha
 sudo bash install.sh --pair=<YOUR_PAIR_TOKEN>
 ```
+*(Для полностью интерактивной установки запустите `sudo bash install.sh`; также поддерживаются флаги `--domain=`, `--profile=video|balanced|mobile`, `--family=4|6|auto`, `--bbr`/`--no-bbr`, `--reset`. Скрипт настраивает Node.js 22, Caddy с авто-HTTPS без HTTP/3 и защищённый сервис `tunnelgosha`.)*
 
-**Или через Docker Compose:**
+- **Вариант Б — Через Docker Compose:**
 ```bash
 git clone https://github.com/amirmarandidev/TunnelGosha.git
 cd TunnelGosha && cp .env.example .env
 # Примените параметры из приватного файла .env, скачанного в ProxyGosha
+chmod 600 .env
 docker compose up -d --build
 ```
 
-### Шаг 3 — Управление без знания Linux
+- **Вариант В — Ручной запуск (`node server.mjs` за Caddy или Nginx):** скопируйте `.env.example` в `.env`, задайте `PUBLIC_DOMAIN`, `UPSTREAM_URL`, `RELAY_KEY`, запустите `node server.mjs` и направьте [Caddy](../examples/Caddyfile.example) или [Nginx](../examples/nginx.conf.example) на `127.0.0.1:8080`.
 
+### Шаг 3 — Ответное сопряжение в ProxyGosha, проверка и управление
 Разрешите читать и менять `.env` только владельцу (`0600` в Unix или эквивалентные права). При системной установке `/etc/tunnelgosha/.env` принадлежит учётной записи `tunnelgosha`.
 
-- **Веб-панель:** закрытая панель (`https://ir.yourdomain.ir/<PANEL_KEY>`) с защитой CSRF обслуживается самим TunnelGosha даже в режиме `hop`. Навигация, формы и инструменты работают без JavaScript. Единственный скрипт разрешён через `nonce` в CSP и нужен только для копирования в буфер обмена; текст можно скопировать вручную. Сохранённые секреты не выводятся в HTML панели или диагностике. Задав `PROXY_SECRET`, получите ссылку Telegram командой `node server.mjs --print-link` в приватном терминале. `sudo tunnelgosha link` также может показать адрес панели и ссылки Telegram; не записывайте вывод этих команд в журнал.
-- **Интерактивное меню:** введите `sudo tunnelgosha` в SSH.
-- **Живой статус в ProxyGosha:** укажите домен в `RELAY_DOMAIN`. Индикатор загорается зелёным после успешной проверки с аутентификацией; он может показывать активные транспорты, о которых сообщил TunnelGosha.
+1. **Получение ссылок и исходящего IP:** в закрытом терминале выполните `sudo tunnelgosha link`, чтобы увидеть ссылку `tg://webproxy` (и QR при установленном `qrencode`) и адрес закрытой веб-панели (`https://ir.yourdomain.ir/<PANEL_KEY>` или `?lang=fa`), а также `sudo tunnelgosha ips` для опциональной привязки `RELAY_IP` (при ручном запуске используйте `node server.mjs --print-link`). Не сохраняйте вывод в журналы.
+2. **Активация в ProxyGosha:** в **ProxyGosha → ⚡ Tunnel Mode** укажите `RELAY_DOMAIN` (и при желании `RELAY_IP`), включите переключатель Tunnel Mode (зелёный) и дождитесь зелёного статуса **Connected** с пингом и активными транспортами.
+3. **Диагностика и ежедневная работа:** запустите `sudo tunnelgosha doctor`, откройте веб-панель без JavaScript (`?section=overview|network|clean|dns|fragment|relay|outbound` и сканер `?scanner=1`) или интерактивное меню `sudo tunnelgosha`.
+
+> Если сам VPS плохо дотягивается до Cloudflare: используйте **IP Scanner** для подбора чистого IP и DoH, включите `TLS fragmentation` и `Auto-DPI`, перейдите на **Proxy / Reality / Aether Core (со встроенным Get WARP keys)** без необходимости в `PROXY_DO` или используйте `h2-mux`/`http-relay`/`hop` с `PROXY_DO`.
 
 ---
 
@@ -119,31 +136,68 @@ docker compose up -d --build
 
 ## Исходящий маршрут
 
-`OUTBOUND_MODE` (`auto`, `direct`, `proxy`, `reality`, `aether`) не зависит от `RELAY_TRANSPORT`. `auto` выбирает настроенный Reality, затем настроенный Aether, затем настроенный прокси, иначе прямое соединение; при сбое он не переключается на другой маршрут. `UPSTREAM_PROXY` задаёт обычный `socks5://`, `socks5h://` или `http://` CONNECT. Прокси, Reality и Aether работают с `ws` без `PROXY_DO`.
+`OUTBOUND_MODE` не зависит от `RELAY_TRANSPORT`. Режим `auto` по умолчанию выбирает первый настроенный маршрут в порядке **Reality > Aether > Proxy > Direct**. При сбое выбранного маршрута скрытого переключения нет. Все маршруты работают с `ws` без `PROXY_DO`.
 
-Фиксированный IP Worker (`UPSTREAM_IP`), пул с учётом доступности (`UPSTREAM_IPS`) и выбранный DNS/DoH существуют независимо от `UPSTREAM_REALITY_CLEAN_IP`, который закрепляет адрес сервера Reality. Без этой привязки имя сервера Reality разрешается через выбранный пользовательский DNS/DoH или системный DNS. Пул Worker не используется для сервера Reality.
+### Вкладки исходящих маршрутов
 
-`UPSTREAM_REALITY_URL` принимает только стандартные ссылки VLESS-Reality с TCP, XHTTP или gRPC и разрешёнными параметрами. Укажите в `XRAY_BIN` абсолютный путь к предоставленному и проверенному вами исполняемому файлу. Если `XRAY_SOCKS_PORT` пуст или не задан, Xray запускается без root дочерним процессом в песочнице приложения и открывает временный SOCKS на loopback с аутентификацией. При установке через systemd порт от `1024` до `65535` использует служба `tunnelgosha-xray.service`. Меняйте её ссылку через CLI.
+Откройте **Outbound connection** в закрытой панели по адресу `https://ir.yourdomain.ir/<PANEL_KEY>?section=outbound`. Вкладки **Automatic**, **Direct**, **Proxy**, **Reality** и **Aether Core** являются GET-ссылками и работают без JavaScript. Открытие вкладки не активирует маршрут. Automatic показывает приоритет, готовность и активный маршрут. Aether виден даже без исполняемого файла.
+
+- **Test Active Outbound** проверяет активный маршрут; остальные кнопки Test проверяют маршрут своей вкладки, используя черновые настройки, если это возможно. Успех означает проверенный TLS до Worker или проверяемого HTTPS-посредника, а не обмен данными Telegram. Тест ничего не сохраняет, не переключает живой трафик и не перезапускает службы. В управляемом режиме проверяется сохранённый слушатель. Для проверки протокола используйте **Doctor** с `PROXY_SECRET`.
+- **Save settings** сохраняет профиль без изменения `OUTBOUND_MODE`. Если профиль уже активен или получает приоритет в `auto`, сохранение может влиять на новые соединения. Для явного выбора используйте **Use this route** или **Save and use**. **Discard draft** возвращает сохранённые значения на той же вкладке; выход из раздела тоже ничего не сохраняет. Открытые сессии могут завершиться по прежнему маршруту.
+- **Direct** показывает настройки и даёт ссылки на **DNS settings**, **Clean IP** и **TLS fragmentation**. `UPSTREAM_IP` имеет приоритет над системным/пользовательским DNS, DoH и пулом `UPSTREAM_IPS` Worker. `TLS_FRAGMENT_MODE=off|tcp|tls-record|both` применяется отдельно и не отключает проверку сертификата и имени хоста и не меняет рукопожатие Xray.
+- **Proxy** содержит поля схемы (`socks5://`, `socks5h://`, `http://` CONNECT), имени хоста, порта, необязательных имени пользователя и пароля. Вставленный URL (`UPSTREAM_PROXY`) имеет приоритет. URL и учётные данные доступны только для ввода. Для того же адреса пустые поля сохраняют данные; при смене адреса введите их заново или выберите **Use no authentication**. **Remove saved proxy** удаляет профиль. `socks5h` и CONNECT разрешают имя Worker на прокси только в режиме системного DNS без фиксированного IP.
+
+### Reality на Xray
+
+Укажите адрес и порт сервера, UUID, flow (`none` или `xtls-rprx-vision` только для TCP), транспорт, SNI, отпечаток uTLS, открытый ключ (`pbk`), необязательный короткий ID (`sid`) и SpiderX (`spx`). TCP работает без заголовка; XHTTP поддерживает путь, необязательный хост и `auto|packet-up|stream-up|stream-one`; gRPC поддерживает имя сервиса, необязательный Authority и `gun|multi`. Отпечатки: `chrome`, `firefox`, `safari`, `ios`, `android`, `edge`, `360`, `qq`, `random`, `randomized`.
+
+Полная ссылка, UUID, открытый ключ и короткий ID доступны только для ввода. **Import as draft** проверяет ссылку `vless://` и создаёт закрытый черновик на сервере, ничего не сохраняя и не активируя. Пустые секретные поля сохраняют прежние или импортированные значения; короткий ID или весь профиль можно очистить явно. **Export vless:// link** скачивает проверенный черновик или сохранённый профиль как закрытое текстовое вложение по POST с CSRF-защитой, не выводя ссылку в HTML. `UPSTREAM_REALITY_CLEAN_IP` закрепляет только адрес подключения к серверу Reality, не его идентификатор и не адрес Worker. Без него используется выбранный DNS/DoH либо системный DNS, не пул Worker.
+
+`XRAY_BIN` задаёт абсолютный путь к проверенному файлу. Пустой `XRAY_SOCKS_PORT` запускает дочерний процесс без root с временным аутентифицированным SOCKS на loopback. В systemd порт `1024`–`65535` предназначен для `tunnelgosha-xray.service`. Меняйте путь установленного файла или управляемый профиль через CLI; дочерний профиль можно настроить в панели.
 
 ```bash
-sudo tunnelgosha reality set [--xray-bin=/absolute/verified/xray] [--socks-port=PORT]
+sudo tunnelgosha reality set --xray-bin=/usr/local/bin/xray --socks-port=1080
+sudo tunnelgosha reality test
 ```
 
-Вводите URI только в скрытом запросе терминала или через приватный stdin, не в аргументах. Если опция не указана, сохраняется её прежнее значение. `--socks-port=` выбирает дочерний процесс. Подкоманды `test`, `remove` и `status` в `sudo tunnelgosha reality` проверяют маршрут, удаляют конфигурацию или показывают состояние без вывода ссылки. Для управляемого режима `set` перезапускает Xray и проверяет маршрут до перезапуска TunnelGosha; при сбое пытается восстановить прежние настройки и состояние служб. Xray не загружается автоматически.
+Добавьте `--clean-ip=IP` для привязки адреса, `--clean-ip=` для снятия привязки или `--socks-port=` для дочернего процесса. Передавайте URI в скрытом запросе терминала или через закрытый stdin, не в аргументах. `set` явно выбирает Reality, перезапускает и проверяет управляемый Xray перед перезапуском TunnelGosha, а при сбое пытается восстановить настройки. `status` не выводит ссылку; `remove` очищает профиль, оставляя исполняемый файл.
 
-`TLS_FRAGMENT_MODE` не зависит от исходящего маршрута и транспорта. `tcp` отправляет части с задержкой, `tls-record` разделяет ClientHello на корректные записи TLS, а `both` совмещает оба способа. Все транспорты соблюдают эту настройку для исходящих HTTPS/WSS-соединений приложения со строгой проверкой сертификата и имени хоста. Она не меняет рукопожатие самого Xray, не подделывает пакеты и не выполняет низкоуровневую десинхронизацию DPI, не требует привилегий для работы с сырыми сокетами.
+### Aether Core
 
-### Необязательный маршрут Aether
+`AETHER_BIN` задаёт абсолютный путь к проверенному файлу. Пустой `AETHER_SOCKS_PORT` означает дочерний процесс без root и временный локальный порт; фиксированный порт `1024`–`65535` при установке systemd использует `tunnelgosha-aether.service`. Путь установленного файла и управляемый профиль меняются через CLI; настройка дочернего профиля доступна в панели. SOCKS5h на `127.0.0.1` не требует аутентификации: не открывайте его в сеть. Aether сам разрешает имена Worker и посредника без явных привязок `UPSTREAM_IP` и `RELAY_HOP_IP`; проверка TLS в приложении остаётся включённой.
 
-`OUTBOUND_MODE=aether` явно выбирает Aether, даже если настроен Reality. Задайте `AETHER_BIN` как абсолютный путь к предоставленному и проверенному вами локальному исполняемому файлу, доступному учётной записи приложения или службы. TunnelGosha не поставляет и не скачивает этот файл.
+- **Стиль CLI:** `AETHER_CLI_STYLE=auto|pattng|cluvex`. TunnelGosha проверяет объявленные параметры через `--help`. Совместимый MASQUE по умолчанию в IPv4 использует `--masque -4` или `--protocol masque --ip v4`, закрытую конфигурацию, слушатель loopback, HTTP/3, проверку TLS и сканирование `balanced`. Неподдерживаемые параметры не заменяются незаметно.
+- **Протокол и точки подключения:** `AETHER_PROTOCOL=masque|masque-h2|mim|gool|gool-classic|wg` (по умолчанию `masque`) не задаёт транспорт ретрансляции. `UPSTREAM_FAMILY=4|6|auto` выбирает IPv4, IPv6 или оба. `AETHER_PEER` относится к движку, а не к Worker; `AETHER_GOOL_PEER` задаёт внутреннего пира только для `gool`. Используйте `IPv4:port` или `[IPv6]:port`; внешний пир требует объявленного флага для выбранного протокола.
+- **Сканирование, обфускация, переподключение:** `AETHER_SCAN=default|turbo|balanced|thorough|stealth|ironclad`; `default` использует `balanced`, а `stealth` у Cluvex соответствует объявленному в справке `verified`. `AETHER_NOIZE=auto|off|light|firewall|balanced|gfw|aggressive`; `auto` оставляет выбор движку. `AETHER_FRAGMENT=false|true` управляет фрагментацией движка, не приложения; `AETHER_QUICK_RECONNECT=false|true` управляет быстрым переподключением.
+- **Узел выхода:** `AETHER_EXIT_NODE=freedom|psiphon|tor|custom`, `AETHER_PSIPHON=off|auto|US|DE|NL|GB|FR|CA|JP|SG`, `AETHER_TOR=false|true`. `AETHER_DIAL_MODE` пуст или `oob.0`; `AETHER_FINALMASK` пуст или ограниченный проверяемый объект JSON. Штатные Cluvex и PattN/PattNG Aether не имеют своих флагов для произвольного выхода, `dialMode` и `finalMask`: интерфейс PattN использует для них Xray. Необъявленные флаги не передаются, неподдерживаемые настройки отклоняются.
+- **Предпросмотр и сканирование:** Обновление предпросмотра команды использует POST с CSRF-защитой, без показа ключей, закрытого пути состояния или исходного значения маски. Если есть совместимый движок и регистрация, сканер проверяет WARP через изолированный экземпляр Aether и TLS-ответ Cloudflare trace. Запасная проверка для MASQUE подтверждает только сертификат, имя Cloudflare и ALPN `h2`: это не проверка WARP, QUIC или UDP. Результат TCP не принимается для WireGuard. Найденный адрес и порт остаются несохранённым черновиком.
 
-- `AETHER_PROTOCOL`: `masque` (по умолчанию), `masque-h2`, `mim`, `gool`, `gool-classic` или `wg`. Это протоколы движка, а не варианты транспорта ретрансляции. Значения `UPSTREAM_FAMILY` `4`, `6` и `auto` передаются Aether как `-4`, `-6` и `--dual` соответственно.
-- Необязательный `AETHER_SCAN`: `turbo`, `balanced`, `thorough`, `stealth` или `ironclad`. Необязательный `AETHER_NOIZE`: `off`, `light`, `firewall`, `balanced`, `gfw` или `aggressive`. Если параметр пуст, используется поведение самого движка. `AETHER_FRAGMENT` принимает `true` или `false` (по умолчанию) и не зависит от `TLS_FRAGMENT_MODE`.
-- `AETHER_PEER` и `AETHER_GOOL_PEER` принимают только буквальный `IPv4:port` или `[IPv6]:port` с портом от `1` до `65535`, без имён хостов или URL. `AETHER_PEER` не поддерживается для `mim`, а `AETHER_GOOL_PEER` допустим только для `gool`. Это адреса движка, не адрес назначения Worker.
+```bash
+sudo tunnelgosha aether set --aether-bin=/usr/local/bin/aether --cli-style=auto --socks-port=
+sudo tunnelgosha aether test
+sudo tunnelgosha aether status
+```
 
-Приложение подключается к `socks5h` только на `127.0.0.1`. Имя Worker разрешает Aether независимо от `UPSTREAM_DNS_MODE`, кроме случая с явно заданным `UPSTREAM_IP`. При фиксированном адресе сертификат и имя Worker всё равно проверяются. Aether так же разрешает имя HTTPS-посредника, если для него не задан `RELAY_HOP_IP`. Слушатель не требует аутентификации; не открывайте и не перенаправляйте порт SOCKS в сеть. С пустым `AETHER_SOCKS_PORT` движок запускается дочерним процессом без root на временном локальном порту. В установке systemd фиксированный порт от `1024` до `65535` предназначен для службы `tunnelgosha-aether.service`; меняйте её параметры через CLI.
+`set` явно выбирает Aether и проверяет маршрут до перезапуска TunnelGosha. `sudo tunnelgosha aether remove` очищает профиль и отключает управляемую службу, не удаляя исполняемый файл и регистрацию WARP. [Все параметры CLI](llms-full.txt)
 
-`sudo tunnelgosha aether set --aether-bin=/absolute/path/to/verified/aether` явно выбирает Aether и проверяет маршрут до перезапуска TunnelGosha. Неуказанные параметры сохраняются; `--socks-port=` включает дочерний режим. `sudo tunnelgosha aether test` проверяет TLS к Worker, `sudo tunnelgosha aether status` показывает состояние, а `sudo tunnelgosha aether remove` очищает настройки и отключает службу, не удаляя файл и возвращая режим `aether` в `auto`. Проверка TLS не заменяет проверку протокола Telegram. [Все параметры CLI](llms-full.txt)
+### Регистрация WARP и установка движков
+
+**Get WARP keys** соединяется только с `api.cloudflareclient.com` по TLS с проверкой сертификата и имени. По умолчанию используется прямое подключение со встроенным DoH и автоматической фрагментацией TLS ClientHello для обхода DPI с обращением к пользовательскому пулу IP только в последнюю очередь; также можно выбрать активный исходящий маршрут. Раздельные идентификаторы WireGuard X25519 и MASQUE P-256 хранятся в закрытом каталоге `.aether` рядом с `ENV_FILE`. Если задан `AETHER_STATE_DIR`, путь должен быть абсолютным и доступным только владельцу. Индикаторы показывают готовность, а не ключи или токены.
+
+Для обычного WARP оставьте поля пустыми. Для Zero Trust войдите в браузере с учётной записью, которой разрешена регистрация, на `https://<team>.cloudflareaccess.com/warp`. Укажите имя команды и короткоживущий JWT регистрации Access из параметра `token` в обратном вызове приложения WARP. Одного имени команды недостаточно. Регистрация Teams работает только с `wg`, `masque` и `masque-h2`; во вложенных туннелях личный WARP не подставляется. Личная лицензия WARP+ необязательна и несовместима с Teams. Ни JWT, ни лицензия не сохраняются.
+
+```bash
+sudo tunnelgosha aether get-warp-keys --via=direct
+```
+
+`--via=outbound` использует активный маршрут. Имя команды, JWT и лицензию вводите в скрытых запросах или передавайте через закрытый stdin, от 0 до 3 строк в этом порядке, оставляя пустые строки перед последующими значениями. **Clear WARP keys** или `sudo tunnelgosha aether clear-warp-keys` удаляет только локальную регистрацию. После регистрации или очистки управляемой службы выполните `sudo systemctl restart tunnelgosha-aether.service`; текущие сессии могут завершиться с прежней идентификацией.
+
+```bash
+sudo tunnelgosha reality install-core --file=/path/to/asset --sha256="$TRUSTED_SHA256"
+sudo tunnelgosha aether install-core --file=/path/to/asset --sha256="$TRUSTED_SHA256"
+```
+
+Укажите проверенный локальный файл или архив (либо `--file=-` для stdin) и SHA-256 из доверенного источника. Только CLI принимает `--url=` для разрешённого файла выпуска GitHub с фиксированной версией. SHA-256 промежуточной копии проверяется до открытия архива. В `/usr/local/bin/` устанавливается только исполняемый файл с правами `0755`; передайте напечатанный путь в `set`. Установка не активирует маршрут и не перезапускает службы. Из веб-панели скачать движок нельзя.
 
 **Локальный режим:** на Windows, Linux или macOS задайте `MITM_MODE=local` или `--local-mitm`, `LISTEN_HOST=127.0.0.1` и `LISTEN_PORT=443` (локальное значение по умолчанию). Укажите один точный `PUBLIC_DOMAIN` в вашем владении, отличный от имени Worker. В `hosts` направьте только это имя на `127.0.0.1`. Явная команда `node server.mjs --local-mitm --ca-init` требует OpenSSL; `node server.mjs --local-mitm --ca-print` выводит только открытый сертификат CA. Доверие добавляется вручную в приложении или ОС. Режим не меняет настройки прокси и доверия автоматически и не использует локальный CA для исходящего TLS.
 
@@ -182,8 +236,11 @@ sudo tunnelgosha reality set [--xray-bin=/absolute/verified/xray] [--socks-port=
 | `UPSTREAM_REALITY_URL` / `UPSTREAM_REALITY_CLEAN_IP` | Ссылка для `reality`; IP необязателен | — | Закрытая ссылка VLESS-Reality и необязательная привязка IP сервера Reality. |
 | `XRAY_BIN` / `XRAY_SOCKS_PORT` | Файл для `reality`; порт необязателен | — | Абсолютный путь к проверенному Xray; пустой порт для дочернего процесса или `1024`–`65535` для systemd. |
 | `AETHER_BIN` / `AETHER_SOCKS_PORT` | Файл для запуска Aether; порт необязателен | — | Абсолютный путь к проверенному Aether; пустой порт для дочернего процесса или от `1024` до `65535` для systemd. |
-| `AETHER_PROTOCOL` / `AETHER_SCAN` / `AETHER_NOIZE` / `AETHER_FRAGMENT` | Нет | `masque` / по умолч. / по умолч. / `false` | Протокол Aether (`masque`, `masque-h2`, `mim`, `gool`, `gool-classic`, `wg`) и необязательные `scan`, `noize` и фрагментация. |
+| `AETHER_STATE_DIR` / `AETHER_CLI_STYLE` | Нет | `.aether` рядом с `ENV_FILE` / `auto` | Закрытое состояние регистрации; переопределение только абсолютным путём. Стиль `auto`, `pattng` или `cluvex`. |
+| `AETHER_PROTOCOL` / `AETHER_SCAN` / `AETHER_NOIZE` / `AETHER_FRAGMENT` | Нет | `masque` / `default` / `auto` / `false` | Протокол, сканирование, обфускация и фрагментация движка Aether. |
 | `AETHER_PEER` / `AETHER_GOOL_PEER` | Нет | — | Буквальные конечные точки движка Aether (`IPv4:port` или `[IPv6]:port`), отдельно от привязок Worker. |
+| `AETHER_QUICK_RECONNECT` / `AETHER_EXIT_NODE` / `AETHER_PSIPHON` / `AETHER_TOR` | Нет | `false` / `freedom` / `off` / `false` | Переподключение и цепочка выхода при наличии поддержки движка. |
+| `AETHER_DIAL_MODE` / `AETHER_FINALMASK` | Нет | пусто / пусто | `oob.0` или ограниченный объект JSON; у штатного Aether нет этих флагов. |
 | `TLS_FRAGMENT_MODE` | Нет | `off` | `off`, `tcp`, `tls-record`, `both` с параметрами `TLS_FRAGMENT_LEN` и `TLS_FRAGMENT_DELAY_MS`. |
 | `UPDATE_CHECK_ROUTE` | Нет | `direct` | `direct` для прямой проверки GitHub или `outbound` для проверки через выбранный исходящий маршрут. |
 

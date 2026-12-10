@@ -2,14 +2,13 @@ import dns from "node:dns";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
-import path from "node:path";
 import tls from "node:tls";
 import { randomInt } from "node:crypto";
 import { Duplex } from "node:stream";
 import { acquireAetherProxy } from "./aether-runtime.mjs";
 import { loadAetherConfig } from "./outbound-aether.mjs";
 import { parseRealityUrl } from "./outbound-reality.mjs";
-import { managedRealityProxy, startXray } from "./reality-runtime.mjs";
+import { managedRealityProxy, startXray, validXrayBin } from "./reality-runtime.mjs";
 
 export { launchAether } from "./aether-runtime.mjs";
 
@@ -69,7 +68,15 @@ export function dnsServer(value) {
   return net.isIPv6(address) ? `[${address}]:${port}` : `${address}:${port}`;
 }
 
-function readProxy(value) {
+const PROXY_SCHEMES = ["socks5h", "socks5", "http"];
+export { PROXY_SCHEMES };
+
+function validProxyHost(host) {
+  return !!host && (net.isIP(host) || (host.length <= 253 &&
+    host.replace(/\.$/, "").split(".").every((part) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(part))));
+}
+
+export function readProxy(value) {
   if (!value) return null;
   try {
     if (value.length > 2048 || !/^(?:socks5h?|http):\/\/[^\s\\]+$/i.test(value)) throw new Error();
@@ -80,8 +87,7 @@ function readProxy(value) {
     const user = decodeURIComponent(url.username);
     const password = decodeURIComponent(url.password);
     const auth = user || password ? Buffer.from(`${user}:${password}`) : null;
-    if (!host || !port || (url.pathname && url.pathname !== "/") || /[?#]/.test(value) ||
-        (!net.isIP(host) && !/^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9.])?$/i.test(host)) ||
+    if (!validProxyHost(host) || !port || (url.pathname && url.pathname !== "/") || /[?#]/.test(value) ||
         /[\x00-\x1f\x7f]/.test(user + password) || (auth && (!user ||
           (scheme === "http" ? user.includes(":") || auth.length > 1024 :
             !password || Buffer.byteLength(user) > 255 || Buffer.byteLength(password) > 255)))) {
@@ -91,6 +97,16 @@ function readProxy(value) {
   } catch (_) {
     throw new Error("UPSTREAM_PROXY must be a valid socks5://, socks5h://, or http:// proxy URL with a valid port and optional credentials.");
   }
+}
+
+export function buildProxyUrl({ scheme, host, port, user = "", password = "" }) {
+  const ip = ipLiteral(host);
+  if (!PROXY_SCHEMES.includes(scheme) || (!ip && !validProxyHost(host)) || !/^[1-9][0-9]{0,4}$/.test(String(port)) || Number(port) > 65535) {
+    throw new Error("Invalid proxy scheme, host, or port.");
+  }
+  const authority = net.isIPv6(ip) ? `[${ip}]` : (ip || host).toLowerCase();
+  const credentials = user || password ? `${encodeURIComponent(user)}:${encodeURIComponent(password)}@` : "";
+  return readProxy(`${scheme}://${credentials}${authority}:${port}`).value;
 }
 
 export function loadOutboundConfig(env, { upstreamIp, upstreamFamily }) {
@@ -107,7 +123,7 @@ export function loadOutboundConfig(env, { upstreamIp, upstreamFamily }) {
   const realityCleanIp = ipLiteral(rawRealityPin);
   if (rawRealityPin && !realityCleanIp) throw new Error("UPSTREAM_REALITY_CLEAN_IP must be a valid IP address.");
   const xrayBin = option(env, "XRAY_BIN");
-  if (xrayBin && !path.isAbsolute(xrayBin)) throw new Error("XRAY_BIN must be an absolute path to a verified local executable.");
+  if (xrayBin && !validXrayBin(xrayBin)) throw new Error("XRAY_BIN must be an absolute path to a verified local executable.");
   const rawXrayPort = option(env, "XRAY_SOCKS_PORT");
   const xraySocksPort = rawXrayPort ? Number(rawXrayPort) : 0;
   if (rawXrayPort && (!/^\d{4,5}$/.test(rawXrayPort) || xraySocksPort < 1024 || xraySocksPort > 65535)) {
@@ -118,6 +134,9 @@ export function loadOutboundConfig(env, { upstreamIp, upstreamFamily }) {
   }
   const aetherConfig = loadAetherConfig(env, upstreamFamily);
   if (outboundMode === "aether" && !aetherConfig.aether) throw new Error("OUTBOUND_MODE=aether requires AETHER_BIN or AETHER_SOCKS_PORT.");
+  if (upstreamReality && xraySocksPort && xraySocksPort === aetherConfig.aetherSocksPort) {
+    throw new Error("Reality and Aether must use distinct managed SOCKS ports.");
+  }
 
   const upstreamDns = readList(env, "UPSTREAM_DNS", 8, dnsServer);
   const upstreamIps = readList(env, "UPSTREAM_IPS", 32, ipLiteral);
@@ -182,24 +201,43 @@ function tlsIdentity(host) {
   return { host, servername: net.isIP(host) ? undefined : host, rejectUnauthorized: true };
 }
 
-function requestDoh(url, pin, mediaType, signal) {
+function requestDoh(url, pin, mediaType, signal, cfg = {}) {
   signal.throwIfAborted();
   const host = ipLiteral(url.hostname) || url.hostname;
   const isWire = mediaType === DOH_WIRE;
   const maxBytes = isWire ? 65535 : 32768;
+  const antiDpi = cfg.tlsFragmentMode && cfg.tlsFragmentMode !== "off" ? {
+    tlsFragmentMode: cfg.tlsFragmentMode,
+    tlsFragmentLen: cfg.tlsFragmentLen || [4, 12],
+    tlsFragmentDelayMs: cfg.tlsFragmentDelayMs || [2, 8],
+    tcpBufferBytes: cfg.tcpBufferBytes || 64 * 1024,
+    upstreamHost: host
+  } : null;
+  // Isolate each pinned DoH probe on a short-lived single-use agent so plain and
+  // fragmented handshakes never share sockets inside Node's keep-alive globalAgent.
+  const pinAgent = pin ? new https.Agent({ keepAlive: false, maxSockets: 1 }) : null;
+  if (pinAgent) {
+    pinAgent.createConnection = () => {
+      const tlsOptions = {
+        ...tlsIdentity(host), host: pin, port: Number(url.port || 443),
+        checkServerIdentity: (_name, cert) => tls.checkServerIdentity(host, cert),
+        minVersion: "TLSv1.2", ALPNProtocols: ["http/1.1"],
+        ...(cfg.ecdhCurve === undefined ? {} : { ecdhCurve: cfg.ecdhCurve }),
+        ...(cfg.dohCa === undefined ? {} : { ca: cfg.dohCa })
+      };
+      if (!antiDpi) return tls.connect(tlsOptions);
+      const raw = net.connect({ host: pin, port: Number(url.port || 443), highWaterMark: antiDpi.tcpBufferBytes });
+      return tls.connect({ ...tlsOptions, socket: createAntiDpiSocket(raw, antiDpi) });
+    };
+  }
   // An IP-literal URL does not invoke Node's lookup callback. Dial the pin in
   // createConnection instead, while verifying the original DoH URL identity.
   return new Promise((resolve, reject) => {
     const req = https.request(url, {
       ...tlsIdentity(host),
       signal,
-      ...(pin ? {
-        createConnection: () => tls.connect({
-          ...tlsIdentity(host), host: pin, port: Number(url.port || 443),
-          checkServerIdentity: (_name, cert) => tls.checkServerIdentity(host, cert)
-        })
-      } : { agent: false }),
-      headers: { Accept: mediaType }
+      agent: pinAgent || false,
+      headers: { Accept: mediaType, Connection: "close" }
     }, (res) => {
       res.on("error", reject);
       const status = res.statusCode;
@@ -393,7 +431,7 @@ export async function lookupDoh(cfg, family, signal) {
   const jsonUrl = new URL(endpoint);
   jsonUrl.searchParams.set("name", cfg.upstreamHost);
   jsonUrl.searchParams.set("type", family === 4 ? "A" : "AAAA");
-  const json = await requestDoh(jsonUrl, pin, DOH_JSON, deadline);
+  const json = await requestDoh(jsonUrl, pin, DOH_JSON, deadline, cfg);
   if (json.body) {
     let reply;
     try { reply = JSON.parse(json.body.toString("utf8")); } catch (_) { /* Try the wire format instead. */ }
@@ -402,7 +440,7 @@ export async function lookupDoh(cfg, family, signal) {
   // Format or query-parameter rejection can indicate a wire-only endpoint. Never follow Location.
   if (json.status !== 200 && ![400, 404, 405, 406, 415, 422, 501].includes(json.status)) throw failure("ERR_TG_DOH_HTTP");
   endpoint.searchParams.set("dns", dohQuery(name, type).toString("base64url"));
-  const wire = await requestDoh(endpoint, pin, DOH_WIRE, deadline);
+  const wire = await requestDoh(endpoint, pin, DOH_WIRE, deadline, cfg);
   if (wire.status !== 200) throw failure("ERR_TG_DOH_HTTP");
   if (!wire.body) throw failure("ERR_TG_DOH_RESPONSE");
   return wireDohAnswers(wire.body, name, type, wire.age);
@@ -698,6 +736,9 @@ function writeTcpFragments(raw, buf, cfg, callback) {
 
 export function createAntiDpiSocket(raw, cfg) {
   const passthrough = raw.write.bind(raw);
+  // Without TCP_NODELAY the kernel may merge the fragments into one segment,
+  // which defeats the point of record splitting and TCP segmentation together.
+  if (typeof raw.setNoDelay === "function") raw.setNoDelay(true);
   const wrapper = new Duplex({
     highWaterMark: cfg.tcpBufferBytes,
     read() { raw.resume(); },
